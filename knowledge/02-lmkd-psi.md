@@ -90,6 +90,8 @@ lmkd 还会写出：`sys.lmk.minfree_levels`、`sys.lmk.reportkills`。
 
 真实 lmkd 还会考虑：PSI monitor 的 `POLLPRI` 事件唤醒、`ro.lmk.swap_free_low_percentage`、thrashing/refault 比例、`ro.lmk.kill_timeout_ms` 冷却、`ro.lmk.upgrade_pressure` 升降级等（见上文属性表）。模型没有覆盖这些，面试时要主动说明边界。
 
+另：PSI 读数随时间怎么涨落（direct reclaim 推高 some、连续 direct 才推高 full、ok 步指数衰减、kill 后折扣释放）由 `code/python/sysperf/psi_dynamics.py` 的教学动态模型表达，并被 `reclaim_sim.py` 的 `SimConfig.psi` 开关接入杀进程判定；规则、走查与 what-if 见 `knowledge/12-end-to-end-reclaim-simulation.md` 第 7 节。
+
 ### 4.2 C 解析器（`code/c/psi_parse.c`）的输入健壮性
 
 lmkd 是 C 实现，面试官常追问"你的解析代码遇到脏输入会怎样"。本仓库的 C 解析器按下列约定编写并由 `test_psi_parse.c` 断言：

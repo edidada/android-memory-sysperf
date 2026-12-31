@@ -11,14 +11,19 @@
 - 回收完仍低于 min 水位 → 走 LMKD 路径：用 `lmkd.select_victim`（按 oom_score_adj、
   同分看 rss、再按 pid）杀一个 `oom_score_adj >= reclaim_adj_threshold` 的进程，
   释放它的常驻 anon + file + 它占用的 zram 压缩空间；两次 kill 之间受 `kill_timeout_ms` 冷却约束。
+- 可选 PSI 触发路径（`SimConfig.psi` 不为 None 时启用）：每步用 `psi_dynamics.PsiDynamics`
+  按回收动作更新 some/full avg10，再用 `lmkd.decide_kill_level` 求压力等级；等级 >=
+  `SimConfig.psi_kill_level` 时**即使空闲 >= min 也允许杀一个进程**（KillEvent.reason=
+  `psi_critical`，每步最多一次），杀完后 PSI 按 relief_factor 折扣释放。
 
-模型假设（与现实的差距见 knowledge/12 第 7 节）：
+模型假设（与现实的差距见 knowledge/12 第 8 节）：
 - 只模拟"内存分配导致空闲下降"这一条主线，不模拟释放、kswapd 异步延迟、swap 回读 refault；
 - 空闲内存钳制在 0：分配超过当前空闲时记 free=0，缺口靠随后的回收/kill 补（杀不掉时用
   blocked_reason 标记，真实系统此时是持续 direct reclaim 甚至内核 OOM）；
 - 文件页回收只针对 cached/frozen，不区分 page cache / 匿名页 LRU 细节；
-- 杀进程只看水位（低于 min 且回收无果），真实 LMKD 主要由 PSI（some/full stall）触发；
-- 所有默认值（水位、zram 上限、压缩比、冷却时间）都是教学默认值，不是任何真机标定值。
+- 默认（`psi=None`）只按水位杀进程；启用 `psi` 后杀进程条件为"回收后仍 < min 或 PSI 等级
+  >= psi_kill_level"，PSI 动态本身是教学近似（真实内核按 10s/60s/300s 窗口衰减）；
+- 所有默认值（水位、zram 上限、压缩比、冷却时间、PSI 增益/衰减）都是教学默认值，不是任何真机标定值。
 """
 from __future__ import annotations
 
@@ -27,7 +32,16 @@ from dataclasses import dataclass
 from typing import Iterable
 
 from .freezer_model import CACHED, FROZEN
-from .lmkd import select_victim
+from .lmkd import (
+    CRITICAL,
+    LEVEL_NAMES,
+    LOW,
+    MEDIUM,
+    NONE,
+    decide_kill_level,
+    select_victim,
+)
+from .psi_dynamics import PsiDynamics, PsiDynamicsConfig
 from .watermark import DIRECT_RECLAIM, KSWAPD, OK, reclaim_action
 
 # 本模型里可被回收（文件页 / 换出匿名页 / 被杀）的进程状态
@@ -44,7 +58,11 @@ class SimConfig:
     - compress_ratio：压缩比 = 原始匿名页 kB / 压缩后 kB，必须 > 1；
     - kill_timeout_ms：两次 kill 的最小间隔（LMKD 防连杀冷却）；
     - reclaim_adj_threshold：`oom_score_adj >=` 该值才算缓存类进程、才可被杀；
-    - kill_heaviest：同 adj 时是否优先杀 rss 最大的（透传给 `lmkd.select_victim`）。
+    - kill_heaviest：同 adj 时是否优先杀 rss 最大的（透传给 `lmkd.select_victim`）；
+    - psi：PSI 动态模型配置；None（默认）= 只按水位杀进程，给一个 `PsiDynamicsConfig`
+      即启用 PSI 触发路径；
+    - psi_kill_level：PSI 压力等级达到该值就允许杀一个进程（LOW/MEDIUM/CRITICAL，
+      默认 CRITICAL；注意 `decide_kill_level` 同时看空闲比例与 some/full）。
     """
 
     mem_total_kb: int = 8 * 1024 * 1024
@@ -55,6 +73,8 @@ class SimConfig:
     kill_timeout_ms: int = 1_000
     reclaim_adj_threshold: int = 900
     kill_heaviest: bool = True
+    psi: PsiDynamicsConfig | None = None
+    psi_kill_level: int = CRITICAL
 
 
 @dataclass
@@ -97,6 +117,10 @@ class StepResult:
     free_kb: int
     kills: tuple[KillEvent, ...]
     blocked_reason: str | None  # 仍低于 min 但未能继续 kill 时的原因：kill_timeout / no_victim
+    psi_some_avg10: float = 0.0  # 本步结束时的 some avg10（PSI 未启用时恒为 0.0）
+    psi_full_avg10: float = 0.0  # 本步结束时的 full avg10（PSI 未启用时恒为 0.0）
+    psi_level: str = "none"  # 本步 decide_kill_level 的等级名：none/low/medium/critical
+    psi_triggered: bool = False  # 本步 PSI 等级是否 >= psi_kill_level
 
 
 def _validate_config(config: SimConfig) -> None:
@@ -114,6 +138,8 @@ def _validate_config(config: SimConfig) -> None:
         raise ValueError("kill_timeout_ms 不能为负")
     if config.reclaim_adj_threshold < 0:
         raise ValueError("reclaim_adj_threshold 不能为负")
+    if config.psi_kill_level not in (LOW, MEDIUM, CRITICAL):
+        raise ValueError("psi_kill_level 必须是 LOW / MEDIUM / CRITICAL 之一")
 
 
 class MemorySimulator:
@@ -128,6 +154,9 @@ class MemorySimulator:
     ) -> None:
         self.config = config or SimConfig()
         _validate_config(self.config)
+        self.psi: PsiDynamics | None = (
+            PsiDynamics(self.config.psi) if self.config.psi is not None else None
+        )
         self.processes: list[SimProcess] = list(processes)
         if free_kb is None:
             resident = sum(p.anon_kb + p.file_kb for p in self.processes if not p.killed)
@@ -148,6 +177,16 @@ class MemorySimulator:
 
     def alive_processes(self) -> list[SimProcess]:
         return [p for p in self.processes if not p.killed]
+
+    @property
+    def psi_some_avg10(self) -> float:
+        """当前 some avg10（PSI 未启用时为 0.0）。"""
+        return self.psi.some_avg10 if self.psi is not None else 0.0
+
+    @property
+    def psi_full_avg10(self) -> float:
+        """当前 full avg10（PSI 未启用时为 0.0）。"""
+        return self.psi.full_avg10 if self.psi is not None else 0.0
 
     # ---------- 回收阶梯 ----------
     def _reclaim_file(self, target_kb: int) -> int:
@@ -268,9 +307,27 @@ class MemorySimulator:
             reclaimed_file_kb = self._reclaim_file(cfg.low_watermark_kb)
             swapped_kb = self._swap_out(cfg.low_watermark_kb)
 
+        # 可选 PSI 触发路径：先按本步回收动作更新 PSI，再用 lmkd 规则求压力等级
+        psi_some = 0.0
+        psi_full = 0.0
+        psi_level = NONE
+        psi_triggered = False
+        if self.psi is not None:
+            psi_some, psi_full = self.psi.observe(action)
+            psi_level = decide_kill_level(
+                self.free_kb,
+                cfg.mem_total_kb,
+                psi_some,
+                psi_full_avg10=psi_full,
+            )
+            psi_triggered = psi_level >= cfg.psi_kill_level
+
+        watermark_short = self.free_kb < cfg.min_watermark_kb
         kills: list[KillEvent] = []
         blocked_reason: str | None = None
-        while self.free_kb < cfg.min_watermark_kb:
+        first_attempt = True
+        while watermark_short or (psi_triggered and first_attempt):
+            first_attempt = False
             if not self._kill_allowed(ts_ms):
                 blocked_reason = "kill_timeout"
                 break
@@ -286,9 +343,12 @@ class MemorySimulator:
                     name=victim.name,
                     oom_score_adj=victim.oom_score_adj,
                     freed_kb=freed,
-                    reason="direct_reclaim",
+                    reason="direct_reclaim" if watermark_short else "psi_critical",
                 )
             )
+            if self.psi is not None:
+                # kill 腾出内存后 stall 消失、lmkd 重新布防
+                psi_some, psi_full = self.psi.relieve()
 
         result = StepResult(
             ts_ms=ts_ms,
@@ -300,6 +360,10 @@ class MemorySimulator:
             free_kb=self.free_kb,
             kills=tuple(kills),
             blocked_reason=blocked_reason,
+            psi_some_avg10=psi_some,
+            psi_full_avg10=psi_full,
+            psi_level=LEVEL_NAMES[psi_level],
+            psi_triggered=psi_triggered,
         )
         self.history.append(result)
         return result
@@ -329,4 +393,12 @@ class MemorySimulator:
             "min_free_kb": min((r.free_kb for r in results), default=self.free_kb),
             "blocked_steps": sum(1 for r in results if r.blocked_reason is not None),
             "alive": sum(1 for p in self.processes if not p.killed),
+            "psi_kills": sum(
+                1 for r in results for k in r.kills if k.reason == "psi_critical"
+            ),
+            "psi_triggered_steps": sum(1 for r in results if r.psi_triggered),
+            "psi_some_avg10": self.psi_some_avg10,
+            "psi_full_avg10": self.psi_full_avg10,
+            "psi_peak_some_avg10": self.psi.peak_some_avg10 if self.psi is not None else 0.0,
+            "psi_peak_full_avg10": self.psi.peak_full_avg10 if self.psi is not None else 0.0,
         }

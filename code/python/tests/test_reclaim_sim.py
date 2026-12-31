@@ -227,6 +227,12 @@ def test_run_replays_allocation_sequence_and_summarises():
         "min_free_kb": 2_500,
         "blocked_steps": 0,
         "alive": 1,
+        "psi_kills": 0,
+        "psi_triggered_steps": 0,
+        "psi_some_avg10": 0.0,
+        "psi_full_avg10": 0.0,
+        "psi_peak_some_avg10": 0.0,
+        "psi_peak_full_avg10": 0.0,
     }
     assert len(sim.history) == 3
     assert sim.history[2].action == DIRECT_RECLAIM

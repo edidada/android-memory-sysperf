@@ -3,8 +3,9 @@
 > JD 能力点：把内核回收机制（水位线 / kswapd / direct reclaim）、zram 压缩换出、LMKD 杀进程、
 > 冻结进程策略**串成一条时间线**做 what-if 分析——系统内存调优的日常工作就是"改一个参数，
 > 看整条链路怎么变"。
-> 对应代码：`code/python/sysperf/reclaim_sim.py`（组合 `watermark.py`、`lmkd.py`、`freezer_model.py`）
-> 微基准：`code/python/benchmarks/bench_sim.py`（GitHub Actions 运行，输出性能数据）。
+> 对应代码：`code/python/sysperf/reclaim_sim.py`（组合 `watermark.py`、`lmkd.py`、`freezer_model.py`）、
+> `code/python/sysperf/psi_dynamics.py`（PSI some/full 动态教学模型，第 7 节的 PSI 触发路径）
+> 微基准：`code/python/benchmarks/bench_sim.py`、`code/python/benchmarks/bench_psi.py`（GitHub Actions 运行，输出性能数据）。
 
 ## 1. 为什么单点模型不够，要做端到端仿真
 
@@ -31,7 +32,7 @@
 | 水位判定（min/low/high） | 复用 `watermark.reclaim_action`：`< min` direct reclaim，`[min, low)` kswapd | 只有 min/low，无 high 停回收阈值 |
 | 文件页回收 | 只回收 cached/frozen 进程的 `file_kb`，按 `oom_score_adj` 从高到低 | 不区分 page cache / 匿名 LRU，active 进程文件页不回收 |
 | 匿名页换出 | cached/frozen 进程 `anon_kb` 换出到 zram，压缩后占 `int(x / ratio)` kB | 不模拟 swap cache、refault、kswapd 异步延迟 |
-| 杀进程 | 回收后仍 `< min` → 用 `lmkd.select_victim` 选 victim 杀，释放 `anon + file + zram 占用` | 只按水位触发，真实 LMKD 主要由 PSI stall 触发 |
+| 杀进程 | 回收后仍 `< min` → 用 `lmkd.select_victim` 选 victim 杀，释放 `anon + file + zram 占用` | 默认只按水位触发；启用 `SimConfig.psi` 后叠加 PSI 触发路径（`decide_kill_level`，见第 7 节），真实 lmkd 以 PSI 为主 |
 | 防连杀 | `kill_timeout_ms` 冷却：两次 kill 间隔不足则 `blocked_reason="kill_timeout"` | 无 `max_allocs_killed` 等配额 |
 | 空闲为负 | 钳制在 0：分配超过空闲时记 `free_kb=0`，杀不掉用 `blocked_reason` 标记 | 真实系统此时持续 direct reclaim，极端触发内核 OOM |
 | 进程状态 | 复用 `freezer_model` 的 `active / cached / frozen` | 不模拟 adj 变化、保活传播（见 `keepalive_policy.py`） |
@@ -58,7 +59,10 @@ step(alloc_kb, ts_ms):
 每条 `StepResult` 记录：`action`、回收文件页量、换出原始页量、当前 zram 占用、空闲内存、
 本次 kill 列表、以及"仍低于 min 但没能继续杀"的 `blocked_reason`。`run()` 按
 `(ts_ms, alloc_kb)` 顺序回放，`summary()` 聚合出：各类步数、总回收文件页、总换出、
-zram 峰值、kill 次数与名单、最低空闲、阻塞步数、存活进程数。
+zram 峰值、kill 次数与名单、最低空闲、阻塞步数、存活进程数（启用 PSI 时还有 `psi_*` 字段，见第 7 节）。
+
+> 以上是默认（`SimConfig.psi=None`）的"只按水位"路径；真实 LMKD 主要由 PSI stall 触发，
+> 对应开关与动态模型见第 7 节。
 
 ## 4. 关键公式
 
@@ -106,7 +110,74 @@ zram 峰值、kill 次数与名单、最低空闲、阻塞步数、存活进程�
 > 与 lab03/lab04 的关系：模型负责给出假设与方向，真机实验负责验证（`scripts/mem_snapshot.sh`
 > 采集 `zoneinfo` / `vmstat` / `zram mm_stat` / `PSI` / `am_kill` 日志，见 labs/）。
 
-## 7. 与真实内核 / LMKD 的差距
+## 7. PSI 触发路径：从「只看水位」到「水位 + PSI」
+
+默认（`SimConfig.psi=None`）仿真器只在"回收后空闲仍 `< min`"时杀进程；但真实 lmkd 在 Android 10+
+主要靠 `/proc/pressure/memory` 的 some/full stall 触发。给 `SimConfig.psi` 传一个
+`PsiDynamicsConfig` 即启用 `psi_dynamics.py` 的教学动态模型：
+
+| 本步 `watermark.reclaim_action` | some avg10 | full avg10 | 说明 |
+| --- | --- | --- | --- |
+| `direct_reclaim` | `+some_gain_direct`（默认 15） | 连续第 `full_after_consecutive_direct`（默认 2）个 direct 步起 `+full_gain_direct`（默认 12） | 同步回收 stall 分配线程；持续回收才拖住整个系统 |
+| `kswapd` | `+some_gain_kswapd`（默认 2） | `× decay_factor`（默认 0.5） | 后台回收也有少量 stall；连续 direct 计数清零 |
+| `ok` | `× decay_factor` | `× decay_factor` | 压力解除后指数衰减，低于 `min_reported`（0.05）归零 |
+
+每步顺序（`MemorySimulator.step`）：
+
+1. 分配 → `reclaim_action` → 文件页回收 → zram 换出（与默认路径相同）；
+2. `psi.observe(action)` 更新 some/full（更新结果 round 到 3 位小数，便于确定性断言）；
+3. `level = lmkd.decide_kill_level(free_kb, mem_total_kb, some, psi_full_avg10=full)`：
+   同时看**空闲比例**（≤2% critical / ≤5% medium / ≤10% low）与 **PSI**（some 10/40/70，full 40 判 critical）；
+4. `level >= psi_kill_level`（默认 `CRITICAL`）即 `psi_triggered`：**即使空闲 ≥ min，本步也允许杀一个进程**
+   （每步最多一次，`KillEvent.reason="psi_critical"`；若同时低于 min 仍按原逻辑连杀到 min 之上，reason 记 `direct_reclaim`）；
+5. 每次 kill 后调用 `psi.relieve()`：some/full × `relief_factor`（默认 0.4）并清零连续 direct 计数
+   （模拟杀进程腾出内存后 stall 消失、lmkd 重新布防）；峰值 `peak_some_avg10 / peak_full_avg10` 保留；
+6. 冷却期（`kill_timeout_ms`）内 PSI 触发同样被拦下：`blocked_reason="kill_timeout"`，且**不折扣压力**；
+   没有可杀 victim 时 `blocked_reason="no_victim"`，同样不折扣。
+
+`StepResult` 新增 `psi_some_avg10 / psi_full_avg10 / psi_level / psi_triggered`；
+`summary()` 新增 `psi_kills / psi_triggered_steps / psi_some_avg10 / psi_full_avg10 /
+psi_peak_some_avg10 / psi_peak_full_avg10`（PSI 未启用时全为 0，行为与旧版完全一致）。
+
+### 7.1 走查：水位不触发、PSI 触发
+
+配置：总内存 10000 kB，low=2500、min=2000，zram 上限 10000 kB，压缩比 2.0，`psi` 用默认参数，`psi_kill_level=CRITICAL`。
+进程：`swapper`（pid 100，adj 500，cached，anon 20000）负责换出；`victim`（pid 300，adj 950，
+cached，anon/file=0、`zram_kb=1000` 即它占着 zram 1000 kB，不会被换出）。初始空闲 2600 kB。
+
+每步分配 1100 kB → 空闲 1500 `< min` → `direct_reclaim` → 换出 2000/2200 kB 原始页（成本 1000/1100）
+把空闲补回 low=2500，**空闲回到 min 之上，水位路径不杀进程**：
+
+| 步 | ts | action | some / full | decide_kill_level | 本步 kill |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 0 | direct_reclaim | 15 / 0 | low | 无 |
+| 2 | 1000 | direct_reclaim | 30 / 12 | low | 无 |
+| 3 | 2000 | direct_reclaim | 45 / 24 | medium | 无 |
+| 4 | 3000 | direct_reclaim | 60 / 36 | medium | 无 |
+| 5 | 4000 | direct_reclaim | 75 / 48 | **critical** | 杀 `victim`（`reason=psi_critical`，释放 zram 1000 → 空闲 3500），relieve 后 30.0 / 19.2 |
+
+第 5 步 `some=75 ≥ 70`（`psi_critical`）且 `full=48 ≥ 40`（`psi_full_critical`），PSI 到 CRITICAL 才动手，
+而空闲当时是 2500 kB ≥ min(2000)——复现了"空闲看着够、PSI 已经很高，lmkd 照样杀"。
+反向场景（`tests/test_psi_dynamics.py` 里的 `test_psi_kill_respects_kill_timeout_and_recovers_after_cooldown`）：
+PSI 连续两步 CRITICAL，第一次在 ts=100 杀 `v1` 后压力打折到 32/16，下一步又涨到 72/36，
+但距上次 kill 只过了 100 ms `< kill_timeout_ms=1000` → `blocked_reason="kill_timeout"` 且压力不折扣；
+到 ts=1100 冷却结束才杀 `v2`。
+
+### 7.2 what-if：PSI 参数怎么影响杀进程时机
+
+| 改动 | 预期方向 | 真机对应 |
+| --- | --- | --- |
+| `some_gain_direct` / `full_gain_direct` 调大 | PSI 更快到 CRITICAL，`psi_kills` 提前 | direct reclaim 持续更久 / stall 更严重 |
+| `decay_factor` 调小（如 0.2） | 压力回落更快，等不到 critical 就衰减 | 短促压力尖峰不会触发 kill |
+| `relief_factor` 调大（如 0.8） | 杀一次后压力降得少，很快再次 critical | 杀完仍紧张、连环 kill（对应 thrashing / refault） |
+| `psi_kill_level=LOW` | 一有 LOW 就杀 → 更激进 | 对应把 `ro.lmk.low` 设成非 1001 的实验性调参 |
+| `full_after_consecutive_direct` 调大 | 只有长时间连续 direct 才推高 full | 单次短促 direct 不应算 complete stall |
+
+> 注意：`decide_kill_level` 同时看空闲比例，所以 `mem_total_kb` 很大而 `min_watermark_kb` 很小时
+> 可能仅凭比例就判 CRITICAL（例如总内存 100000 kB、空闲 2000 kB 时比例 0.02），这时 `psi_triggered`
+> 与 some/full 无关——lmkd 的两个输入是"可用内存比例"和"PSI"，不是各自独立的开关。
+
+## 8. 与真实内核 / LMKD 的差距
 
 1. **kswapd 是异步的**：模型里 kswapd 步把空闲补到 low 是"瞬时完成"，现实里回收速度跟不上
    分配速度时就会掉到 min 并触发 direct reclaim（PSI some/full 上升）；
@@ -116,9 +187,12 @@ zram 峰值、kill 次数与名单、最低空闲、阻塞步数、存活进程�
 4. **文件页回收不挑进程**：内核回收 page cache 是全局 LRU，不按进程 adj 排序，
    但 Android 场景下 cached 进程的文件页占比最高，模型用 adj 排序近似；
 5. **kill 之后不一定恢复**：模型假设杀完立刻释放全部内存，现实里还有 munmap、释放延迟、
-   socket / shared memory 等复杂账本。
+   socket / shared memory 等复杂账本；
+6. **PSI 动态是线性近似**：真实内核按 10s/60s/300s 窗口做指数衰减并区分任务 stall 时长，
+   模型只有 some/full 两个标量、每步固定增量 + 固定衰减系数，只能表达方向不能标定数值；
+   且真实 lmkd 还看 `ro.lmk.upgrade_pressure` / `down_pressure`、thrashing 限速等，模型未覆盖。
 
-## 8. 面试问答
+## 9. 面试问答
 
 1. **为什么最后要同时看水位和 PSI？**
    水位驱动内核回收（kswapd/direct reclaim），PSI 把回收造成的 stall 暴露出来；
@@ -132,11 +206,22 @@ zram 峰值、kill 次数与名单、最低空闲、阻塞步数、存活进程�
 4. **为什么 `select_victim` 要先杀 adj 最大，再看 rss？**
    先保住用户可感知进程；同 adj 下杀 rss 最大的回收收益最高，能一次让空闲回到水位之上，
    减少连续 kill 次数（也减少 kill 抖动）。
+5. **为什么模型里 full 要"连续 direct reclaim"才累积，而 some 一步就涨？**
+   some 统计"至少一个任务被 stall"，一次同步回收只会 stall 分配线程自己；
+   full 统计"所有非 idle 任务都被 stall"，只有回收持续发生、kswapd 也顶不住时才会出现，
+   lmkd 的 critical 通知（complete stall）正对应这种情况。
+6. **杀进程后为什么要把 PSI 打折？不打折会怎样？**
+   真机上 kill 掉一个进程会立刻释放内存、stall 消失，lmkd 要等压力再次累积才会下一次 kill；
+   模型里用 `relieve()` 的 `relief_factor` 折扣 + 清零连续 direct 计数来近似这个过程。
+   不打折的话 PSI 一直停在 critical，每步都会尝试杀一个进程，变成"一紧张就杀光缓存"。
 
-## 9. 自查清单
+## 10. 自查清单
 
 - [ ] 能说清 `step()` 里的回收顺序：文件页 → zram 换出 → 仍低于 min 才杀进程
 - [ ] 能手算 `ratio=2.0`、`need=100 kB` 时应换出多少原始页（200 kB，压缩后 100 kB）
 - [ ] 能解释 `blocked_reason` 的 `kill_timeout` / `no_victim` 分别对应什么真实现象
 - [ ] 能用 `reclaim_sim.py` 做一组 what-if 对比并解释方向
 - [ ] 能说出本模型与真实内核/LMKD 的至少 4 个差距
+- [ ] 能说清 PSI 触发路径的三条规则：some 一步涨 / full 连续 direct 才涨 / kill 后 relieve 折扣并重置计数
+- [ ] 能手算 5 个连续 direct_reclaim 步后 some/full（75 / 48 → critical），以及 kill 后的值（30.0 / 19.2）
+- [ ] 能解释 `psi_triggered` 为真但 `kills` 为空的原因（kill_timeout 冷却 / no_victim，且压力不折扣）

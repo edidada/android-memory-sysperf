@@ -1,0 +1,136 @@
+"""PSI（/proc/pressure/memory）内存压力的教学动态模型。
+
+对应知识点：`knowledge/12-end-to-end-reclaim-simulation.md` 第 7 节、`knowledge/02-lmkd-psi.md`。
+
+真实 PSI 由内核在任务因内存分配而 stall 时累计时间，并按 10s/60s/300s 指数衰减窗口给出
+`some avg10`（至少一个任务被 stall 的时间占比）与 `full avg10`（所有非 idle 任务都被 stall
+的时间占比），lmkd 靠监听 `/proc/pressure/memory` 的 POLLPRI 事件做 kill 决策。
+
+本模块不复刻内核追踪算法，只保留调优/面试最关心的三条性质：
+1. 分配掉到 min 水位以下（direct reclaim 步）推高 some；**连续** direct reclaim 才推高 full
+   （单次同步回收只 stall 了分配线程自己，持续回收才会拖住整个系统）；
+2. kswapd 步只轻微推高 some（后台回收也有少量 stall），full 按衰减系数回落；
+3. 压力解除（ok 步）指数衰减，低于 `min_reported` 归零；kill 一次进程后按 `relief_factor`
+   折扣释放（模拟杀掉进程腾出内存后 stall 消失、lmkd 重新布防），并重置连续 direct 计数。
+
+所有默认值都是教学取值，不是任何真机标定结果。
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from .watermark import DIRECT_RECLAIM, KSWAPD, OK
+
+
+@dataclass(frozen=True)
+class PsiDynamicsConfig:
+    """PSI 动态模型配置（avg10 量纲：百分比 0~100）。
+
+    - some_gain_kswapd：kswapd 步 some avg10 增量；
+    - some_gain_direct：direct reclaim 步 some avg10 增量；
+    - full_gain_direct：连续 direct reclaim 达到阈值后，每个 direct 步 full avg10 增量；
+    - full_after_consecutive_direct：连续几个 direct reclaim 步之后 full 才开始累积；
+    - decay_factor：ok 步的指数衰减系数（0 < factor < 1，越小回落越快）；
+    - min_reported：衰减/折扣后低于该值直接记 0.0；
+    - some_max / full_max：上限（真实 avg10 上限就是 100）；
+    - relief_factor：一次 kill 之后压力折扣系数（0 < factor <= 1）。
+    """
+
+    some_gain_kswapd: float = 2.0
+    some_gain_direct: float = 15.0
+    full_gain_direct: float = 12.0
+    full_after_consecutive_direct: int = 2
+    decay_factor: float = 0.5
+    min_reported: float = 0.05
+    some_max: float = 100.0
+    full_max: float = 100.0
+    relief_factor: float = 0.4
+
+
+def _validate_config(config: PsiDynamicsConfig) -> None:
+    if (
+        config.some_gain_kswapd < 0
+        or config.some_gain_direct < 0
+        or config.full_gain_direct < 0
+    ):
+        raise ValueError("PSI 增量不能为负")
+    if config.full_after_consecutive_direct < 1:
+        raise ValueError("full_after_consecutive_direct 必须 >= 1")
+    if not (0.0 < config.decay_factor < 1.0):
+        raise ValueError("decay_factor 必须在 (0, 1) 之间")
+    if not (0.0 < config.relief_factor <= 1.0):
+        raise ValueError("relief_factor 必须在 (0, 1] 之间")
+    if config.min_reported < 0:
+        raise ValueError("min_reported 不能为负")
+    if config.some_max <= 0 or config.full_max <= 0:
+        raise ValueError("some_max / full_max 必须 > 0")
+
+
+class PsiDynamics:
+    """按每步回收动作更新 `some avg10` / `full avg10` 的确定性状态机。
+
+    用法：每个仿真步在拿到 `watermark.reclaim_action` 的结果后调用 `observe(action)`；
+    发生 kill 后调用 `relieve()`。所有更新结果四舍五入到 3 位小数，便于确定性断言。
+    """
+
+    def __init__(self, config: PsiDynamicsConfig | None = None) -> None:
+        self.config = config or PsiDynamicsConfig()
+        _validate_config(self.config)
+        self.some_avg10 = 0.0
+        self.full_avg10 = 0.0
+        self.consecutive_direct_steps = 0
+        self.peak_some_avg10 = 0.0
+        self.peak_full_avg10 = 0.0
+
+    # ---------- 内部工具 ----------
+    def _scale(self, value: float, factor: float) -> float:
+        """按系数缩放（衰减 / 折扣）；结果低于 min_reported 记 0.0。"""
+        scaled = value * factor
+        if scaled < self.config.min_reported:
+            return 0.0
+        return round(scaled, 3)
+
+    def _record_peak(self) -> None:
+        if self.some_avg10 > self.peak_some_avg10:
+            self.peak_some_avg10 = self.some_avg10
+        if self.full_avg10 > self.peak_full_avg10:
+            self.peak_full_avg10 = self.full_avg10
+
+    # ---------- 状态推进 ----------
+    def observe(self, action: str) -> tuple[float, float]:
+        """按本步回收动作更新压力，返回更新后的 `(some_avg10, full_avg10)`。"""
+        cfg = self.config
+        if action == DIRECT_RECLAIM:
+            self.consecutive_direct_steps += 1
+            self.some_avg10 = round(
+                min(cfg.some_max, self.some_avg10 + cfg.some_gain_direct), 3
+            )
+            if self.consecutive_direct_steps >= cfg.full_after_consecutive_direct:
+                self.full_avg10 = round(
+                    min(cfg.full_max, self.full_avg10 + cfg.full_gain_direct), 3
+                )
+        elif action == KSWAPD:
+            self.consecutive_direct_steps = 0
+            self.some_avg10 = round(
+                min(cfg.some_max, self.some_avg10 + cfg.some_gain_kswapd), 3
+            )
+            self.full_avg10 = self._scale(self.full_avg10, cfg.decay_factor)
+        elif action == OK:
+            self.consecutive_direct_steps = 0
+            self.some_avg10 = self._scale(self.some_avg10, cfg.decay_factor)
+            self.full_avg10 = self._scale(self.full_avg10, cfg.decay_factor)
+        else:
+            raise ValueError(f"未知的回收动作: {action!r}")
+        self._record_peak()
+        return self.some_avg10, self.full_avg10
+
+    def relieve(self) -> tuple[float, float]:
+        """一次 kill 之后按 relief_factor 折扣释放压力，并重置连续 direct 计数。
+
+        返回折扣后的 `(some_avg10, full_avg10)`；峰值字段保留（用于事后看"压力最高到过多少"）。
+        """
+        cfg = self.config
+        self.some_avg10 = self._scale(self.some_avg10, cfg.relief_factor)
+        self.full_avg10 = self._scale(self.full_avg10, cfg.relief_factor)
+        self.consecutive_direct_steps = 0
+        return self.some_avg10, self.full_avg10
