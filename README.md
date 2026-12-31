@@ -17,6 +17,9 @@
 
 | 路径 | 内容 |
 | --- | --- |
+| `knowledge/00~09` | **详细知识点**（面向只有 App 开发经验的读者）：从 App → 系统层认知地图、AMS 优先级、LMKD/PSI、内核 mm 与 ZRAM、Cgroup、冻结保活、perfetto、Android 14-16 变更、AI 预测、面试问答 |
+| `code/python`、`code/c`、`code/java` | **逐能力点的最小验证代码 + 自测**，本机不编译，全部由 GitHub Actions 编译运行（见 `code/README.md`） |
+| `.github/workflows/ci.yml` | CI：pytest + gcc + javac + bash -n + 文档结构检查 |
 | `docs/01-jd-breakdown.md` | JD 逐条拆解：要求 → 能力点 → 验收标准 → 自测题 |
 | `docs/02-learning-roadmap.md` | 0→专家阶段路线（AOSP 构建 / Framework / 内核 mm / 内存策略 / 性能剖析 / AI 调度） |
 | `docs/03-project-portfolio.md` | 简历与面试用的项目包装模板、量化指标模板、高频追问清单 |
@@ -36,6 +39,12 @@
 | 后台保活/冻结 | Frozen、Cached、App Freezer、前台服务策略 | 能定位误杀/过度驻留，能出策略方案 |
 | 性能剖析 | perfetto、systrace、simpleperf | 能抓冷启动、卡顿、内存增长 trace 并定位 |
 | 新平台适配 | Android 14/15/16 Memory API、AI Runtime 预测 | 能跟版本变更，能设计轻量负载预测方案 |
+
+## 工作方式（重要）
+
+- **本地（Win11）只写代码和文档，不编译代码；WSL 也不编译代码**；
+- 所有编译与测试统一由 **GitHub Actions** 完成：push 后自动触发 `.github/workflows/ci.yml`；
+- 写一个能力点 → 写对应知识文档 → 写最小验证代码 + 测试 → push → 看 Actions 是否通过 → 不通过则改到通过。
 
 ## 阶段里程碑
 

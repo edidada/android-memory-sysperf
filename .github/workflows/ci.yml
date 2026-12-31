@@ -1,0 +1,80 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  python-tests:
+    name: Python 解析器与策略模型 (pytest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install pytest
+        run: python -m pip install --upgrade pip pytest
+      - name: Run pytest
+        working-directory: code/python
+        run: python -m pytest -q tests
+
+  c-tests:
+    name: C PSI 解析器 (gcc)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and run C tests
+        run: |
+          gcc -std=c11 -Wall -Wextra -Werror -O2 -o /tmp/test_psi_parse code/c/psi_parse.c code/c/test_psi_parse.c
+          /tmp/test_psi_parse
+      - name: Build psi_monitor and run on fixture
+        run: |
+          gcc -std=c11 -Wall -Wextra -Werror -O2 -o /tmp/psi_monitor code/c/psi_parse.c code/c/psi_monitor.c
+          /tmp/psi_monitor code/c/fixtures/psi_memory.txt 10.0
+          /tmp/psi_monitor --help
+
+  java-tests:
+    name: Java oom_adj 模拟器 (javac)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up JDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Compile and run self tests
+        run: |
+          mkdir -p /tmp/java-out
+          javac -encoding UTF-8 -Xlint:all -d /tmp/java-out code/java/OomAdjSimulator.java
+          java -cp /tmp/java-out OomAdjSimulator
+
+  shell-check:
+    name: Shell 脚本语法检查
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: bash -n
+        run: |
+          bash -n scripts/mem_snapshot.sh
+          echo "scripts/mem_snapshot.sh 语法 OK"
+
+  docs-check:
+    name: 文档结构检查
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check required files exist
+        run: |
+          test -f README.md
+          test -f knowledge/00-from-app-to-system.md
+          test -f knowledge/09-interview-qa.md
+          test -f docs/01-jd-breakdown.md
+          echo "docs structure OK"

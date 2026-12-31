@@ -1,0 +1,29 @@
+# code/：可编译/可测试的最小验证代码
+
+> 原则：本机与 WSL 都不编译、不运行；**全部由 GitHub Actions（`.github/workflows/ci.yml`）编译并运行自测**。
+> 每个模块对应一个 JD 能力点（详细原理见 `knowledge/` 同名主题文档）。
+
+| 模块 | 语言 | 验证的能力点 | 对应知识点 |
+| --- | --- | --- | --- |
+| `python/sysperf/meminfo.py` | Python | 解析 `/proc/meminfo`，理解 MemAvailable 口径 | `knowledge/03-kernel-mm-zram-swap.md` |
+| `python/sysperf/psi.py` | Python | 解析 `/proc/pressure/memory`（PSI some/full） | `knowledge/02-lmkd-psi.md` |
+| `python/sysperf/lmkd.py` | Python | LMKD 压力等级判定 + victim 选择（教学模型） | `knowledge/02-lmkd-psi.md` |
+| `python/sysperf/cgroup.py` | Python | 解析 `/proc/<pid>/cgroup` 与 `memory.events` | `knowledge/04-cgroup-v1-v2.md` |
+| `python/sysperf/zram.py` | Python | 解析 zram `mm_stat`，估算压缩比与节省内存 | `knowledge/03-kernel-mm-zram-swap.md` |
+| `python/sysperf/freezer_model.py` | Python | 缓存进程 → 冻结 的状态机 | `knowledge/05-freezer-cached-keepalive.md` |
+| `python/sysperf/predictor.py` | Python | 滑动窗口应用预测（AI Runtime 预测最小原型） | `knowledge/08-ai-runtime-prediction.md` |
+| `python/sysperf/perfetto_config.py` | Python | 生成 perfetto 抓取配置草稿 | `knowledge/06-perfetto-trace.md` |
+| `c/psi_parse.c` + `c/psi_monitor.c` | C | 手写解析 `/proc/pressure/memory`（对齐 lmkd 用 C 实现的口味） | `knowledge/02-lmkd-psi.md` |
+| `java/OomAdjSimulator.java` | Java | AMS oom_adj 条件 → 分数 + LMKD victim 选择（教学模型） | `knowledge/01-ams-process-priority.md` |
+
+## CI 怎么跑
+
+- Python：`cd code/python && python -m pytest -q tests`
+- C：`gcc -std=c11 -Wall -Wextra -Werror` 编译 `test_psi_parse.c` 与 `psi_monitor.c` 并运行
+- Java：`javac` 编译 `OomAdjSimulator.java`，`java OomAdjSimulator` 运行自测
+- Shell：`bash -n scripts/mem_snapshot.sh`
+
+## 提示
+
+- 这些代码是**教学/验证模型**，不是 AOSP 源码；面试时要说清"这是我自己写的验证模型，真实实现见源码某某类"；
+- 每通过一个 CI job，就代表对应能力点已经"能写成代码、能讲清楚"。
