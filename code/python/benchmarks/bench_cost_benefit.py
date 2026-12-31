@@ -8,6 +8,10 @@
 - cost_benefit_grid：500 轮 × 走查 G 的 2×2 代价-收益网格（`some_threshold ∈ {6.0, 20.0}` ×
   `swap_cost_some_per_mb ∈ {0.0, 2.56}`，`compress_ms_per_mb=5.12`、`scope="all"`），
   含 `run_grid` 校验、4 点回放、`CostBenefitRow` 展开与 `pareto()` 前沿计算
+- cost_benefit_zram_grid：200 轮 × 走查 I 的 4 轴 4 点网格（`some_threshold=(6.0,)` ×
+  `swap_cost_some_per_mb=(2.5,)` × `sim.zram_limit_kb=(300, 2000)` × `sim.compress_ratio=(2.0, 4.0)`，
+  `compress_ms_per_mb=5.0`、`scope="all"`），含 zram 行字段（`zram_peak_kb / zram_used_kb`）展开、
+  默认帕累托前沿、加入 `zram_peak_kb` 的帕累托前沿与 `CostBenefitReport.score` 排名断言
 
 用法（在 code/python 目录下）:
     python benchmarks/bench_cost_benefit.py
@@ -29,6 +33,7 @@ from sysperf.swap_cost import SCOPE_ALL, SCOPE_BACKPRESSURE, SwapCostConfig  # n
 # 预算故意宽松，只用于拦住数量级退化（CI runner 性能有波动）
 SWAP_COST_ALL_BUDGET_MS = 1500.0  # 1000 轮 × 2 组 × 2 步（含 scope=all / backpressure 两组 MemorySimulator）
 COST_BENEFIT_GRID_BUDGET_MS = 2000.0  # 500 轮 × 2×2 网格（4 点 × 2 步 + pareto）
+COST_BENEFIT_ZRAM_GRID_BUDGET_MS = 2500.0  # 200 轮 × 4 轴 4 点网格（4 点 × 2 步 + 2 个 pareto + score）
 
 E_STEPS = [(0, 350), (1_000, 350)]
 
@@ -76,6 +81,36 @@ def _e_cfg(scope: str, compress_ms_per_mb: float = 5.12) -> SimConfig:
 def _e_process() -> SimProcess:
     return SimProcess(
         "com.example.cached", 100, 900, anon_kb=1_200, file_kb=200, state=CACHED
+    )
+
+
+def _zram_cfg() -> SimConfig:
+    """走查 I 底配置：走查 E/F 场景 + 系数 2.5 / 5.0（二进制可精确表示）+ mem_total 10 000。"""
+    return SimConfig(
+        mem_total_kb=10_000,
+        low_watermark_kb=500,
+        min_watermark_kb=300,
+        zram_limit_kb=2_000,
+        compress_ratio=2.0,
+        kill_timeout_ms=1_000,
+        reclaim_adj_threshold=900,
+        psi=PsiDynamicsConfig(
+            some_gain_kswapd=8.0,
+            some_gain_direct=15.0,
+            full_gain_direct=0.0,
+            full_after_consecutive_direct=2,
+            decay_factor=0.5,
+            relief_factor=0.4,
+        ),
+        psi_backpressure=PsiBackpressureConfig(
+            some_threshold=6.0, full_threshold=100.0, target_margin_kb=200
+        ),
+        swap_cost=SwapCostConfig(
+            swap_cost_some_per_mb=2.5,
+            compress_ms_per_mb=5.0,
+            scope=SCOPE_ALL,
+        ),
+        swap_total_kb=0,
     )
 
 
@@ -173,9 +208,75 @@ def bench_cost_benefit_grid() -> None:
     check_budget("cost_benefit_grid", elapsed, COST_BENEFIT_GRID_BUDGET_MS, detail)
 
 
+def bench_cost_benefit_zram_grid() -> None:
+    """200 轮 × 走查 I 的 4 轴 4 点网格（zram_limit × compress_ratio）+ 两个 pareto + score。"""
+    base = _zram_cfg()
+    iterations = 200
+    start = time.perf_counter()
+    report = None
+    ranked = None
+    front = None
+    front_zram = None
+    for _ in range(iterations):
+        report = run_cost_benefit_scan(
+            base,
+            lambda: [_e_process()],
+            E_STEPS,
+            some_thresholds=(6.0,),
+            swap_cost_some_per_mb=(2.5,),
+            zram_limit_kb=(300, 2_000),
+            compress_ratio=(2.0, 4.0),
+            free_kb=600,
+        )
+        front = report.pareto()
+        front_zram = report.pareto(
+            ("peak_some", "backpressure_compress_ms", "zram_peak_kb")
+        )
+        ranked = report.score({"peak_some": 1.0, "zram_peak_kb": 1.0})
+    elapsed = (time.perf_counter() - start) * 1000.0
+
+    assert report is not None and ranked is not None
+    assert len(report.rows) == 4
+    assert [(r.zram_limit_kb, r.compress_ratio) for r in report.rows] == [
+        (300, 2.0),
+        (300, 4.0),
+        (2_000, 2.0),
+        (2_000, 4.0),
+    ]
+    assert [r.peak_some for r in report.rows] == [24.465, 24.948, 25.93, 24.948]
+    assert [r.swapped_kb for r in report.rows] == [600, 798, 1_200, 798]
+    assert [r.backpressure_swapped_kb for r in report.rows] == [400, 532, 800, 532]
+    assert [r.compress_ms for r in report.rows] == [2.929, 3.897, 5.859, 3.897]
+    assert [r.backpressure_compress_ms for r in report.rows] == [1.953, 2.598, 3.906, 2.598]
+    assert [r.zram_peak_kb for r in report.rows] == [300, 197, 600, 197]
+    assert [r.zram_used_kb for r in report.rows] == [300, 197, 600, 197]
+    assert [(r.zram_limit_kb, r.compress_ratio) for r in front] == [(300, 2.0)]
+    assert [(r.zram_limit_kb, r.compress_ratio) for r in front_zram] == [
+        (300, 2.0),
+        (300, 4.0),
+    ]
+    assert [(r.zram_limit_kb, r.compress_ratio, s) for r, s in ranked] == [
+        (300, 2.0, 0.255583),
+        (300, 4.0, 0.329693),
+        (2_000, 4.0, 0.329693),
+        (2_000, 2.0, 2.0),
+    ]
+    detail = (
+        f"{iterations} iterations × 4-axis 4-point grid (4 points × {len(E_STEPS)} steps "
+        f"+ 2 pareto + score), avg {elapsed / (iterations * 4):.4f} ms/point; "
+        f"peak_some={[r.peak_some for r in report.rows]} "
+        f"swapped={[r.swapped_kb for r in report.rows]} "
+        f"zram_peak={[r.zram_peak_kb for r in report.rows]} "
+        f"front_zram={[(r.zram_limit_kb, r.compress_ratio) for r in front_zram]} "
+        f"ranked={[s for _, s in ranked]}"
+    )
+    check_budget("cost_benefit_zram_grid", elapsed, COST_BENEFIT_ZRAM_GRID_BUDGET_MS, detail)
+
+
 def main() -> int:
     bench_swap_cost_all_rounds()
     bench_cost_benefit_grid()
+    bench_cost_benefit_zram_grid()
     if failures:
         print("BENCH COST_BENEFIT FAILED: " + "; ".join(failures))
         return 1

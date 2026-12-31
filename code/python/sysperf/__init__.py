@@ -22,6 +22,6 @@
 - lmkd_whatif.py    LmkdConfig（ro.lmk.* / lmkd.* 轴）× PsiBackpressureConfig（backpressure.* 轴）× SwapCostConfig（swap_cost.* 轴）× SimConfig 标量字段（sim.* 轴：zram_limit_kb / compress_ratio / low_watermark_kb 等）参数联合 what-if：
                     run_grid 笛卡尔积逐点回放 MemorySimulator，WhatIfResult 提供 find/values/best/marginal（主效应）/pivot（两轴交叉表）/pivot3（三轴交叉表）/score（多指标 min–max 归一化加权评分排名）/rows
 - swap_cost.py       换出代价模型：SwapCostConfig（swap_cost_some_per_mb / compress_ms_per_mb / scope="all"|"backpressure"）与 SwapCostModel（charged_kb / swap_cost_some / compress_ms），把换出代价从仅反压推广到全部换出
-- cost_benefit.py    代价-收益联合扫描预设：some_threshold × swap_cost_some_per_mb 网格 + CostBenefitRow 展开 + pareto 多指标帕累托前沿
+- cost_benefit.py    代价-收益联合扫描预设：some_threshold × swap_cost_some_per_mb（可选追加 backpressure.target_margin_kb / sim.zram_limit_kb / sim.compress_ratio 轴）网格 + CostBenefitRow 展开（含 zram_peak_kb / zram_used_kb）+ pareto 多指标帕累托前沿 + score 多指标加权评分
 - dumpsys_state.py  解析 dumpsys activity processes / dumpsys jobscheduler，回放进 keepalive_policy 做冻结状态与配额核对
 """

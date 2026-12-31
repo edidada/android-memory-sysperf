@@ -1,27 +1,32 @@
-"""代价-收益联合扫描预设：`some_threshold × swap_cost_some_per_mb` 的帕累托网格。
+"""代价-收益联合扫描预设：`some_threshold × swap_cost_some_per_mb`（可加 zram / 反压余量轴）的帕累托网格。
 
-对应知识点：`knowledge/12-end-to-end-reclaim-simulation.md` 第 7.10 节。
+对应知识点：`knowledge/12-end-to-end-reclaim-simulation.md` 第 7.10、7.12 节。
 
 第 7.8 节的 `lmkd_whatif.run_grid` 是通用笛卡尔积扫描；调 PSI 反压时最常问的一个具体问题是：
 **「把 some_threshold 调低换来更低的 some 峰值，要付出多少换出压缩代价？把换出代价系数算进来之后，这个收益还剩多少？」**
 本模块把这个问题的网格、字段提取与多指标帕累托前沿做成一个可单测、可微基准的预设：
 
 - 轴固定为 `backpressure.some_threshold`（反压触发阈值）× `swap_cost.swap_cost_some_per_mb`（换出代价系数，
-  配合 `base.swap_cost` 的 `compress_ms_per_mb` 与 `scope`）；
+  配合 `base.swap_cost` 的 `compress_ms_per_mb` 与 `scope`），并可选追加三个轴（按此顺序，前两轴保持在外层）：
+  `backpressure.target_margin_kb`（反压余量，7.12 节）、`sim.zram_limit_kb`（zram 上限）、
+  `sim.compress_ratio`（压缩比）；
 - `CostBenefitRow` 把每个点的 `summary()` 里代价 / 收益相关的字段展开成一行：
   收益侧 `peak_some`（some 峰值，越低越好）、`swapped_kb` / `backpressure_swapped_kb` / `reclaimed_file_kb`；
   代价侧 `compress_ms`（`swap_compress_ms` 全部换出压缩耗时）、`backpressure_compress_ms`（反压部分）、`kills`；
+  zram 侧 `zram_limit_kb` / `compress_ratio`（本点轴取值，未扫该轴时取 `base` 值）、`zram_peak_kb` / `zram_used_kb`；
 - `CostBenefitReport.pareto(metrics)` 求多指标帕累托前沿（所有指标统一按「越小越好」，不被任何其他点支配）；
-- `report.grid` 仍是 `WhatIfResult`，可继续用 `marginal` / `pivot` 查主效应与两轴交互。
+- `CostBenefitReport.score(weights, *, maximize=())` 对行做 min–max 归一化加权评分排名（规则同
+  `lmkd_whatif.WhatIfResult.score`）；
+- `report.grid` 仍是 `WhatIfResult`，可继续用 `marginal` / `pivot` / `pivot3` 查主效应与交互。
 
-约束（`ValueError`）：`base.psi_backpressure` 与 `base.swap_cost` 必须都已设置；两个取值序列不能为空；
+约束（`ValueError`）：`base.psi_backpressure` 与 `base.swap_cost` 必须都已设置；各取值序列不能为空；
 点数上限沿用 `lmkd_whatif.run_grid` 的 `max_points`（默认 256），非法组合以 `参数组合 {...} 非法:` 报出。
 所有数值都是教学模型的确定性回放结果，不是真机标定。
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from .lmkd_whatif import WhatIfPoint, WhatIfResult, run_grid
 from .reclaim_sim import SimConfig, SimProcess
@@ -53,6 +58,9 @@ COST_METRICS: Tuple[str, ...] = (
 
 SOME_THRESHOLD_AXIS = "backpressure.some_threshold"
 SWAP_COST_AXIS = "swap_cost.swap_cost_some_per_mb"
+TARGET_MARGIN_AXIS = "backpressure.target_margin_kb"
+ZRAM_LIMIT_AXIS = "sim.zram_limit_kb"
+COMPRESS_RATIO_AXIS = "sim.compress_ratio"
 
 
 @dataclass(frozen=True)
@@ -69,6 +77,11 @@ class CostBenefitRow:
     backpressure_compress_ms: float  # 其中反压换出部分的压缩耗时（ms）
     kills: int  # 杀进程次数
     backpressure_steps: int  # 触发反压的步数
+    target_margin_kb: int = 0  # 本点反压余量（未扫该轴时 = base.psi_backpressure.target_margin_kb）
+    zram_limit_kb: int = 0  # 本点 zram 上限（未扫该轴时 = base.zram_limit_kb）
+    compress_ratio: float = 2.0  # 本点压缩比（未扫该轴时 = base.compress_ratio）
+    zram_peak_kb: int = 0  # 回放过程中 zram 占用峰值（summary()["zram_peak_kb"]）
+    zram_used_kb: int = 0  # 回放结束时 zram 占用（summary()["zram_used_kb"]）
 
     @property
     def total_reclaimed_kb(self) -> int:
@@ -87,27 +100,64 @@ def _row_metric(row: CostBenefitRow, name: str) -> float:
 
 @dataclass(frozen=True)
 class CostBenefitReport:
-    """`run_cost_benefit_scan` 的返回值：原始网格 + 展开后的代价-收益行。"""
+    """`run_cost_benefit_scan` 的返回值：原始网格 + 展开后的代价-收益行。
+
+    新增三个可选轴只记录「本次扫描传入的取值序列」，未扫描的轴为 `()`（对应行字段取 `base` 的值）。
+    """
 
     grid: WhatIfResult
     some_thresholds: Tuple[float, ...]
     swap_cost_some_per_mb: Tuple[float, ...]
     rows: Tuple[CostBenefitRow, ...]
+    target_margin_kb: Tuple[int, ...] = ()
+    zram_limit_kb: Tuple[int, ...] = ()
+    compress_ratio: Tuple[float, ...] = ()
 
     def __len__(self) -> int:
         return len(self.rows)
 
-    def find(self, some_threshold: float, swap_cost_some_per_mb: float) -> CostBenefitRow:
-        """按 `(some_threshold, swap_cost_some_per_mb)` 查唯一的点；找不到抛 KeyError。"""
-        for row in self.rows:
-            if (
-                row.some_threshold == some_threshold
-                and row.swap_cost_some_per_mb == swap_cost_some_per_mb
-            ):
-                return row
-        raise KeyError(
-            f"没有 some_threshold={some_threshold!r}、swap_cost_some_per_mb={swap_cost_some_per_mb!r} 的点"
-        )
+    def find(
+        self,
+        some_threshold: float,
+        swap_cost_some_per_mb: float,
+        *,
+        target_margin_kb: Optional[int] = None,
+        zram_limit_kb: Optional[int] = None,
+        compress_ratio: Optional[float] = None,
+    ) -> CostBenefitRow:
+        """按 `(some_threshold, swap_cost_some_per_mb[, target_margin_kb, zram_limit_kb, compress_ratio])` 查点。
+
+        - 只给部分键时要求匹配唯一：无匹配抛 `KeyError`，匹配到多个点抛 `ValueError`
+          （提示补全 `target_margin_kb / zram_limit_kb / compress_ratio` 中未给的轴）。
+        """
+        wanted: Dict[str, Any] = {
+            "some_threshold": some_threshold,
+            "swap_cost_some_per_mb": swap_cost_some_per_mb,
+        }
+        if target_margin_kb is not None:
+            wanted["target_margin_kb"] = target_margin_kb
+        if zram_limit_kb is not None:
+            wanted["zram_limit_kb"] = zram_limit_kb
+        if compress_ratio is not None:
+            wanted["compress_ratio"] = compress_ratio
+        matched = [
+            row
+            for row in self.rows
+            if all(getattr(row, name) == value for name, value in wanted.items())
+        ]
+        if not matched:
+            given = ", ".join(f"{name}={value!r}" for name, value in wanted.items())
+            raise KeyError(f"没有 {given} 的点")
+        if len(matched) > 1:
+            rest = [
+                name
+                for name in ("target_margin_kb", "zram_limit_kb", "compress_ratio")
+                if name not in wanted
+            ]
+            raise ValueError(
+                f"{wanted} 匹配到 {len(matched)} 个点，请补全其余轴: {', '.join(rest)}"
+            )
+        return matched[0]
 
     def pareto(self, metrics: Sequence[str] = PARETO_METRICS) -> List[CostBenefitRow]:
         """多指标帕累托前沿（所有指标都按「越小越好」），保持网格顺序。
@@ -142,12 +192,76 @@ class CostBenefitReport:
             raise KeyError(f"没有 some_threshold={some_threshold!r} 的点")
         return matched
 
+    def rows_by_zram_limit(self, zram_limit_kb: int) -> List[CostBenefitRow]:
+        """取某个 `sim.zram_limit_kb` 下的所有行（保持网格顺序）；无匹配抛 KeyError。"""
+        matched = [r for r in self.rows if r.zram_limit_kb == zram_limit_kb]
+        if not matched:
+            raise KeyError(f"没有 zram_limit_kb={zram_limit_kb!r} 的点")
+        return matched
 
-def _row_from_point(point: WhatIfPoint) -> CostBenefitRow:
+    def score(
+        self,
+        weights: Mapping[str, float],
+        *,
+        maximize: Sequence[str] = (),
+    ) -> List[Tuple[CostBenefitRow, float]]:
+        """多指标加权评分（指标名 = `CostBenefitRow` 字段 / 属性名），规则与 `WhatIfResult.score` 相同。
+
+        - 默认所有指标「越小越好」：`norm = (x − min) / (max − min)`；列在 `maximize` 里的指标
+          「越大越好」：`norm = (max − x) / (max − min)`；某指标在所有行上取值相同（`max == min`）→ `norm = 0.0`；
+        - 得分越小越好：`score = round(Σ weight × norm, 6)`；返回 `[(row, score), ...]`，按 score 升序
+          （稳定排序，并列保持网格顺序）；
+        - 校验：`weights` 为空、权重非数值 / 为负、`maximize` 含不在 `weights` 里的指标、未知指标 → `ValueError`。
+        """
+        if not weights:
+            raise ValueError("weights 不能为空")
+        names = list(weights.keys())
+        w: Dict[str, float] = {}
+        for name in names:
+            val = weights[name]
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
+                raise ValueError(f"权重 {name!r} 不是数值: {val!r}")
+            if val < 0:
+                raise ValueError(f"权重 {name!r} 不能为负: {val!r}")
+            w[name] = float(val)
+        max_set = set(maximize)
+        extra = sorted(max_set - set(names))
+        if extra:
+            raise ValueError(f"maximize 含有不在 weights 中的指标: {extra[0]!r}")
+        if not self.rows:
+            return []
+        raw: Dict[str, List[float]] = {
+            name: [_row_metric(row, name) for row in self.rows] for name in names
+        }
+        lo = {name: min(vals) for name, vals in raw.items()}
+        hi = {name: max(vals) for name, vals in raw.items()}
+        scored: List[Tuple[CostBenefitRow, float]] = []
+        for i, row in enumerate(self.rows):
+            total = 0.0
+            for name in names:
+                span = hi[name] - lo[name]
+                if span <= 0.0:
+                    norm = 0.0
+                elif name in max_set:
+                    norm = (hi[name] - raw[name][i]) / span
+                else:
+                    norm = (raw[name][i] - lo[name]) / span
+                total += w[name] * norm
+            scored.append((row, round(total, 6)))
+        scored.sort(key=lambda item: item[1])
+        return scored
+
+
+def _row_from_point(point: WhatIfPoint, base: SimConfig) -> CostBenefitRow:
     summary: Dict[str, Any] = point.summary
+    params: Dict[str, Any] = point.params
+    if base.psi_backpressure is None:
+        raise ValueError(
+            "代价-收益扫描需要 base 配置已设置 psi_backpressure（PsiBackpressureConfig）"
+        )
     return CostBenefitRow(
-        some_threshold=point.params[SOME_THRESHOLD_AXIS],
-        swap_cost_some_per_mb=point.params[SWAP_COST_AXIS],
+        some_threshold=params[SOME_THRESHOLD_AXIS],
+        swap_cost_some_per_mb=params[SWAP_COST_AXIS],
         peak_some=summary["psi_peak_some_avg10"],
         swapped_kb=summary["swapped_kb"],
         backpressure_swapped_kb=summary["backpressure_swapped_kb"],
@@ -156,6 +270,13 @@ def _row_from_point(point: WhatIfPoint) -> CostBenefitRow:
         backpressure_compress_ms=summary["backpressure_compress_ms"],
         kills=summary["kills"],
         backpressure_steps=summary["backpressure_steps"],
+        target_margin_kb=params.get(
+            TARGET_MARGIN_AXIS, base.psi_backpressure.target_margin_kb
+        ),
+        zram_limit_kb=params.get(ZRAM_LIMIT_AXIS, base.zram_limit_kb),
+        compress_ratio=params.get(COMPRESS_RATIO_AXIS, base.compress_ratio),
+        zram_peak_kb=summary["zram_peak_kb"],
+        zram_used_kb=summary["zram_used_kb"],
     )
 
 
@@ -166,15 +287,21 @@ def run_cost_benefit_scan(
     *,
     some_thresholds: Sequence[float] = DEFAULT_SOME_THRESHOLDS,
     swap_cost_some_per_mb: Sequence[float] = DEFAULT_SWAP_COST_SOME_PER_MB,
+    target_margin_kb: Optional[Sequence[int]] = None,
+    zram_limit_kb: Optional[Sequence[int]] = None,
+    compress_ratio: Optional[Sequence[float]] = None,
     free_kb: Optional[int] = None,
     max_points: int = 256,
 ) -> CostBenefitReport:
-    """代价-收益联合扫描预设：`backpressure.some_threshold` × `swap_cost.swap_cost_some_per_mb`。
+    """代价-收益联合扫描预设：`backpressure.some_threshold` × `swap_cost.swap_cost_some_per_mb`（+ 可选三轴）。
 
     - 要求 `base.psi_backpressure` 与 `base.swap_cost` 均已设置（反压阈值 + 换出代价模型），否则 `ValueError`；
-    - 两个取值序列都不能为空（`ValueError("some_thresholds 不能为空" / "swap_cost_some_per_mb 不能为空")`）；
-    - 其余校验（`max_points`、非法组合 `参数组合 {...} 非法:`）复用 `lmkd_whatif.run_grid`；
-    - 网格顺序：`some_thresholds` 为外层轴、`swap_cost_some_per_mb` 为内层轴。
+    - 取值序列都不能为空（`ValueError("some_thresholds 不能为空" / "swap_cost_some_per_mb 不能为空" /
+      "target_margin_kb 不能为空" / "zram_limit_kb 不能为空" / "compress_ratio 不能为空")`）；
+    - `target_margin_kb` / `zram_limit_kb` / `compress_ratio` 默认 `None` = 不扫该轴（该轴取 `base` 的配置值，
+      网格仍是原来两轴，行字段记录 `base` 值）；传入序列后按 `backpressure.target_margin_kb` →
+      `sim.zram_limit_kb` → `sim.compress_ratio` 的顺序追加为内层轴（前两轴始终在外层）；
+    - 其余校验（`max_points`、非法组合 `参数组合 {...} 非法:`）复用 `lmkd_whatif.run_grid`。
     """
     if base.psi_backpressure is None:
         raise ValueError(
@@ -188,21 +315,46 @@ def run_cost_benefit_scan(
         raise ValueError("some_thresholds 不能为空")
     if not costs:
         raise ValueError("swap_cost_some_per_mb 不能为空")
+    margins: Tuple[int, ...] = ()
+    if target_margin_kb is not None:
+        margins = tuple(target_margin_kb)
+        if not margins:
+            raise ValueError("target_margin_kb 不能为空")
+    zrams: Tuple[int, ...] = ()
+    if zram_limit_kb is not None:
+        zrams = tuple(zram_limit_kb)
+        if not zrams:
+            raise ValueError("zram_limit_kb 不能为空")
+    ratios: Tuple[float, ...] = ()
+    if compress_ratio is not None:
+        ratios = tuple(compress_ratio)
+        if not ratios:
+            raise ValueError("compress_ratio 不能为空")
+    axes: Dict[str, Sequence[Any]] = {
+        SOME_THRESHOLD_AXIS: thresholds,
+        SWAP_COST_AXIS: costs,
+    }
+    if margins:
+        axes[TARGET_MARGIN_AXIS] = margins
+    if zrams:
+        axes[ZRAM_LIMIT_AXIS] = zrams
+    if ratios:
+        axes[COMPRESS_RATIO_AXIS] = ratios
     grid = run_grid(
         base,
         processes_factory,
         steps,
-        {
-            SOME_THRESHOLD_AXIS: thresholds,
-            SWAP_COST_AXIS: costs,
-        },
+        axes,
         free_kb=free_kb,
         max_points=max_points,
     )
-    rows = tuple(_row_from_point(point) for point in grid.points)
+    rows = tuple(_row_from_point(point, base) for point in grid.points)
     return CostBenefitReport(
         grid=grid,
         some_thresholds=thresholds,
         swap_cost_some_per_mb=costs,
         rows=rows,
+        target_margin_kb=margins,
+        zram_limit_kb=zrams,
+        compress_ratio=ratios,
     )

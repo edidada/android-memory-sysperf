@@ -852,7 +852,9 @@ min_free_kb / kills / backpressure_steps / backpressure_compress_ms` 全部相�
 **与真实内核的差距（针对本节）**：`scope="all"` 仍只是把换出量线性折算成压缩耗时和 some 增量——`swap_cost.scope` 只改计费、
 不改回收节奏（真实内核里压缩成本会通过 CPU 争用反过来影响回收速度与分配延迟）；zstd/lz4 压缩率随页内容变化、
 zram 换入缺页（swap-in）、写回（writeback）、`watermark_boost` 与 per-cgroup PSI 都未建模；
-联合扫描仍限定 `some_threshold × swap_cost_some_per_mb` 两轴，`zram_limit_kb` / `compress_ratio` / `target_margin_kb` 可另行用 `run_grid` 组合；
+联合扫描最初限定 `some_threshold × swap_cost_some_per_mb` 两轴；第 7.12 节已把 `target_margin_kb`（`backpressure.target_margin_kb`）、
+`zram_limit_kb`（`sim.zram_limit_kb`）、`compress_ratio`（`sim.compress_ratio`）作为可选轴接进同一个预设网格（最多 5 轴），
+并在 `CostBenefitRow` 里补上 `zram_peak_kb / zram_used_kb` 与 `CostBenefitReport.score` 加权评分；
 所有系数与阈值都是教学取值，不能当作真机标定结论。
 
 ### 7.11 what-if 轴扩展到 `sim.*`（zram / 水位参数）+ 三轴交叉表 `pivot3` + 多指标加权评分 `score`
@@ -924,6 +926,100 @@ alloc 后 free 400 ∈ [300, 500) → **kswapd**，目标 low，`need = low − 
 完全由人给，不是真机 ROI/功耗折中；`sim.*` 只覆盖 `SimConfig` 标量数值字段，嵌套配置仍走各自前缀轴；
 所有结论基于教学模型，方向性可信、数值不可当标定。
 
+### 7.12 代价-收益预设网格扩展到 zram / 反压余量轴（5 轴）+ `score`（`cost_benefit.py`）
+
+7.10 节的 `run_cost_benefit_scan` 只固定扫 `some_threshold × swap_cost_some_per_mb` 两轴，`zram_limit_kb` /
+`compress_ratio` / `target_margin_kb` 要改只能手改 `base` 重扫（7.10 节差距段也留了这一条）；7.11 节的 `sim.*` 轴虽然
+能扫 zram 参数，但代价-收益行（`CostBenefitRow`）里没有 zram 指标，也没有把代价-收益行拿来做多指标评分的方法。
+本节把预设网格补齐：
+
+| 对象 | 口径 |
+| --- | --- |
+| `run_cost_benefit_scan` 新参数 | `target_margin_kb: Optional[Sequence[int]] = None`、`zram_limit_kb: Optional[Sequence[int]] = None`、`compress_ratio: Optional[Sequence[float]] = None`；`None` = 不扫该轴（网格仍是原两轴、行字段取 `base` 的值，**100% 向后兼容**）；传序列则按 `backpressure.target_margin_kb`（`TARGET_MARGIN_AXIS`）→ `sim.zram_limit_kb`（`ZRAM_LIMIT_AXIS`）→ `sim.compress_ratio`（`COMPRESS_RATIO_AXIS`）顺序追加为内层轴（`backpressure.some_threshold` 始终最外层、`swap_cost.swap_cost_some_per_mb` 次之）；空序列 `ValueError("target_margin_kb 不能为空" / "zram_limit_kb 不能为空" / "compress_ratio 不能为空")`；非法取值由 `MemorySimulator` 校验后被 `run_grid` 包成 `参数组合 {...} 非法`（如 `compress_ratio=1.0`、`zram_limit_kb=-1`、`target_margin_kb=-5`） |
+| `CostBenefitRow` 新字段（带默认值，旧行构造不变） | `target_margin_kb` / `zram_limit_kb` / `compress_ratio`：本点轴取值（未扫该轴时取 `base.psi_backpressure.target_margin_kb` / `base.zram_limit_kb` / `base.compress_ratio`）；`zram_peak_kb` / `zram_used_kb`：取自 `summary()["zram_peak_kb"]` / `summary()["zram_used_kb"]`（回放中 zram 占用峰值 / 结束时占用），可直接作为 `pareto(metrics)` 与 `score` 的指标名 |
+| `CostBenefitReport` 新字段 | `target_margin_kb` / `zram_limit_kb` / `compress_ratio`：本次扫描传入的取值序列，未扫描的轴为 `()` |
+| `CostBenefitReport.find(some, cost, *, target_margin_kb=None, zram_limit_kb=None, compress_ratio=None)` | 只给部分键时要求匹配唯一：无匹配 `KeyError`，匹配到多个点 `ValueError("{...} 匹配到 N 个点，请补全其余轴: ...")`；给全轴键（或旧两轴网格只给两键）返回唯一 `CostBenefitRow` |
+| `CostBenefitReport.rows_by_zram_limit(zram_limit_kb)` | 取某个 `sim.zram_limit_kb` 下的所有行（保持网格顺序）；无匹配 `KeyError` |
+| `CostBenefitReport.score(weights, *, maximize=())` | 指标名 = `CostBenefitRow` 字段 / 属性名（含 `total_reclaimed_kb`），规则与 7.11 节 `WhatIfResult.score` 完全一致：min–max 归一化、默认越小越好、`maximize` 越大越好、`max==min` 记 0.0、`round(Σ weight × norm, 6)`、按 score 升序稳定排序；空 `weights` / 非数值或负权重 / `maximize` 越界 → `ValueError`，未知指标 `ValueError("未知的 CostBenefitRow 指标 ...")` |
+
+**走查 I：zram 上限 × 压缩比 2×2（`tests/test_cost_benefit_zram.py`）**
+
+底配置：`SimConfig(mem_total_kb=10_000, low_watermark_kb=500, min_watermark_kb=300, zram_limit_kb=2_000,
+compress_ratio=2.0, kill_timeout_ms=1_000, reclaim_adj_threshold=900)`，`psi` 系数 `8.0 / 15.0 / 0.0 / 2 / 0.5 / 0.4`，
+`psi_backpressure=PsiBackpressureConfig(some_threshold=6.0, full_threshold=100.0, target_margin_kb=200)`，
+`swap_cost=SwapCostConfig(swap_cost_some_per_mb=2.5, compress_ms_per_mb=5.0, scope="all")`——这里用 5.0 / 2.5 而不是
+走查 G 的 5.12 / 2.56，是因为二者是二进制可精确表示的数，`swap_compress_ms = round(charged × 5.0 / 1024, 3)` 的手算结果
+不会卡在四舍五入边界上；进程 `com.example.cached`（pid 100、adj 900、anon 1 200、file 200）、`free_kb=600`、
+步 `(0, 350) (1 000, 350)`；`mem_total_kb=10_000` 使最小空闲 400 kB → 空闲比例 4% 只到 `MEDIUM`，不会误触 CRITICAL 杀进程。
+轴 `some_thresholds=(6.0,)` × `swap_cost_some_per_mb=(2.5,)` × `sim.zram_limit_kb=(300, 2 000)` ×
+`sim.compress_ratio=(2.0, 4.0)`（4 点，`kills` 全 0）：
+
+| 点 (zram_limit, ratio) | 步 | 动作 | 常规换出 | 反压换出 | 计费 kB | 本步压缩 / 反压耗时 | some 轨迹 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| p1 (300, 2.0) | 第 1 步 direct | 文件页 200 → free 450；换出 100 → free 500；反压目标 700 再换 400 → zram 250 | 100 | 400 | 500 | 2.441 / 1.953 | observe 15.0 → +1.221 → **16.221** |
+| p1 (300, 2.0) | 第 2 步 kswapd | free 350；zram 余量 50 → 容量 100，只换出 100 → free 400；反压触发但 zram 满（余量 0）换不出 | 100 | 0 | 100 | 0.488 / 0.0 | observe 24.221 → +0.244 → **24.465** |
+| p2 (300, 4.0) / p4 (2 000, 4.0) | 第 1 步 direct | 文件页 200 → 450；`x_need=ceil(50×4/3)=67`、cost 16 → free 501；反压 `need=199` → `x_need=266`、cost 66 → free 701（zram 82） | 67 | 266 | 333 | 1.626 / 1.299 | observe 15.0 → +0.813 → **15.813** |
+| p2 / p4 | 第 2 步 kswapd | free 351；换出 199（cost 49）→ 501；反压再换出 266（cost 66）→ 701（zram 197） | 199 | 266 | 465 | 2.271 / 1.299 | observe 23.813 → +1.135 → **24.948** |
+| p3 (2 000, 2.0) | 第 1 步 direct | 同 p1 第 1 步（zram 250） | 100 | 400 | 500 | 2.441 / 1.953 | 16.221 |
+| p3 (2 000, 2.0) | 第 2 步 kswapd | free 350；换出 300（cost 150）→ 500；反压再换出 400（cost 200）→ 700（zram 600） | 300 | 400 | 700 | 3.418 / 1.953 | observe 24.221 → +1.709 → **25.93** |
+
+`CostBenefitRow` 汇总（行顺序：threshold → cost → zram_limit → compress_ratio，最后者最快）：
+
+| 点 (zram_limit, ratio) | `peak_some` | `swapped_kb` | `bp_swapped_kb` | `bp_steps` | `compress_ms` | `bp_compress_ms` | `zram_peak_kb` | `zram_used_kb` | `min_free_kb` |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| p1 (300, 2.0) | 24.465 | 600 | 400 | 2 | 2.929 | 1.953 | 300 | 300 | 400 |
+| p2 (300, 4.0) | 24.948 | 798 | 532 | 2 | 3.897 | 2.598 | 197 | 197 | 701 |
+| p3 (2 000, 2.0) | 25.93 | 1 200 | 800 | 2 | 5.859 | 3.906 | 600 | 600 | 700 |
+| p4 (2 000, 4.0) | 24.948 | 798 | 532 | 2 | 3.897 | 2.598 | 197 | 197 | 701 |
+
+（`min_free_kb` 不在行里，取自 `report.grid.points[i].summary`；四点都是第 1 步 direct、第 2 步 kswapd，`kills=0`、
+`psi_full_avg10=0.0`、`swap_cost_some` 依次 1.465 / 1.948 / 2.93 / 1.948。）
+
+解读：
+- **zram 上限 300 在 ratio=2.0 时成为硬瓶颈**：第 1 步反压就把 250 kB zram 打满，第 2 步只剩 50 kB 余量
+  （容量 `50×2=100` kB 原始页），总换出只有 600 kB（对比上限 2 000 的 1 200 kB），`zram_peak_kb=300` 满载、
+  `min_free_kb` 被压在 400（上限 2 000 时是 700）——代价是**空闲余量变薄**（下一步更易掉进 direct）；
+- **压缩比 4.0 时上限 300 与 2 000 完全等价**：`zram_peak_kb=197 < 300` 没打满，p2 与 p4 的换出 / 压缩 / some 全同；
+- **压缩比越高越省代价**：同为不设限（p3 vs p4），ratio 4.0 换出 798 vs 1 200、压缩耗时 3.897 vs 5.859 ms、
+  some 峰值 24.948 vs 25.93——代价项下来了，但每步也少了 near-low 的换出余量（free 701 vs 700 基本持平）；
+- **帕累托前沿随指标变化**：默认指标 `(peak_some, backpressure_compress_ms, kills)` 只剩 `p1 (300, 2.0)`
+  （它同时有最低 some 峰值和最低压缩耗时，p2/p4 向量相同去重、p3 被支配）；把 `zram_peak_kb` 加入指标后
+  前沿变成 `[p1, p2]`——p2 的 zram 占用只有 197（p1 是 300），「代价低 vs zram 占用高」才是真实权衡；
+  只看 `zram_peak_kb` 时前沿是 `[p2]`（p2 / p4 并列 197，去重保留先出现的 p2）。
+
+**`CostBenefitReport.score`（走查 I 同 4 行）**
+
+`score({"peak_some": 1.0, "zram_peak_kb": 1.0})`：`peak_some` 极差 `25.93 − 24.465 = 1.465`、`zram_peak_kb` 极差
+`600 − 197 = 403`：
+
+| 排名 | 点 (zram_limit, ratio) | `peak_some` 归一化 | `zram_peak_kb` 归一化 | score |
+| --- | --- | --- | --- | --- |
+| 1 | p1 (300, 2.0) | 0.0 | 103/403 = 0.255583 | **0.255583** |
+| 2 | p2 (300, 4.0) | 0.483/1.465 = 0.329693 | 0.0 | **0.329693** |
+| 2（并列） | p4 (2 000, 4.0) | 0.329693 | 0.0 | **0.329693** |
+| 4 | p3 (2 000, 2.0) | 1.0 | 1.0 | **2.0** |
+
+- `maximize=("zram_peak_kb",)` 反向归一化后排名变为 p1 (0.744417) → p3 (1.0) → p2 / p4 (1.329693)——
+  zram 占用越低越「好」，但 p2/p4 在 `peak_some` 上仍输给 p1，说明权重方向一改，结论就从「省代价」切到「省 zram」；
+- 单指标 `{"zram_peak_kb": 1.0}`：p2 / p4 得 0.0 并列第一（稳定排序保持网格顺序），p1 0.255583，p3 1.0；
+- 评分和 7.11 节一样只是粗筛：p1 排第一是因为它的 `peak_some` 最低 + zram 占用只有 300（没到 600），
+  但它的 `swapped_kb=600` 恰恰说明 zram 被容量卡住、空闲只回到 400——必须配合上表的 `min_free_kb` / `swapped_kb` 一起读。
+
+**反压余量轴 `target_margin_kb`（走查 I 同底配置，`target_margin_kb=(0, 200)` × `zram_limit_kb=(300, 2 000)`，ratio=2.0）**
+
+- `target_margin_kb=0` → 反压目标 = `low + 0 = 500`：正常回收后 `free` 恰好 500，`free < 500` 不成立 → **反压永不触发**
+  （`backpressure_steps=0`、`bp_swapped_kb=0`、`bp_compress_ms=0.0`）；第 2 步 alloc 350 后 free 150 < min 300 →
+  两步都是 direct reclaim（`kswapd_steps=0`、`direct_reclaim_steps=2`、`psi_full_avg10` 仍 0 因 `full_gain_direct=0`）；
+  上限 300 时换出 100+500=600（zram 满载 300、free 400、`peak_some=31.465`、`compress_ms=2.929`），
+  上限 2 000 时换出 100+700=800（zram 400、free 500、`peak_some=31.953`、`compress_ms=3.906`）；
+- `target_margin_kb=200` → 与走查 I 的 p1 / p3 逐字段一致（反压两步都触发，`peak_some` 24.465 / 25.93）——
+  余量把「两步 direct + some 31.5」换成「direct + kswapd + some 24.5」，代价是反压提前换出与压缩耗时（1.953 vs 0.0 ms 反压部分）。
+
+**与真实内核的差距（针对本节）**：新增轴只是把 `run_grid` 已有的 `backpressure.*` / `sim.*` 能力接进代价-收益预设，
+`cost_benefit` 仍假设各轴独立可加（没有把 zram 容量上限与 PSI 动态做成反馈环）；`score` 的权重与
+`maximize` 完全由人给，且行指标里没有功耗 / 延迟数据；`zram_peak_kb` 只反映本段 2 步回放，不代表稳态；
+所有数值仍是教学模型确定性回放，不是真机标定。
+
 ## 8. 与真实内核 / LMKD 的差距
 
 1. **kswapd 是异步的**：模型里 kswapd 步把空闲补到 low 是"瞬时完成"，现实里回收速度跟不上
@@ -958,7 +1054,7 @@ alloc 后 free 400 ∈ [300, 500) → **kswapd**，目标 low，`need = low − 
    默认 0.0）建模，且第 7.10 节通过 `SimConfig.swap_cost`（`SwapCostConfig`，`scope="all"` / `"backpressure"`）把代价推广到全部换出，
    并给出 `some_threshold × swap_cost_some_per_mb` 的代价-收益联合扫描预设（`cost_benefit.run_cost_benefit_scan` + 帕累托前沿），
    但代价仍只是线性近似、未建模 zram 换入与 per-cgroup PSI，`swap_cost.scope` 也只改计费不改回收节奏；
-   `SimConfig` 自身的标量数值字段（`compress_ratio` / `zram_limit_kb` / `low_watermark_kb` 等 11 个）已由第 7.11 节的 `sim.*` 轴纳入联合扫描（`pivot3` 三轴交叉表 + `score` 多指标 min–max 加权评分）。
+   `SimConfig` 自身的标量数值字段（`compress_ratio` / `zram_limit_kb` / `low_watermark_kb` 等 11 个）已由第 7.11 节的 `sim.*` 轴纳入联合扫描（`pivot3` 三轴交叉表 + `score` 多指标 min–max 加权评分）；第 7.12 节进一步把 `backpressure.target_margin_kb` / `sim.zram_limit_kb` / `sim.compress_ratio` 三个轴接进代价-收益预设网格（5 轴），`CostBenefitRow` 补 `zram_peak_kb / zram_used_kb` 并新增 `CostBenefitReport.score`。
 
 ## 9. 面试问答
 
@@ -1058,6 +1154,17 @@ alloc 后 free 400 ∈ [300, 500) → **kswapd**，目标 low，`need = low − 
     `(point, score)`）——它适合粗筛候选点，但会丢掉「为什么」：`(2.0, 20, 500)` 在 `swapped_kb + zram_used_kb` 等权下排名第一，
     只是因为 zram 满导致只换出 40 kB（free 420 没回到 low），不代表配置更优；所以评分要配合 `pivot3` / `marginal` 解读，
     还要注意 `first_kill_step` 在无 kill 网格里是 `None`、不能进 `score`。
+17. **调 zram 参数（容量上限 / 压缩比）和反压余量时，怎样把「代价-收益」账本合起来看？**
+    7.12 节把 `backpressure.target_margin_kb`、`sim.zram_limit_kb`、`sim.compress_ratio` 三个轴接进
+    `run_cost_benefit_scan`（最多 5 轴，`None` 不扫该轴保持向后兼容），`CostBenefitRow` 补上本点轴取值与
+    `zram_peak_kb / zram_used_kb`，`CostBenefitReport` 新增多轴 `find` / `rows_by_zram_limit` / `score`。
+    走查 I（`mem_total_kb=10_000`、`swap_cost_some_per_mb=2.5`、`compress_ms_per_mb=5.0`、`scope="all"`、
+    轴 `sim.zram_limit_kb ∈ {300, 2 000}` × `sim.compress_ratio ∈ {2.0, 4.0}`）给出三点面试结论：
+    ① 上限 300 在 ratio 2.0 时是硬瓶颈——第 1 步反压就把 zram 打满（250），第 2 步只换出 100，总换出 600 vs 1 200、
+    `min_free_kb` 400 vs 700（余量变薄）；② ratio 4.0 时上限 300 与 2 000 完全等价（峰值 197 < 300）；
+    ③ 默认帕累托前沿只剩 `(300, 2.0)`，把 `zram_peak_kb` 加入指标后变成 `[(300, 2.0), (300, 4.0)]`——
+    代价低（1.953 ms）与 zram 占用低（197 kB）是真实权衡；`target_margin_kb=0` 时反压永不触发（正常回收补到 low 就停），
+    两步全变 direct、`peak_some` 从 24.465 抬到 31.465。回答时要强调：**先看瓶颈（容量还是压缩比），再谈代价-收益**。
 
 ## 10. 自查清单
 
@@ -1096,3 +1203,7 @@ alloc 后 free 400 ∈ [300, 500) → **kswapd**，目标 low，`need = low − 
 - [ ] 能说清 `sim.*` 轴只接受 `SimConfig` 的 11 个标量数值字段（嵌套配置 / bool / str 被拒），且无前提条件、非法取值由 `MemorySimulator` 校验后被包成 `参数组合 {...} 非法`（7.11 节）
 - [ ] 能手算走查 H：`swapped_kb` [40, 40, 200, 400, 80, 80, 134, 267]、`zram_used_kb` [20, 20, 100, 200, 20, 20, 33, 66]、`min_free_kb` [420, 420, 500, 600, 460, 460, 501, 601]，并解释 `zram_limit_kb=20` 时提高 `low_watermark_kb` 为什么无效（7.11 节）
 - [ ] 能手算走查 H 的 `score({"swapped_kb": 1.0, "zram_used_kb": 1.0})` 排名（0.0 / 0.111111 / 0.333333 / 0.886111 / 0.888889 / 2.0），并解释为什么评分第一的 `(2.0, 20, 500)` 不能直接当选（zram 满导致换出能力受限），以及 `maximize` 反向归一化与 `first_kill_step=None` 不能评分
+- [ ] 能说清 `run_cost_benefit_scan` 三个新可选轴（`target_margin_kb` / `zram_limit_kb` / `compress_ratio`）的默认语义（`None` = 不扫、取 `base`、向后兼容）、轴顺序（前两轴最外、`compress_ratio` 最快）与空序列 / 非法取值报错口径（7.12 节）
+- [ ] 能手算走查 I 的 4 行核心指标：`peak_some` 24.465 / 24.948 / 25.93 / 24.948、`swapped_kb` 600 / 798 / 1 200 / 798、`zram_peak_kb` 300 / 197 / 600 / 197、`compress_ms` 2.929 / 3.897 / 5.859 / 3.897，并解释为什么 `zram_limit_kb=300` 时 ratio 2.0 是硬瓶颈而 ratio 4.0 不设限（197 < 300）
+- [ ] 能说清默认帕累托前沿为什么只剩 `(300, 2.0)`、加入 `zram_peak_kb` 后为什么变成 `[(300, 2.0), (300, 4.0)]`，以及 `target_margin_kb=0` 时为什么反压永不触发（`free < low + 0` 不成立）
+- [ ] 能手算走查 I 的 `score({"peak_some": 1.0, "zram_peak_kb": 1.0})` 排名（0.255583 / 0.329693 / 0.329693 / 2.0）与 `maximize=("zram_peak_kb",)` 后的反转（0.744417 / 1.0 / 1.329693 / 1.329693）
