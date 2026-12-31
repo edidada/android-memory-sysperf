@@ -361,6 +361,8 @@ def test_sim_refault_source_blocks_reclaim_effective_and_kills():
     tracker = sim.refault_tracker
     assert tracker is not None
     assert tracker.window_start_ms == 600
-    assert tracker.base_file_pages == 0
+    # 策略在 decide 内用本轮 MemorySample 重设窗口：file_cache_pages=800KB/4=200 页（kill 前采样值）
+    assert tracker.base_file_pages == 200
     assert tracker.init_refault_pages == 275
     assert tracker.prev_thrash_growth == 0
+    assert tracker.max_thrashing == 121
