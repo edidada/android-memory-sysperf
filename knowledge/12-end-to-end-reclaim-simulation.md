@@ -739,7 +739,7 @@ swap_cost_some_per_mb=2.56 或 0.0, compress_ms_per_mb=5.12 或 0.0))`；
 | 第 2 步 | alloc 350 → free 350 ∈ [300, 500) → kswapd：换出 300 → 500；some ≥ 6.0 → 反压换出 400 → 700 | observe +8.0 → some 23.0；压缩 0.0 | observe 16.0+8.0 = 24.0 → 反压换出 400 → 24.0+1.0 = 25.0；压缩 2.0 ms |
 | `summary()` | — | `psi_peak_some_avg10=23.0`、`backpressure_compress_ms=0.0` | `psi_peak_some_avg10=25.0`、`backpressure_compress_ms=4.0` |
 
-两组的 `swapped_kb=800`、`reclaimed_file_kb=200`、`zram_used_kb=600`、`backpressure_swapped_kb=800`、`min_free_kb=700`、
+两组的 `swapped_kb=1 200`（第 1 步常规换出 100 + 反压 400 = 500，第 2 步常规 300 + 反压 400 = 700；其中 `backpressure_swapped_kb=800`）、`reclaimed_file_kb=200`、`zram_used_kb=600`、`min_free_kb=700`、
 `kills=0` 完全一致——代价只改变 some 轨迹与压缩耗时，不改变回收账本。
 
 **代价可以改变压力等级（`test_swap_cost_can_lift_psi_level_from_none_to_low`）**：总内存压到 4 000 kB 时，

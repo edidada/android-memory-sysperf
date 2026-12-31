@@ -144,7 +144,7 @@ def test_walkthrough_e_zero_cost_baseline():
     # 第 2 步：free 700-350=350 ∈ [300, 500) → kswapd；再换出 300 → 500；反压再换出 400 → 700
     r2 = sim.step(350, 1_000)
     assert r2.action == KSWAPD
-    assert r2.reclaimed_file_kb == 0 and r2.swapped_kb == 300
+    assert r2.reclaimed_file_kb == 0 and r2.swapped_kb == 700  # 常规 300 + 反压 400
     assert r2.backpressure is True
     assert r2.backpressure_file_kb == 0 and r2.backpressure_swapped_kb == 400
     assert r2.backpressure_compress_ms == 0.0
@@ -158,7 +158,7 @@ def test_walkthrough_e_zero_cost_baseline():
     assert summary["backpressure_swapped_kb"] == 800
     assert summary["backpressure_compress_ms"] == 0.0
     assert summary["psi_peak_some_avg10"] == 23.0 and summary["psi_some_avg10"] == 23.0
-    assert summary["swapped_kb"] == 800 and summary["reclaimed_file_kb"] == 200
+    assert summary["swapped_kb"] == 1_200 and summary["reclaimed_file_kb"] == 200
     assert summary["kills"] == 0 and summary["psi_kills"] == 0
     assert summary["psi_triggered_steps"] == 0
     assert summary["zram_used_kb"] == 600 and summary["zram_peak_kb"] == 600
@@ -188,7 +188,7 @@ def test_walkthrough_e_swap_cost_raises_some_and_adds_compress_ms():
     summary = sim.summary()
     assert summary["backpressure_compress_ms"] == 4.0
     assert summary["psi_peak_some_avg10"] == 25.0 and summary["psi_some_avg10"] == 25.0
-    assert summary["backpressure_swapped_kb"] == 800 and summary["swapped_kb"] == 800
+    assert summary["backpressure_swapped_kb"] == 800 and summary["swapped_kb"] == 1_200
     assert summary["kills"] == 0 and summary["psi_kills"] == 0
     # 与基线相比：换出总量 / 空闲 / zram 不变，只有 some（23→25）与压缩耗时（0→4.0）变化
     base = MemorySimulator(_e_cfg(0.0, 0.0), [_e_process()], free_kb=600)
