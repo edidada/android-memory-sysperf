@@ -262,7 +262,7 @@ def test_cost_benefit_score_walkthrough():
 
 
 def test_cost_benefit_target_margin_axis_zero_vs_200():
-    """反压余量轴：`target_margin_kb=0` 时反压永不触发（正常回收补到 low 就停），全部压力走 direct。"""
+    """反压余量轴：`target_margin_kb=0` 时反压目标 = low（正常回收补到 low 即停，不提前反压），第 2 步压力全走 direct；zram 上限 300 时第 2 步容量受限补不到 low，反压判定为真但换不出。"""
     report = run_cost_benefit_scan(
         _zram_cfg(),
         lambda: [_proc()],
