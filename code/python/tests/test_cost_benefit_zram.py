@@ -281,17 +281,20 @@ def test_cost_benefit_target_margin_axis_zero_vs_200():
     ] == [(0, 300), (0, 2_000), (200, 300), (200, 2_000)]
     m0_300, m0_2000, m200_300, m200_2000 = report.rows
 
-    # margin 0：target = low + 0 = 500，正常回收后 free 恰好 500 不满足 < 500 → 无反压
+    # margin 0：target = low + 0 = 500。正常回收把 free 补到 500 后不满足 < 500 → 不触发反压；
+    #   但第 2 步若 zram 容量受限没补到 500（free 400 < 500）且 some 已达阈值，反压判定为真却换不出
+    #   （zram_free=0）→ backpressure_steps 记 1、backpressure_swapped_kb 仍 0。
     #   zram 300：两步都 direct（第 2 步 alloc 后 free 150 < min 300）→ 换出 100+500、zram 300 满载、free 400
     #   some：15 + 0.244 = 15.244 → +15 = 30.244 → +1.221 = 31.465（full 仍 0）
-    assert m0_300.backpressure_steps == 0 and m0_300.backpressure_swapped_kb == 0
+    assert m0_300.backpressure_steps == 1 and m0_300.backpressure_swapped_kb == 0
     assert m0_300.peak_some == 31.465
     assert m0_300.swapped_kb == 600
     assert m0_300.compress_ms == 2.929 and m0_300.backpressure_compress_ms == 0.0
     assert m0_300.zram_peak_kb == 300 and m0_300.zram_used_kb == 300
     assert m0_300.kills == 0
 
-    #   zram 2000：换出 100+700、zram 400、free 500，some 31.953
+    #   zram 2000：换出 100+700、zram 400、free 500（正常回收刚好补到 low = target，不触发反压）→ bp_steps 0
+    #   some 31.953
     assert m0_2000.backpressure_steps == 0 and m0_2000.backpressure_swapped_kb == 0
     assert m0_2000.peak_some == 31.953
     assert m0_2000.swapped_kb == 800
@@ -303,9 +306,11 @@ def test_cost_benefit_target_margin_axis_zero_vs_200():
     assert points[0].summary["direct_reclaim_steps"] == 2
     assert points[0].summary["kswapd_steps"] == 0
     assert points[0].summary["min_free_kb"] == 400
+    assert points[0].summary["backpressure_steps"] == 1
     assert points[1].summary["direct_reclaim_steps"] == 2
     assert points[1].summary["kswapd_steps"] == 0
     assert points[1].summary["min_free_kb"] == 500
+    assert points[1].summary["backpressure_steps"] == 0
 
     # margin 200：与走查 I 的 p1 / p3 完全一致（反压两步都触发）
     assert m200_300.backpressure_steps == 2

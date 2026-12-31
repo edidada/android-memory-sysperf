@@ -1007,11 +1007,13 @@ compress_ratio=2.0, kill_timeout_ms=1_000, reclaim_adj_threshold=900)`，`psi` �
 
 **反压余量轴 `target_margin_kb`（走查 I 同底配置，`target_margin_kb=(0, 200)` × `zram_limit_kb=(300, 2 000)`，ratio=2.0）**
 
-- `target_margin_kb=0` → 反压目标 = `low + 0 = 500`：正常回收后 `free` 恰好 500，`free < 500` 不成立 → **反压永不触发**
-  （`backpressure_steps=0`、`bp_swapped_kb=0`、`bp_compress_ms=0.0`）；第 2 步 alloc 350 后 free 150 < min 300 →
-  两步都是 direct reclaim（`kswapd_steps=0`、`direct_reclaim_steps=2`、`psi_full_avg10` 仍 0 因 `full_gain_direct=0`）；
-  上限 300 时换出 100+500=600（zram 满载 300、free 400、`peak_some=31.465`、`compress_ms=2.929`），
-  上限 2 000 时换出 100+700=800（zram 400、free 500、`peak_some=31.953`、`compress_ms=3.906`）；
+- `target_margin_kb=0` → 反压目标 = `low + 0 = 500`：正常回收把 `free` 补到 500 后 `free < 500` 不成立 → 不触发反压；
+  第 2 步 alloc 350 后 free 150 < min 300 → 两步都是 direct reclaim（`kswapd_steps=0`、`direct_reclaim_steps=2`、
+  `psi_full_avg10` 仍 0 因 `full_gain_direct=0`）；上限 300 时换出 100+500=600（zram 满载 300、`free=400`、
+  `peak_some=31.465`、`compress_ms=2.929`、`bp_swapped_kb=0`）——注意此时第 2 步容量受限只补到 400 < target 500，
+  且 some 30.244 ≥ 阈值，反压判定为真但 zram 余量 0 换不出，所以 `backpressure_steps=1` 而不是 0；
+  上限 2 000 时换出 100+700=800（zram 400、`free=500` 正好等于 target → `backpressure_steps=0`、
+  `peak_some=31.953`、`compress_ms=3.906`）；
 - `target_margin_kb=200` → 与走查 I 的 p1 / p3 逐字段一致（反压两步都触发，`peak_some` 24.465 / 25.93）——
   余量把「两步 direct + some 31.5」换成「direct + kswapd + some 24.5」，代价是反压提前换出与压缩耗时（1.953 vs 0.0 ms 反压部分）。
 
@@ -1164,7 +1166,9 @@ compress_ratio=2.0, kill_timeout_ms=1_000, reclaim_adj_threshold=900)`，`psi` �
     `min_free_kb` 400 vs 700（余量变薄）；② ratio 4.0 时上限 300 与 2 000 完全等价（峰值 197 < 300）；
     ③ 默认帕累托前沿只剩 `(300, 2.0)`，把 `zram_peak_kb` 加入指标后变成 `[(300, 2.0), (300, 4.0)]`——
     代价低（1.953 ms）与 zram 占用低（197 kB）是真实权衡；`target_margin_kb=0` 时反压永不触发（正常回收补到 low 就停），
-    两步全变 direct、`peak_some` 从 24.465 抬到 31.465。回答时要强调：**先看瓶颈（容量还是压缩比），再谈代价-收益**。
+    两步全变 direct、`peak_some` 从 24.465 抬到 31.465（且 zram 上限 300 时第 2 步反压判定为真但换不出，
+    `backpressure_steps=1`、`bp_swapped_kb=0`；上限 2 000 时 free 正好 500 = target，`backpressure_steps=0`）。
+    回答时要强调：**先看瓶颈（容量还是压缩比），再谈代价-收益**。
 
 ## 10. 自查清单
 
@@ -1205,5 +1209,5 @@ compress_ratio=2.0, kill_timeout_ms=1_000, reclaim_adj_threshold=900)`，`psi` �
 - [ ] 能手算走查 H 的 `score({"swapped_kb": 1.0, "zram_used_kb": 1.0})` 排名（0.0 / 0.111111 / 0.333333 / 0.886111 / 0.888889 / 2.0），并解释为什么评分第一的 `(2.0, 20, 500)` 不能直接当选（zram 满导致换出能力受限），以及 `maximize` 反向归一化与 `first_kill_step=None` 不能评分
 - [ ] 能说清 `run_cost_benefit_scan` 三个新可选轴（`target_margin_kb` / `zram_limit_kb` / `compress_ratio`）的默认语义（`None` = 不扫、取 `base`、向后兼容）、轴顺序（前两轴最外、`compress_ratio` 最快）与空序列 / 非法取值报错口径（7.12 节）
 - [ ] 能手算走查 I 的 4 行核心指标：`peak_some` 24.465 / 24.948 / 25.93 / 24.948、`swapped_kb` 600 / 798 / 1 200 / 798、`zram_peak_kb` 300 / 197 / 600 / 197、`compress_ms` 2.929 / 3.897 / 5.859 / 3.897，并解释为什么 `zram_limit_kb=300` 时 ratio 2.0 是硬瓶颈而 ratio 4.0 不设限（197 < 300）
-- [ ] 能说清默认帕累托前沿为什么只剩 `(300, 2.0)`、加入 `zram_peak_kb` 后为什么变成 `[(300, 2.0), (300, 4.0)]`，以及 `target_margin_kb=0` 时为什么反压永不触发（`free < low + 0` 不成立）
+- [ ] 能说清默认帕累托前沿为什么只剩 `(300, 2.0)`、加入 `zram_peak_kb` 后为什么变成 `[(300, 2.0), (300, 4.0)]`，以及 `target_margin_kb=0` 时为什么 zram 上限 2 000 不触发反压（`free=500 < low+0=500` 不成立）而上限 300 时第 2 步反压判定为真却换不出（`backpressure_steps=1`、`bp_swapped_kb=0`）
 - [ ] 能手算走查 I 的 `score({"peak_some": 1.0, "zram_peak_kb": 1.0})` 排名（0.255583 / 0.329693 / 0.329693 / 2.0）与 `maximize=("zram_peak_kb",)` 后的反转（0.744417 / 1.0 / 1.329693 / 1.329693）
