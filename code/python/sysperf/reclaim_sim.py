@@ -322,12 +322,13 @@ class MemorySimulator:
             )
             psi_triggered = psi_level >= cfg.psi_kill_level
 
-        watermark_short = self.free_kb < cfg.min_watermark_kb
         kills: list[KillEvent] = []
         blocked_reason: str | None = None
         first_attempt = True
-        while watermark_short or (psi_triggered and first_attempt):
+        # 每轮重新判定：水位不足时连杀到 >= min；PSI 触发每步只多给一次尝试机会
+        while self.free_kb < cfg.min_watermark_kb or (psi_triggered and first_attempt):
             first_attempt = False
+            watermark_short = self.free_kb < cfg.min_watermark_kb
             if not self._kill_allowed(ts_ms):
                 blocked_reason = "kill_timeout"
                 break

@@ -206,9 +206,10 @@ def test_psi_accumulation_triggers_psi_kill_when_free_above_min():
         assert r.psi_level == level
         assert r.psi_triggered is False
 
-    assert swapper.anon_kb == 9_200
-    assert swapper.zram_kb == 5_400
-    assert sim.zram_used_kb == 6_400
+    # 前 4 步共换出 2000 + 2200×3 = 8600 kB 原始页，swapper 剩 11400 kB，zram 占用 1000 + 1100×3 = 4300
+    assert swapper.anon_kb == 11_400
+    assert swapper.zram_kb == 4_300
+    assert sim.zram_used_kb == 5_300
 
     # 第 5 个连续 direct_reclaim：some=75(>=70)、full=48(>=40) → CRITICAL
     r = sim.step(1_100, 4_000)
