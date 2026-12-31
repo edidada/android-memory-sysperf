@@ -10,6 +10,9 @@
   重复 200 轮（5 步 × 每步分配 1000 kB：连续 5 个 direct 让 some/full 到 75/48，杀占 1000 kB zram 的 victim）
 - psi_backpressure_rounds：PSI 反压回收（`SimConfig.psi_backpressure`）有/无反压各 1000 轮 × 10 步，
   验证反压把 some 峰值从 18 摊平到 4、backpressure_steps=4 且换出总量不变，并给反压路径计时
+- psi_backpressure_cost_helpers：反压换出代价折算（`swap_cost_some / compress_ms`）20 万次调用
+- psi_backpressure_cost_rounds：走查 E（2 步反压换出 800 kB）有/无代价系数各 1000 轮，核对 some 峰值
+  23→25、`backpressure_compress_ms` 0→4.0 并给带代价的反压路径计时
 
 用法（在 code/python 目录下）:
     python benchmarks/bench_psi.py
@@ -25,6 +28,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from sysperf.freezer_model import ACTIVE, CACHED  # noqa: E402
 from sysperf.lmkd import CRITICAL, decide_kill_level  # noqa: E402
 from sysperf.psi_dynamics import (  # noqa: E402
+    PsiBackpressure,
     PsiBackpressureConfig,
     PsiDynamics,
     PsiDynamicsConfig,
@@ -38,6 +42,8 @@ DECIDE_LEVEL_BUDGET_MS = 400.0   # 100000 次 decide_kill_level
 PSI_SIM_BUDGET_MS = 1500.0       # 300 进程 × 300 步 × 10 轮（PSI 开启）
 DIRECT_FULL_BUDGET_MS = 800.0    # 200 轮 × 5 步 direct → full 累积 → psi_critical kill
 BACKPRESSURE_BUDGET_MS = 1500.0  # 1000 轮 × 2 配置（有/无反压）× 10 步
+COST_HELPERS_BUDGET_MS = 800.0   # 200000 次 swap_cost_some + compress_ms
+COST_ROUNDS_BUDGET_MS = 1500.0   # 1000 轮 × 2 配置（有/无代价系数）× 2 步
 
 failures: list[str] = []
 
@@ -294,12 +300,120 @@ def bench_psi_backpressure_rounds() -> None:
     check_budget("psi_backpressure_rounds", elapsed, BACKPRESSURE_BUDGET_MS, detail)
 
 
+def bench_psi_backpressure_cost_helpers() -> None:
+    """反压换出代价折算：swap_cost_some + compress_ms 各 10 万次（共 20 万次调用）。"""
+    bp = PsiBackpressure(
+        PsiBackpressureConfig(
+            some_threshold=6.0,
+            full_threshold=100.0,
+            target_margin_kb=200,
+            swap_cost_some_per_mb=2.56,
+            compress_ms_per_mb=5.12,
+        )
+    )
+    iterations = 200_000
+    paired = iterations // 2
+    some_total = 0.0
+    compress_total = 0.0
+    start = time.perf_counter()
+    for i in range(paired):
+        swapped_kb = 400 + (i % 7) * 64
+        some_total += bp.swap_cost_some(swapped_kb)
+        compress_total += bp.compress_ms(swapped_kb)
+    elapsed = (time.perf_counter() - start) * 1000.0
+
+    assert bp.swap_cost_some(400) == 1.0 and bp.compress_ms(400) == 2.0
+    assert some_total > 0.0 and compress_total > some_total
+    check_budget(
+        "psi_backpressure_cost_helpers",
+        elapsed,
+        COST_HELPERS_BUDGET_MS,
+        f"{iterations} calls (swap_cost_some + compress_ms), "
+        f"avg {elapsed / iterations * 1000.0:.3f} us/call, "
+        f"some_total={some_total:.1f} compress_total={compress_total:.1f}",
+    )
+
+
+def _run_backpressure_cost_series(cost_some: float, cost_ms: float) -> dict:
+    """走查 E：单 cached 进程（200 kB 文件页 + 1200 kB 匿名页）2 步各分配 350 kB，初始空闲 600 kB。"""
+    proc = SimProcess(
+        "com.example.cached", 100, 900, anon_kb=1_200, file_kb=200, state=CACHED
+    )
+    cfg = SimConfig(
+        mem_total_kb=20_000,
+        low_watermark_kb=500,
+        min_watermark_kb=300,
+        zram_limit_kb=2_000,
+        compress_ratio=2.0,
+        kill_timeout_ms=1_000,
+        reclaim_adj_threshold=900,
+        psi=PsiDynamicsConfig(
+            some_gain_kswapd=8.0,
+            some_gain_direct=15.0,
+            full_gain_direct=0.0,
+            full_after_consecutive_direct=2,
+            decay_factor=0.5,
+            relief_factor=0.4,
+        ),
+        psi_backpressure=PsiBackpressureConfig(
+            some_threshold=6.0,
+            full_threshold=100.0,
+            target_margin_kb=200,
+            swap_cost_some_per_mb=cost_some,
+            compress_ms_per_mb=cost_ms,
+        ),
+        swap_total_kb=0,
+    )
+    sim = MemorySimulator(cfg, [proc], free_kb=600)
+    return sim.run([(0, 350), (1_000, 350)])
+
+
+def bench_psi_backpressure_cost_rounds() -> None:
+    """反压换出代价走查 E：无代价基线 vs 代价系数 2.56 / 5.12，各跑 rounds 轮并计时。"""
+    rounds = 1_000
+    start = time.perf_counter()
+    first_base = None
+    first_cost = None
+    for r in range(rounds):
+        base = _run_backpressure_cost_series(0.0, 0.0)
+        cost = _run_backpressure_cost_series(2.56, 5.12)
+        # 基线：some 峰值 23.0（observe only），压缩耗时 0.0
+        assert base["psi_peak_some_avg10"] == 23.0 and base["psi_some_avg10"] == 23.0
+        assert base["backpressure_compress_ms"] == 0.0
+        assert base["backpressure_steps"] == 2 and base["backpressure_swapped_kb"] == 800
+        # 带代价：两次反压换出 400 kB → 每次 some +1.0，峰值 25.0；压缩耗时 2.0×2 = 4.0 ms
+        assert cost["psi_peak_some_avg10"] == 25.0 and cost["psi_some_avg10"] == 25.0
+        assert cost["backpressure_compress_ms"] == 4.0
+        assert cost["backpressure_steps"] == 2 and cost["backpressure_swapped_kb"] == 800
+        # 换出总量 / 空闲 / zram 与基线一致，只有 some 与压缩耗时变化
+        for key in ("swapped_kb", "reclaimed_file_kb", "zram_used_kb", "min_free_kb"):
+            assert cost[key] == base[key], key
+        assert cost["kills"] == 0 and base["kills"] == 0
+        if first_base is None:
+            first_base, first_cost = base, cost
+        else:
+            assert base == first_base and cost == first_cost, (
+                "backpressure cost replay is not deterministic"
+            )
+    elapsed = (time.perf_counter() - start) * 1000.0
+
+    detail = (
+        f"{rounds} rounds × 2 configs × 2 steps, avg {elapsed / (2 * rounds):.4f} ms per 2-step run "
+        f"(baseline: peak_some={first_base['psi_peak_some_avg10']} compress_ms={first_base['backpressure_compress_ms']}; "
+        f"with_cost: peak_some={first_cost['psi_peak_some_avg10']} "
+        f"compress_ms={first_cost['backpressure_compress_ms']} bp_swapped={first_cost['backpressure_swapped_kb']})"
+    )
+    check_budget("psi_backpressure_cost_rounds", elapsed, COST_ROUNDS_BUDGET_MS, detail)
+
+
 def main() -> int:
     bench_observe()
     bench_decide_level()
     bench_psi_sim_rounds()
     bench_psi_direct_full_rounds()
     bench_psi_backpressure_rounds()
+    bench_psi_backpressure_cost_helpers()
+    bench_psi_backpressure_cost_rounds()
     if failures:
         print("BENCH PSI FAILED: " + "; ".join(failures))
         return 1

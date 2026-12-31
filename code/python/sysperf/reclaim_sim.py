@@ -21,6 +21,10 @@
   `low_watermark_kb + target_margin_kb`，就**提前**按同一回收阶梯（文件页 → zram 换出）
   把空闲垫到目标水位——压力还没把空闲压到 low 以下就先回收，避免下一步落入 direct reclaim
   让 full 连续累积。反压只做回收，不杀进程、不改 `blocked_reason`。
+  PSI 反压的**换出代价**可选建模（见 knowledge/12 第 7.9 节）：`PsiBackpressureConfig` 的
+  `swap_cost_some_per_mb` 把本步反压换出的原始匿名页量折算成 some avg10 额外增量（经
+  `PsiDynamics.add_some` 叠加并刷新峰值），`compress_ms_per_mb` 折算成 zram 压缩 CPU 耗时
+  （`StepResult.backpressure_compress_ms`，累计进 `summary()`）；两系数默认 0.0 = 不计代价。
 - 可选 LMKD 策略模式（`SimConfig.lmkd` 不为 None 时启用，见 knowledge/12 第 7.3 节）：把杀进程
   决策从"水位 + kill_timeout + reclaim_adj_threshold"换成 `lmkd_policy.LmkdStrategy.decide()`：
   每步构造 `MemorySample`（PSI avg10 来自 `self.psi`；swap 余量来自 `swap_total_kb` 与存活
@@ -130,7 +134,8 @@ class SimConfig:
       `swap_total_kb - Σ存活进程 swapped_kb` 计算，只用于策略模式的 swap 余量门槛；
     - psi_backpressure：`PsiBackpressureConfig`；设置后启用 **PSI 反压回收**（要求同时启用
       `psi`，否则构造时报 ValueError）：每步 observe 后 some/full 达到阈值即提前把空闲垫高到
-      `low_watermark_kb + target_margin_kb`；None（默认）= 不启用，行为与旧版完全一致；
+      `low_watermark_kb + target_margin_kb`；反压换出的原始匿名页可按 `swap_cost_some_per_mb`
+      / `compress_ms_per_mb` 计入代价（默认 0.0 = 不计代价）；None（默认）= 不启用，行为与旧版完全一致；
     - direct_reclaim_step_ms：策略模式下每个连续 direct_reclaim 步计入
       `MemorySample.direct_reclaim_ms` 的毫秒数（0.0 = 不模拟 direct reclaim 卡顿时长，
       `direct_reclaim_stuck` 恒 False；> 0 时连续 direct 步累加、任一非 direct 步清零）；
@@ -210,6 +215,7 @@ class StepResult:
     backpressure: bool = False  # 本步是否触发 PSI 反压提前回收（some/full 达阈值且免费 < 目标水位）
     backpressure_file_kb: int = 0  # 反压额外回收的 cached/frozen 文件页 kB
     backpressure_swapped_kb: int = 0  # 反压额外换出的原始匿名页 kB
+    backpressure_compress_ms: float = 0.0  # 反压换出量的 zram 压缩 CPU 耗时（按 compress_ms_per_mb，默认 0.0）
     mem_available_kb: int = 0  # 策略模式传给 decide 的 MemAvailable 近似（非策略模式恒为 0）
     direct_reclaim_ms: float = 0.0  # 本步结束时连续 direct_reclaim 卡顿时长累计（按 direct_reclaim_step_ms）
     lowmem: bool = False  # 策略模式本轮是否命中 lowmem 兜底（非策略模式恒 False）
@@ -560,6 +566,7 @@ class MemorySimulator:
         backpressure = False
         bp_file_kb = 0
         bp_swapped_kb = 0
+        bp_compress_ms = 0.0
         if (
             self.backpressure is not None
             and self.psi is not None
@@ -572,6 +579,12 @@ class MemorySimulator:
                 bp_swapped_kb = self._swap_out(bp_target)
                 reclaimed_file_kb += bp_file_kb
                 swapped_kb += bp_swapped_kb
+                if bp_swapped_kb > 0:
+                    # 反压换出代价：压缩 CPU 耗时 + 换出本身推高的 some（代价系数默认 0.0 = 不计）
+                    bp_compress_ms = self.backpressure.compress_ms(bp_swapped_kb)
+                    cost_some = self.backpressure.swap_cost_some(bp_swapped_kb)
+                    if cost_some > 0.0:
+                        psi_some = self.psi.add_some(cost_some)
 
         # vmstat 近似累计（策略模式读，非策略模式只记账不影响行为）
         self._update_vmstat(action, reclaimed_file_kb, swapped_kb, alloc_kb)
@@ -732,6 +745,7 @@ class MemorySimulator:
             backpressure=backpressure,
             backpressure_file_kb=bp_file_kb,
             backpressure_swapped_kb=bp_swapped_kb,
+            backpressure_compress_ms=bp_compress_ms,
             mem_available_kb=mem_available_kb,
             direct_reclaim_ms=self.direct_reclaim_ms,
             lowmem=lowmem,
@@ -781,6 +795,9 @@ class MemorySimulator:
             "backpressure_steps": sum(1 for r in results if r.backpressure),
             "backpressure_file_kb": sum(r.backpressure_file_kb for r in results),
             "backpressure_swapped_kb": sum(r.backpressure_swapped_kb for r in results),
+            "backpressure_compress_ms": round(
+                sum(r.backpressure_compress_ms for r in results), 3
+            ),
             "lmkd_mode": self.strategy is not None,
             "lmkd_kills": self.lmkd_kills,
             "lmkd_reason_counts": dict(self.lmkd_reason_counts),

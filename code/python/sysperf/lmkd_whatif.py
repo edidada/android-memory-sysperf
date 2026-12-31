@@ -9,7 +9,7 @@
 - 轴（axis）是「参数名 → 取值序列」，支持三种写法：
   - `ro.lmk.<属性>`（`lmkd_props.PROPERTY_SPECS` 的 18 个属性名，经 `FIELD_TO_PROPERTY` 归一成 `lmkd.<字段>`）；
   - `lmkd.<LmkdConfig 字段>`（如 `lmkd.thrashing_limit`、`lmkd.lowmem_min_oom_score`）；
-  - `backpressure.<PsiBackpressureConfig 字段>`：`some_threshold / full_threshold / target_margin_kb`。
+  - `backpressure.<PsiBackpressureConfig 字段>`：`some_threshold / full_threshold / target_margin_kb` 以及换出代价系数 `swap_cost_some_per_mb / compress_ms_per_mb`。
 - `run_grid(base, processes_factory, steps, axes, *, free_kb=None, max_points=256)` 对每个组合：
   `make_config` → 新建 `MemorySimulator`（进程由 `processes_factory()` 每次重新构造）→ `run(steps)` →
   收集 `summary()` 与出现 kill 的步序号；
@@ -53,7 +53,7 @@ def normalize_axis(name: str) -> Tuple[str, str]:
 
     - `ro.lmk.<属性>`（`PROPERTY_SPECS` 内）→ `("lmkd", <LmkdConfig 字段>)`；
     - `lmkd.<字段>` → `("lmkd", <字段>)`（字段必须在 `LmkdConfig` 里）；
-    - `backpressure.<字段>` → `("backpressure", <字段>)`（`some_threshold / full_threshold / target_margin_kb`）；
+    - `backpressure.<字段>` → `("backpressure", <字段>)`（`PsiBackpressureConfig` 字段：some/full 阈值、目标余量、换出代价系数）；
     - 其他写法 → `ValueError`。
     """
     if not isinstance(name, str) or not name:

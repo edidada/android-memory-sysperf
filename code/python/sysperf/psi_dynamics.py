@@ -13,7 +13,12 @@
 3. 压力解除（ok 步）指数衰减，低于 `min_reported` 归零；kill 一次进程后按 `relief_factor`
    折扣释放（模拟杀掉进程腾出内存后 stall 消失、lmkd 重新布防），并重置连续 direct 计数；
 4. PSI 反压（`PsiBackpressureConfig` / `PsiBackpressure`，供 `reclaim_sim` 使用）：some/full
-   达到阈值就判定"该提前回收了"，与 `PsiDynamics` 的状态无关，只做阈值比较与目标水位换算。
+   达到阈值就判定"该提前回收了"，与 `PsiDynamics` 的状态无关，只做阈值比较与目标水位换算；
+   反压换出的**代价**（见 knowledge/12 7.9 节）可选建模：`PsiBackpressureConfig` 的
+   `swap_cost_some_per_mb` 把反压换出的原始匿名页量折算成 some avg10 额外增量（经
+   `PsiDynamics.add_some` 累加并按 `some_max` 封顶），`compress_ms_per_mb` 把同一批换出量
+   折算成 zram 压缩 CPU 耗时（ms，累计到 `StepResult.backpressure_compress_ms`）；
+   两个系数默认 0.0 = 不计代价，行为与旧版完全一致。
 
 所有默认值都是教学取值，不是任何真机标定结果。
 """
@@ -137,6 +142,21 @@ class PsiDynamics:
         self.consecutive_direct_steps = 0
         return self.some_avg10, self.full_avg10
 
+    def add_some(self, delta: float) -> float:
+        """外部压力源（如反压换出的压缩/回收代价）额外推高 some avg10，返回推高后的值。
+
+        - `delta < 0` 抛 ValueError；`delta == 0.0` 直接返回当前值（不计峰值）；
+        - 累加后按 `some_max` 封顶并四舍五入到 3 位小数，同步刷新 `peak_some_avg10`；
+        - 不改 `full_avg10` 与 `consecutive_direct_steps`（它只是叠加的压力，不改变回收动作状态）。
+        """
+        if delta < 0:
+            raise ValueError("some 增量不能为负")
+        if delta == 0.0:
+            return self.some_avg10
+        self.some_avg10 = round(min(self.config.some_max, self.some_avg10 + delta), 3)
+        self._record_peak()
+        return self.some_avg10
+
 
 @dataclass(frozen=True)
 class PsiBackpressureConfig:
@@ -145,12 +165,18 @@ class PsiBackpressureConfig:
     - some_threshold：some avg10 >= 该值（百分比 0~100）触发反压；
     - full_threshold：full avg10 >= 该值同样触发反压（任一满足即触发）；
     - target_margin_kb：反压回收目标 = `low_watermark_kb + target_margin_kb`——把空闲垫高到
-      low 水位之上，给下一次分配留缓冲（0 表示只补到 low 水位，此时 normal 回收已完成，反压不额外动作）。
+      low 水位之上，给下一次分配留缓冲（0 表示只补到 low 水位，此时 normal 回收已完成，反压不额外动作）；
+    - swap_cost_some_per_mb：反压换出代价系数（默认 0.0 = 不计代价）——反压每换出 1 MB（1024 kB）
+      原始匿名页，额外把 some avg10 推高多少个百分点（经 `PsiDynamics.add_some` 叠加并封顶）；
+    - compress_ms_per_mb：反压换出代价系数（默认 0.0 = 不计代价）——zram 压缩每 1 MB 原始匿名页
+      的 CPU 耗时（毫秒），累计到 `StepResult.backpressure_compress_ms` 与 `summary()`。
     """
 
     some_threshold: float = 40.0
     full_threshold: float = 10.0
     target_margin_kb: int = 0
+    swap_cost_some_per_mb: float = 0.0
+    compress_ms_per_mb: float = 0.0
 
 
 def validate_backpressure_config(config: PsiBackpressureConfig) -> None:
@@ -160,10 +186,15 @@ def validate_backpressure_config(config: PsiBackpressureConfig) -> None:
         raise ValueError("full_threshold 必须在 [0, 100] 之间")
     if config.target_margin_kb < 0:
         raise ValueError("target_margin_kb 不能为负")
+    # 用 `not (x >= 0.0)` 同时拦住负数与 NaN
+    if not (config.swap_cost_some_per_mb >= 0.0):
+        raise ValueError("swap_cost_some_per_mb 不能为负")
+    if not (config.compress_ms_per_mb >= 0.0):
+        raise ValueError("compress_ms_per_mb 不能为负")
 
 
 class PsiBackpressure:
-    """PSI 反压判定器：只做阈值比较与目标水位换算，不持有任何状态。"""
+    """PSI 反压判定器：阈值比较 + 目标水位换算 + 换出代价折算（无状态）。"""
 
     def __init__(self, config: PsiBackpressureConfig | None = None) -> None:
         self.config = config or PsiBackpressureConfig()
@@ -179,3 +210,21 @@ class PsiBackpressure:
     def target_free_kb(self, low_watermark_kb: int) -> int:
         """反压回收的目标空闲内存（kB）。"""
         return low_watermark_kb + self.config.target_margin_kb
+
+    def swap_cost_some(self, swapped_kb: int) -> float:
+        """反压换出 `swapped_kb` kB 原始匿名页带来的 some avg10 额外增量（百分点）。
+
+        `swapped_kb <= 0` 或系数为 0 时返回 0.0；否则 `round(swapped_kb * 系数 / 1024, 3)`。
+        """
+        if swapped_kb <= 0 or self.config.swap_cost_some_per_mb <= 0.0:
+            return 0.0
+        return round(swapped_kb * self.config.swap_cost_some_per_mb / 1024.0, 3)
+
+    def compress_ms(self, swapped_kb: int) -> float:
+        """反压换出 `swapped_kb` kB 原始匿名页的 zram 压缩 CPU 耗时（ms）。
+
+        `swapped_kb <= 0` 或系数为 0 时返回 0.0；否则 `round(swapped_kb * 系数 / 1024, 3)`。
+        """
+        if swapped_kb <= 0 or self.config.compress_ms_per_mb <= 0.0:
+            return 0.0
+        return round(swapped_kb * self.config.compress_ms_per_mb / 1024.0, 3)
