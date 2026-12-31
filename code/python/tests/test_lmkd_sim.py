@@ -154,7 +154,7 @@ def test_kill_timeout_cooldown_blocks_second_critical_kill_and_recovers():
         full_after_consecutive_direct=1,
         relief_factor=0.9,
     )
-    cfg = _cfg(lmkd=LmkdConfig(), psi=psi)
+    cfg = _cfg(lmkd=LmkdConfig(kill_timeout_ms=1_000), psi=psi)
     sim = MemorySimulator(cfg, [a, b, c], free_kb=1_500)
 
     # 第 1 步 ts=0：free=1400 < min → direct；some=10 / full=80 → CRITICAL；

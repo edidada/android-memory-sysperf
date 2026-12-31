@@ -228,7 +228,8 @@ PSI 连续两步 CRITICAL，第一次在 ts=100 杀 `v1` 后压力打折到 32/1
 
 **走查 B：CRITICAL 跳过抖动门槛 + `kill_timeout` 冷却**
 
-配置：总内存 10000 kB、zram 0、`LmkdConfig()` 默认（`kill_timeout_ms=1000`、`kill_heaviest_task=False`）；
+配置：总内存 10000 kB、zram 0、`LmkdConfig(kill_timeout_ms=1_000)`（`LmkdConfig` 默认冷却只有 100ms，
+这里显式调到 1000ms；`kill_heaviest_task=False`）；
 三个 cached 进程 a/b/c（pid 1/2/3，adj 900，anon 1000）；`psi`：`some_gain_direct=10`、
 `full_gain_direct=80`、`full_after_consecutive_direct=1`、`relief_factor=0.9`；初始空闲 1500 kB：
 
