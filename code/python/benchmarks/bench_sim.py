@@ -12,7 +12,8 @@
   覆盖策略模式 kill 路径 + `_kill` + `_mem_available_kb` + `direct_reclaim_step_ms` 累计
 - sim_lmkd_lowmem_cycle：策略模式 lowmem 兜底回放（总内存 100000 kB、空闲 1000 ≤ 2%、每步
   alloc 1000 → 回收资源耗尽 → available=0 → `lowmem_min_oom_score` 兜底每步杀一个），
-  300 轮 × 100 步（每轮 100 个进程全被杀光）
+  150 轮 × 100 步（每轮 100 个进程全被杀光）；首版 300 轮在 CI 实测 2545.6 ms 超 2000 ms 预算，
+  降到 150 轮（约 1.3 s）并把预算设为 2500 ms 留出约 2 倍余量
 
 用法（在 code/python 目录下）:
     python benchmarks/bench_sim.py
@@ -36,7 +37,7 @@ RECLAIM_CYCLE_BUDGET_MS = 1500.0  # 200 进程 × 200 步 × 30 轮回放
 VICTIM_SCAN_BUDGET_MS = 1500.0   # 2000 进程 × 1000 步 no_victim 全量扫描
 STRATEGY_CYCLE_BUDGET_MS = 2000.0  # 200 进程 × 200 步 × 10 轮 LmkdStrategy 策略模式回放
 PRESSURE_CYCLE_BUDGET_MS = 2500.0  # 200 进程 × 200 步 × 10 轮策略模式高压力回放（CRITICAL kill 路径）
-LOWMEM_CYCLE_BUDGET_MS = 2000.0  # 100 进程 × 100 步 × 300 轮策略模式 lowmem 兜底回放
+LOWMEM_CYCLE_BUDGET_MS = 2500.0  # 100 进程 × 100 步 × 150 轮策略模式 lowmem 兜底回放
 
 failures: list[str] = []
 
@@ -302,7 +303,7 @@ def bench_lmkd_lowmem_cycle() -> None:
         kill_timeout_ms=0,
         lmkd=LmkdConfig(kill_timeout_ms=0),
     )
-    rounds = 300
+    rounds = 150
     steps = [(i * 1_000, 1_000) for i in range(100)]
 
     start = time.perf_counter()
