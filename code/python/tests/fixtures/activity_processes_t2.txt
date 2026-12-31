@@ -1,0 +1,46 @@
+# 合成 fixture：t=15000ms（基线后 15s）
+# 变化：app 已冻结（基线 cached_since=0，15000ms ≥ debounce 10000ms）；chat:push 被作业 2001 唤醒（解冻）
+ACTIVITY MANAGER PROCESSES (dumpsys activity processes)
+
+  Process LRU list (sorted by oom_adj, 48 total, non-act at 5, non-top at 2):
+  // 5 processes
+    Proc # 0: fg   F/A/T trm: 0 1201:com.example.nav/u0a101 (top-activity)
+      uid=10101 uid=10101
+      oom: max=1001 curRaw=0 setRaw=0 cur=0 set=0
+      isFrozen=false
+      thawCount=0
+      fgServices=[]
+      bindings=[top]
+      runningJobs=[]
+    Proc # 1: prc  F/ /P trm: 0 1001:system/1000 (fixed)
+      uid=1000 uid=1000
+      oom: max=1001 curRaw=-1000 setRaw=-1000 cur=-1000 set=-1000
+      isFrozen=false
+      thawCount=0
+      fgServices=[]
+      bindings=[]
+      runningJobs=[]
+    Proc # 2: cch  F/ /P trm: 0 2301:com.example.app/u0a102 (frozen)
+      uid=10102 uid=10102
+      oom: max=999 curRaw=900 setRaw=900 cur=900 set=900
+      isFrozen=true
+      thawCount=2
+      fgServices=[]
+      bindings=[]
+      runningJobs=[]
+    Proc # 3: svc  F/ /P trm: 0 2302:com.example.chat:push/u0a103 (service)
+      uid=10103 uid=10103
+      oom: max=999 curRaw=500 setRaw=500 cur=500 set=500
+      isFrozen=false
+      thawCount=4
+      fgServices=[]
+      bindings=[]
+      runningJobs=[2001]
+    Proc # 4: svc  F/ /P trm: 0 2303:com.example.sync/u0a104 (service)
+      uid=10104 uid=10104
+      oom: max=999 curRaw=500 setRaw=500 cur=500 set=500
+      isFrozen=false
+      thawCount=0
+      fgServices=[dataSync]
+      bindings=[]
+      runningJobs=[]

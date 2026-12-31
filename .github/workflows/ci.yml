@@ -36,6 +36,7 @@ jobs:
           python benchmarks/bench_sim.py
           python benchmarks/bench_psi.py
           python benchmarks/bench_lmkd_policy.py
+          python benchmarks/bench_state.py
 
   c-tests:
     name: C PSI 解析器 (gcc)

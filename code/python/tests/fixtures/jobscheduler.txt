@@ -1,0 +1,27 @@
+# 合成 fixture：模拟 `dumpsys jobscheduler` 的键值子集（待机分桶 / 前台标志 / 配额用量 / 运行中作业 / Doze）
+JOB SCHEDULER (dumpsys jobscheduler)
+
+  Device state:
+    inDeepDoze=true
+    nextMaintenanceWindowMs=1900000
+
+  Package com.example.chat (userId=0):
+    standbyBucket=30 (FREQUENT)
+    inForeground=false
+    regularUsedMs=150000
+    expeditedUsedMs=30000
+    activeJobs=[2001]
+
+  Package com.example.nav (userId=0):
+    standbyBucket=10 (ACTIVE)
+    inForeground=true
+    regularUsedMs=10000
+    expeditedUsedMs=0
+    activeJobs=[]
+
+  Package com.example.sync (userId=0):
+    standbyBucket=20 (WORKING_SET)
+    inForeground=false
+    regularUsedMs=160000
+    expeditedUsedMs=0
+    activeJobs=[3001]
