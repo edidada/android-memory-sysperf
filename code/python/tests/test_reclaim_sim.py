@@ -255,6 +255,11 @@ def test_run_replays_allocation_sequence_and_summarises():
         "lmkd_thrashing_source": "pgscan",
         "lmkd_thrashing_steps": 0,
         "lmkd_max_thrashing_pct": 0.0,
+        "swap_in_kb": 0,
+        "swap_in_pages": 0,
+        "swap_in_ms": 0.0,
+        "swap_in_cost_some": 0.0,
+        "swap_in_steps": 0,
     }
     assert len(sim.history) == 3
     assert sim.history[2].action == DIRECT_RECLAIM

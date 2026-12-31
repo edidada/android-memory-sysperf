@@ -1022,6 +1022,88 @@ compress_ratio=2.0, kill_timeout_ms=1_000, reclaim_adj_threshold=900)`，`psi` �
 `maximize` 完全由人给，且行指标里没有功耗 / 延迟数据；`zram_peak_kb` 只反映本段 2 步回放，不代表稳态；
 所有数值仍是教学模型确定性回放，不是真机标定。
 
+### 7.13 zram swap-in 缺页建模：换入不是免费的（`SimConfig.swap_in` / `swapin.py`）
+
+7.4~7.12 节把「换出」这一侧越做越细（压缩耗时、some 代价、`scope`、zram 容量 / 压缩比轴），但**换出到 zram
+的匿名页被再次访问时的 swap-in fault**（`/proc/vmstat` 的 `pswpin`，单位页）一直是第 8 节差距第 3 条的
+「zram 换入 / 写回仍不计」。本节补上换入这一侧：
+
+| 对象 | 口径 |
+| --- | --- |
+| `SwapInConfig`（`swapin.py`） | `page_kb=4`（换算 `pswpin` 页数的内核页大小）、`fault_kb_per_step=0`（每步 alloc 之后最多换入多少原始匿名页 kB，0 = 不换入）、`decompress_ms_per_mb=0.0`（zram 解压每 MB 原始匿名页的 CPU 耗时，ms）、`cost_some_per_mb=0.0`（每换入 1 MB 原始匿名页额外把 some avg10 推高多少个百分点）；校验：`page_kb > 0`、`fault_kb_per_step >= 0`、两系数非负且非 NaN（`not (x >= 0.0)` 拦 NaN） |
+| `SwapInModel`（`swapin.py`） | 无状态折算：`decompress_ms(kb)` / `swap_in_some(kb)` = `round(kb × 系数 / 1024, 3)`（`kb <= 0` 或系数 0 → 0.0） |
+| `SimConfig.swap_in` | `SwapInConfig` 或 `None`（默认，不换入、与旧版逐字段一致）；`cost_some_per_mb > 0` 必须同时启用 `psi`（some 增量经 `PsiDynamics.add_some` 叠加），否则构造 `MemorySimulator` 报 `ValueError("swap_in.cost_some_per_mb > 0 需要同时启用 psi...")`；只有解压耗时不要求 `psi` |
+| `MemorySimulator._swap_in(limit_kb)` | 候选：`zram_kb > 0` 的 cached/frozen 存活进程，按 `oom_score_adj` 降序、pid 升序（与 `_swap_out` / `_refault_file` 同序）；每个进程仍在 zram 的原始页 `orig_backed = min(swapped_kb, ceil(zram_kb × ratio))`，换入 `x = min(remaining, orig_backed)`：取完（`x >= orig_backed`）时 `c = zram_kb`，否则 `c = min(zram_kb, int(x / ratio))`（与换出 `cost = int(x / ratio)` 截断对称）；账本 `anon_kb += x`、`swapped_kb -= x`、`zram_kb -= c`、`zram_used_kb -= c`、`free_kb = max(0, free_kb − (x − c))` |
+| `step()` 里的位置 | 每步 alloc（与 workingset refault）**之后、水位判定之前**：换入让空闲下降，直接进入本步 `reclaim_action` → 可能当步就被 kswapd / direct 再换出（换入-换出抖动）；代价叠加时点在 `psi.observe` 与换出代价（7.9 / 7.10）**之后**、策略 `decide` 之前——不改本步反压判定，但进入本步 `psi_level` 与策略输入 |
+| `StepResult` 新字段 | `swap_in_kb`（本步换入原始匿名页 kB）、`swap_in_pages`（累计换入页数，pswpin 口径，按 `page_kb` 向上取整）、`swap_in_ms`（本步解压耗时）、`swap_in_cost_some`（本步经 `add_some` 叠加的 some 增量） |
+| `summary()` 新键 | `swap_in_kb`（合计）、`swap_in_pages`、`swap_in_ms`（合计，3 位小数）、`swap_in_cost_some`（合计，3 位小数）、`swap_in_steps`（发生换入的步数）；未设 `swap_in` 时恒为 `0 / 0 / 0.0 / 0.0 / 0` |
+
+**走查 J：换入 200 → 空闲打回 low 以下 → 同一步又换出 200（`tests/test_swap_in.py`）**
+
+底配置同走查 E/F：`mem_total_kb=20_000`、`low=500`、`min=300`、`zram_limit_kb=2_000`、`compress_ratio=2.0`、
+`kill_timeout_ms=1_000`、`reclaim_adj_threshold=900`、`psi` 系数 `8.0 / 15.0 / 0.0 / 2 / 0.5 / 0.4`；
+`swap_in=SwapInConfig(page_kb=4, fault_kb_per_step=200, decompress_ms_per_mb=5.12, cost_some_per_mb=2.56)`；
+进程 `com.example.cached`（pid 100、adj 900、anon 1 200、file 0）、`free_kb=600`、
+步 `(0, 350) (1 000, 0) (2 000, 0)`：
+
+| 步 | 入口 free | 动作 | 换入 / 换出 | free / zram | some | 本步 `swap_in_ms` / `swap_in_cost_some` |
+| --- | --- | --- | --- | --- | --- | --- |
+| 第 1 步 ts=0 alloc 350 | 600 → 250 | direct | 文件页 0；换出 500（cost 250） | 500 / 250 | observe direct **15.0** | 0 / 0.0（zram 还没有页） |
+| 第 2 步 ts=1000 alloc 0 | 500 | kswapd | 换入 200（释放 `c = int(200/2) = 100`）→ free 400；kswapd 再换出 200（cost 100） | 500 / 250 | observe 15.0 + 8.0 = 23.0 → +0.5 → **23.5** | 1.0 / 0.5 |
+| 第 3 步 ts=2000 alloc 0 | 500 | kswapd | 再换入 200 / 换出 200 | 500 / 250 | observe 23.5 + 8.0 = 31.5 → +0.5 → **32.0** | 1.0 / 0.5 |
+
+汇总：`swapped_kb=900`（500 + 200 + 200：同 200 kB 被换了两次出去）、`zram_used_kb=250`、`zram_peak_kb=250`、
+`kills=0`、`min_free_kb=500`、`swap_in_kb=400`、`swap_in_pages=100`（400 / 4）、`swap_in_ms=2.0`、
+`swap_in_cost_some=1.0`、`swap_in_steps=2`、`psi_peak_some_avg10=32.0`、`ok_steps=0 / kswapd_steps=2 /
+direct_reclaim_steps=1`；进程账本守恒：常驻 `anon_kb=700` + 仍在 zram 的 `swapped_kb=500` = 原始匿名 1 200。
+
+解读：
+- **换入的净效应与换出相反**：换入 200 kB 原始页只释放 100 kB 压缩块，空闲净减 `x − c = 100`，于是
+  `free` 从 500（= low）掉到 400 < low → 本步就落进 kswapd，`need=100` → `x_need=200` 把同样 200 kB 又换出；
+  每步净效果是「同一批页在 zram 和物理内存之间来回搬」，`swapped_kb` 单调累加但 `zram_used_kb` 始终 250；
+- **换入也推高 some**：每步 some = observe（kswapd +8.0）+ 换入代价 0.5，3 步到 32.0——与反压换出代价同一
+  `add_some` 通道，所以「换出压缩耗时 → some 升 → 反压提前换出 → 需要时再换入解压耗时 → some 再升」成环；
+- **不加 `swap_in` 的旧基线**：同 3 步序列是 `direct, ok, ok`、`swapped_kb=500`、`zram_used=250`、
+  `psi_peak_some_avg10=15.0`、`swap_in_*=0`（`tests/test_swap_in.py` 的兼容性用例断言 `StepResult` /
+  `summary()` 逐字段一致）。
+
+**一次性全量换入：free 500 → 250 掉回 direct**
+
+`fault_kb_per_step=10_000`（预算足够大）同底配置：第 2 步把 zram 里全部 500 kB（`orig_backed = min(500,
+ceil(250×2)) = 500`）取完、`c = zram_kb = 250` 全部释放 → `free = 500 − (500 − 250) = 250 < min 300` → **direct**
+→ 当步再换出 500；some = `observe direct 30.0 + 500×2.56/1024 = 1.25` → **31.25**（`some < 40`，仍 MEDIUM）；
+`swap_in_kb=500`、`swap_in_pages=125`、`swap_in_ms=2.5`（500×5.12/1024）、`swap_in_cost_some=1.25`。
+汇总：`swapped_kb=1_000`、`zram_used_kb=250`、`direct_reclaim_steps=2`、`swap_in_steps=1`。
+对比走查 J（每步 200）：一次性全量换入把「每步 kswapd」变成「当步 direct」，因为净减的 `x − c` 一次就是 250。
+
+**多进程顺序与预算截断（`swapped_kb` / `zram_kb` 预置）**
+
+进程 `hi`（pid 101、adj 950、anon 800、swapped 400、zram 200）与 `lo`（pid 100、adj 900、anon 900、swapped 200、
+zram 100），`fault_kb_per_step=300`、`decompress_ms_per_mb=5.12`、`cost_some_per_mb=0.0`（不需要 `psi`）、
+`free_kb=2_000`：
+- 第 1 步：预算 300 全给 adj 更高的 `hi`，`300 < orig_backed 400` → `c = int(300/2) = 150`；`hi.anon=1 100 /
+  swapped=100 / zram=50`（`lo` 未被动到），`zram_used=150`、`free=2 000 − 150 = 1 850`、`swap_in_ms=1.5`；
+- 第 2 步：`hi` 剩余 `orig_backed = min(100, ceil(50×2)) = 100` 取完（`c = zram_kb = 50`），余下 200 把 `lo`
+  的 200 取完（`c = 100`）；两者 `swapped_kb=0 / zram_kb=0`，`zram_used=0`、`free=1 850 − 150 = 1 700`；
+- 汇总：`swap_in_kb=600`、`swap_in_pages=150`、`swap_in_ms=3.0`、`swap_in_steps=2`、`zram_peak_kb=300`
+  （初值 `zram_used_kb` 计入峰值）。
+
+**反馈成环：换入解压代价把 some 推满 → CRITICAL → `psi_critical` 杀进程**
+
+进程预置 `anon 700 / swapped 600 / zram 300`、`free_kb=1 000`、`psi` 增量全 0（`relief_factor=0.4`）、
+`swap_in=SwapInConfig(fault_kb_per_step=300, decompress_ms_per_mb=5.12, cost_some_per_mb=1024.0)`：
+`alloc 0` → 换入 300（释放 150）→ `free=850 ≥ low 500` → `observe(ok)` 在 some 0 上衰减仍为 0.0 →
+`add_some(300×1024/1024 = 300.0)` 被 `some_max=100` 封顶到 **100.0** → `decide_kill_level(850, 10 000, 100.0, 0.0)`
+= CRITICAL（`some >= 70`）→ 旧路径 `psi_triggered` 且 `first_attempt` → 杀 adj 900 进程（释放 `anon 1 000 + zram 150
+= 1 150`，`free=2 000`、`zram_used=0`，`reason="psi_critical"`）→ `relieve` 后 `psi_some_avg10 = 40.0`、峰值 100.0。
+这说明换入解压同样是 LMKD 的压力来源：**只看换出侧会低估 some**，尤其 zram 容量小、换入-换出频繁时。
+
+**与真实内核的差距（针对本节）**：`fault_kb_per_step` 是固定预算，不是「按访问概率 / 进程前台状态决定的缺页率」；
+换入顺序用 adj 降序 / pid 升序近似（真实是 LRU 活跃度 + 前台进程优先）；zram 解压耗时与 some 增量仍是线性系数，
+未区分 `zram_wait` 队列、异步预读（readahead）与 partial swap-in；`swapped_kb` 只记录原始页量、未建原子账本，
+`int(x / ratio)` 截断的零头在非整除比例下会留在 `zram_kb`（取完该进程全部页时随 `c = zram_kb` 一起释放）；
+zram 写回（writeback）与 swap 文件仍未建模；所有数值仍是教学模型确定性回放，不是真机标定。
+
 ## 8. 与真实内核 / LMKD 的差距
 
 1. **kswapd 是异步的**：模型里 kswapd 步把空闲补到 low 是"瞬时完成"，现实里回收速度跟不上
@@ -1031,7 +1113,8 @@ compress_ratio=2.0, kill_timeout_ms=1_000, reclaim_adj_threshold=900)`，`psi` �
 3. **换出有代价**：模型只算"压缩后占用"，不算 CPU 压缩耗时、zram 换入（swap-in）与 zram 写回；
    换出的压缩耗时与 some 抬升已由第 7.9 节的反压代价系数（`compress_ms_per_mb` / `swap_cost_some_per_mb`，默认 0.0 = 不计）
    与第 7.10 节的换出代价模型（`SimConfig.swap_cost`，`scope="all"` 把常规水位换出与反压换出一起计费，
-   `scope="backpressure"` 等价旧口径）建模，但仍是线性系数；zram 换入/写回仍不计；
+   `scope="backpressure"` 等价旧口径）建模，但仍是线性系数；**zram 换入**已由第 7.13 节（`SimConfig.swap_in` +
+   `swapin.py`：账本回退、解压耗时 `swap_in_ms`、pswpin 页数、some 反馈成环）建模，zram 写回仍不计；
    文件页被回收后的**工作集回读**（`workingset_refault`）已由第 7.6 节（`SimConfig.refault` + `refault.py`）建模，
    并在第 7.7 节通过 `lmkd_thrashing_source="refault"` 回接成 `LmkdStrategy` 的 thrashing 门槛（默认仍是 `pgscan` 口径）；
 4. **文件页回收不挑进程**：内核回收 page cache 是全局 LRU，不按进程 adj 排序，
@@ -1055,8 +1138,8 @@ compress_ratio=2.0, kill_timeout_ms=1_000, reclaim_adj_threshold=900)`，`psi` �
    反压换出的压缩 CPU 耗时与 some 抬升已由第 7.9 节的可选代价系数（`compress_ms_per_mb` / `swap_cost_some_per_mb`，
    默认 0.0）建模，且第 7.10 节通过 `SimConfig.swap_cost`（`SwapCostConfig`，`scope="all"` / `"backpressure"`）把代价推广到全部换出，
    并给出 `some_threshold × swap_cost_some_per_mb` 的代价-收益联合扫描预设（`cost_benefit.run_cost_benefit_scan` + 帕累托前沿），
-   但代价仍只是线性近似、未建模 zram 换入与 per-cgroup PSI，`swap_cost.scope` 也只改计费不改回收节奏；
-   `SimConfig` 自身的标量数值字段（`compress_ratio` / `zram_limit_kb` / `low_watermark_kb` 等 11 个）已由第 7.11 节的 `sim.*` 轴纳入联合扫描（`pivot3` 三轴交叉表 + `score` 多指标 min–max 加权评分）；第 7.12 节进一步把 `backpressure.target_margin_kb` / `sim.zram_limit_kb` / `sim.compress_ratio` 三个轴接进代价-收益预设网格（5 轴），`CostBenefitRow` 补 `zram_peak_kb / zram_used_kb` 并新增 `CostBenefitReport.score`。
+   但代价仍只是线性近似、per-cgroup PSI 仍未建模，`swap_cost.scope` 也只改计费不改回收节奏；
+   `SimConfig` 自身的标量数值字段（`compress_ratio` / `zram_limit_kb` / `low_watermark_kb` 等 11 个）已由第 7.11 节的 `sim.*` 轴纳入联合扫描（`pivot3` 三轴交叉表 + `score` 多指标 min–max 加权评分）；第 7.12 节进一步把 `backpressure.target_margin_kb` / `sim.zram_limit_kb` / `sim.compress_ratio` 三个轴接进代价-收益预设网格（5 轴），`CostBenefitRow` 补 `zram_peak_kb / zram_used_kb` 并新增 `CostBenefitReport.score`；第 7.13 节补上 zram **换入**（`SimConfig.swap_in` / `swapin.py`：换入 200 又把同批页换出 200、解压耗时与 some 反馈把压力推满触发 `psi_critical`），换出-换入反馈成环的数值已可回放，但换入缺页率仍是固定预算（`fault_kb_per_step`）而非按访问概率生成。
 
 ## 9. 面试问答
 
@@ -1169,6 +1252,20 @@ compress_ratio=2.0, kill_timeout_ms=1_000, reclaim_adj_threshold=900)`，`psi` �
     两步全变 direct、`peak_some` 从 24.465 抬到 31.465（且 zram 上限 300 时第 2 步反压判定为真但换不出，
     `backpressure_steps=1`、`bp_swapped_kb=0`；上限 2 000 时 free 正好 500 = target，`backpressure_steps=0`）。
     回答时要强调：**先看瓶颈（容量还是压缩比），再谈代价-收益**。
+18. **zram 换入（swap-in）为什么不是免费的？它和换出代价怎么成环？**
+    7.13 节把「换出的匿名页被再次访问」建成 `SimConfig.swap_in`（`SwapInConfig`：`fault_kb_per_step` 每步换入预算、
+    `decompress_ms_per_mb` 解压耗时、`cost_some_per_mb` some 增量、`page_kb` 折 pswpin 页数）。换入的账本与换出相反：
+    恢复 `x` kB 原始匿名页只释放 `c = int(x / ratio)`（取完时 `c = zram_kb`）kB 压缩块，空闲净减 `x − c`，
+    `swapped_kb` 回退、`zram_used_kb` 下降、`anon_kb` 增加；换入发生在 alloc 之后、水位判定之前，所以空闲本来在 low
+    附近时，换入会把空闲打回 low 以下——走查 J 里换入 200 → free 500→400 → 本步 kswapd 又换出 200，`swapped_kb`
+    累加到 900 而 `zram_used_kb` 始终 250（同一批页来回搬）；一次性全量换入 500 更把第 2 步打成 direct（free 250）。
+    代价侧：解压耗时累计到 `swap_in_ms`、`cost_some_per_mb` 经 `add_some` 叠加 `swap_in_cost_some`（叠加在 observe /
+    换出代价之后、策略 decide 之前，不改本步反压判定但进入本步 `psi_level`）；反馈成环把一个极端配置
+    （`cost_some_per_mb=1024`、换入 300 → 300 封顶到 some_max 100）直接推到 CRITICAL → `psi_critical` 杀进程。
+    面试要点：**只看换出侧会低估 some**——zram 容量小、压缩比低、换入-换出频繁（thrashing）时解压 CPU 与 stall
+    同样会触发 LMKD；同时换入不是「回收收益」，它是把之前换出的收益退回去（`total_reclaimed_kb` 之类的账本必须把
+    仍在 zram 里的 `swapped_kb` 扣掉，模型用 `swapped_kb` 回退来体现）。仍属差距的：换入率是固定预算不是访问概率、
+    没有 zram 写回与 swap 文件、没有 per-cgroup PSI。
 
 ## 10. 自查清单
 
@@ -1211,3 +1308,8 @@ compress_ratio=2.0, kill_timeout_ms=1_000, reclaim_adj_threshold=900)`，`psi` �
 - [ ] 能手算走查 I 的 4 行核心指标：`peak_some` 24.465 / 24.948 / 25.93 / 24.948、`swapped_kb` 600 / 798 / 1 200 / 798、`zram_peak_kb` 300 / 197 / 600 / 197、`compress_ms` 2.929 / 3.897 / 5.859 / 3.897，并解释为什么 `zram_limit_kb=300` 时 ratio 2.0 是硬瓶颈而 ratio 4.0 不设限（197 < 300）
 - [ ] 能说清默认帕累托前沿为什么只剩 `(300, 2.0)`、加入 `zram_peak_kb` 后为什么变成 `[(300, 2.0), (300, 4.0)]`，以及 `target_margin_kb=0` 时为什么 zram 上限 2 000 不触发反压（`free=500 < low+0=500` 不成立）而上限 300 时第 2 步反压判定为真却换不出（`backpressure_steps=1`、`bp_swapped_kb=0`）
 - [ ] 能手算走查 I 的 `score({"peak_some": 1.0, "zram_peak_kb": 1.0})` 排名（0.255583 / 0.329693 / 0.329693 / 2.0）与 `maximize=("zram_peak_kb",)` 后的反转（0.744417 / 1.0 / 1.329693 / 1.329693）
+- [ ] 能说清 `SimConfig.swap_in` 的四个字段与校验（`page_kb > 0`、`fault_kb_per_step >= 0`、两系数非负非 NaN、`cost_some_per_mb > 0` 必须同时启用 `psi`；只有解压耗时不要求 `psi`）以及 `step()` 里的位置（alloc 与 refault 之后、水位判定之前；代价叠加在 observe / 换出代价之后、策略 decide 之前）
+- [ ] 能手算走查 J 的三步：第 1 步 direct 换出 500（some 15.0）；第 2/3 步各换入 200（释放 100 → free 400）→ kswapd 再换出 200 → free 500，some 23.5 → 32.0，`swap_in_kb=400 / swap_in_pages=100 / swap_in_ms=2.0 / swap_in_cost_some=1.0`、`swapped_kb=900`、`zram_used_kb=250`
+- [ ] 能手算一次性全量换入：`fault_kb_per_step=10_000` 时第 2 步 `x=500 / c=250` → free 250 < min → direct → 再换出 500，some `30.0 + 1.25 = 31.25`
+- [ ] 能说清多进程换入顺序（adj 降序、pid 升序）与预算截断（`x < orig_backed` 用 `c = int(x / ratio)`，取完用 `c = zram_kb`），以及换入解压代价 `cost_some_per_mb=1024`、换入 300 把 some 封顶到 100 → CRITICAL → `psi_critical` 杀进程（relieve 后 40.0、峰值 100.0）
+- [ ] 能解释为什么只看换出侧会低估 some（换入-换出抖动时解压 CPU 与 stall 同样触发 LMKD），以及为什么换入不是回收收益（`swapped_kb` 回退）

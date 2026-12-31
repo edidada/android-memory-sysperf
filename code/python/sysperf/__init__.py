@@ -14,7 +14,7 @@
 - watermark.py      解析 /proc/zoneinfo、计算水位并判定 kswapd / direct reclaim
 - meminfo_diff.py   解析 dumpsys meminfo（仅 Total PSS by process 段）并做增量对比
 - lmkd_log.py       解析 am_kill（4/5 元组）与 lmkd 主日志的 kill 记录并聚合
-- reclaim_sim.py    端到端内存回收仿真：水位判定 → 文件页回收 → zram 换出 → LMKD 杀进程（可选 PSI 触发路径 / LmkdStrategy 策略模式 / PSI 反压回收 / workingset refault 回读）；策略模式传入 MemAvailable 近似 + direct reclaim 卡顿时长（lowmem / minfree / direct_reclaim_stuck 在仿真里可达）；`SimConfig.lmkd_thrashing_source="refault"` 把 refault 窗口口径回接成策略 thrashing 门槛；`SimConfig.swap_cost` 给全部换出（scope=all）或仅反压（scope=backpressure）计压缩耗时与 some 代价
+- reclaim_sim.py    端到端内存回收仿真：水位判定 → 文件页回收 → zram 换出 → LMKD 杀进程（可选 PSI 触发路径 / LmkdStrategy 策略模式 / PSI 反压回收 / workingset refault 回读）；策略模式传入 MemAvailable 近似 + direct reclaim 卡顿时长（lowmem / minfree / direct_reclaim_stuck 在仿真里可达）；`SimConfig.lmkd_thrashing_source="refault"` 把 refault 窗口口径回接成策略 thrashing 门槛；`SimConfig.swap_cost` 给全部换出（scope=all）或仅反压（scope=backpressure）计压缩耗时与 some 代价；`SimConfig.swap_in` 建模 zram 换入缺页（账本回退 + 解压耗时 swap_in_ms + some 反馈 swap_in_cost_some，见 knowledge/12 7.13）
 - refault.py        workingset refault（文件页工作集回读）与 lmkd 窗口 thrashing 口径：WorkingsetThrashTracker（窗口衰减 / kill 后重设基线）
 - psi_dynamics.py   PSI some/full avg10 动态教学模型（direct/kswapd/ok 步的累积与衰减、kill 后折扣释放）+ PSI 反压判定器
 - lmkd_policy.py    LMKD 高级策略状态机（PSI 等级滞回、thrashing（pgscan 默认 / refault 窗口口径可选）/swap 余量门槛、kill_timeout 冷却、按等级 adj 阈值、minfree 水位定级 / direct reclaim 卡死 / kill 后保护 / 内存极低兜底 / swap 压缩比折算）
@@ -22,6 +22,7 @@
 - lmkd_whatif.py    LmkdConfig（ro.lmk.* / lmkd.* 轴）× PsiBackpressureConfig（backpressure.* 轴）× SwapCostConfig（swap_cost.* 轴）× SimConfig 标量字段（sim.* 轴：zram_limit_kb / compress_ratio / low_watermark_kb 等）参数联合 what-if：
                     run_grid 笛卡尔积逐点回放 MemorySimulator，WhatIfResult 提供 find/values/best/marginal（主效应）/pivot（两轴交叉表）/pivot3（三轴交叉表）/score（多指标 min–max 归一化加权评分排名）/rows
 - swap_cost.py       换出代价模型：SwapCostConfig（swap_cost_some_per_mb / compress_ms_per_mb / scope="all"|"backpressure"）与 SwapCostModel（charged_kb / swap_cost_some / compress_ms），把换出代价从仅反压推广到全部换出
+- swapin.py          zram swap-in（换入缺页）模型：SwapInConfig（page_kb / fault_kb_per_step / decompress_ms_per_mb / cost_some_per_mb）与 SwapInModel（decompress_ms / swap_in_some），换入账本回退 + 解压耗时 + some 反馈成环（经 SimConfig.swap_in 接入 reclaim_sim）
 - cost_benefit.py    代价-收益联合扫描预设：some_threshold × swap_cost_some_per_mb（可选追加 backpressure.target_margin_kb / sim.zram_limit_kb / sim.compress_ratio 轴）网格 + CostBenefitRow 展开（含 zram_peak_kb / zram_used_kb）+ pareto 多指标帕累托前沿 + score 多指标加权评分
 - dumpsys_state.py  解析 dumpsys activity processes / dumpsys jobscheduler，回放进 keepalive_policy 做冻结状态与配额核对
 """

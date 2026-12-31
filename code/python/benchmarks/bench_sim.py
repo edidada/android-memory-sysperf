@@ -22,6 +22,10 @@
   `SimConfig.psi`）并把 `lmkd_thrashing_source="refault"`（与 `SimConfig.refault` 共享 tracker）：
   每步 `LmkdStrategy.decide` 用有效阈值推进 refault 窗口 thrashing 并作为 `reclaim_effective` 门槛，
   重复 10 轮
+- sim_swap_in_cycle：同一 200 进程 × 200 步回放，开启 zram 换入缺页（`SimConfig.swap_in` =
+  `SwapInConfig(page_kb=4, fault_kb_per_step=20_000, decompress_ms_per_mb=5.12)`）：每步 alloc 之后从
+  cached/frozen 仍在 zram 的匿名页换入最多 20_000 kB 原始页（账本回退 + 解压耗时 + 页数累计），
+  换入让空闲下降后同一步又被 kswapd 换出，覆盖 `_swap_in` 的候选排序 / 预算截断 / 全量回收路径，重复 10 轮
 
 用法（在 code/python 目录下）:
     python benchmarks/bench_sim.py
@@ -39,6 +43,7 @@ from sysperf.lmkd_policy import LmkdConfig  # noqa: E402
 from sysperf.psi_dynamics import PsiDynamicsConfig  # noqa: E402
 from sysperf.refault import RefaultConfig  # noqa: E402
 from sysperf.reclaim_sim import MemorySimulator, SimConfig, SimProcess  # noqa: E402
+from sysperf.swapin import SwapInConfig  # noqa: E402
 
 # 预算故意宽松，只用于拦住数量级退化（CI runner 性能有波动）
 OK_STEPS_BUDGET_MS = 800.0       # 2000 进程 / 20000 步 OK 路径
@@ -49,6 +54,7 @@ PRESSURE_CYCLE_BUDGET_MS = 2500.0  # 200 进程 × 200 步 × 10 轮策略模式
 LOWMEM_CYCLE_BUDGET_MS = 2500.0  # 100 进程 × 100 步 × 150 轮策略模式 lowmem 兜底回放
 REFAULT_CYCLE_BUDGET_MS = 2000.0  # 200 进程 × 200 步 × 10 轮 workingset refault 回读回放
 LMKD_REFAULT_CYCLE_BUDGET_MS = 3000.0  # 200 进程 × 200 步 × 10 轮 策略模式 + refault thrashing 门槛
+SWAP_IN_CYCLE_BUDGET_MS = 2500.0  # 200 进程 × 200 步 × 10 轮 zram 换入缺页回放（每步最多换入 20_000 kB）
 
 failures: list[str] = []
 
@@ -452,6 +458,62 @@ def bench_lmkd_refault_thrashing_cycle() -> None:
     check_budget("sim_lmkd_refault_thrashing_cycle", elapsed, LMKD_REFAULT_CYCLE_BUDGET_MS, detail)
 
 
+def bench_swap_in_cycle() -> None:
+    """zram swap-in 缺页：同一 200 进程 × 200 步回放，每步 alloc 后最多换入 20_000 kB 原始匿名页。"""
+    cfg, template = build_cycle_scenario()
+    cfg = SimConfig(
+        mem_total_kb=cfg.mem_total_kb,
+        low_watermark_kb=cfg.low_watermark_kb,
+        min_watermark_kb=cfg.min_watermark_kb,
+        zram_limit_kb=cfg.zram_limit_kb,
+        compress_ratio=cfg.compress_ratio,
+        kill_timeout_ms=cfg.kill_timeout_ms,
+        swap_in=SwapInConfig(
+            page_kb=4, fault_kb_per_step=20_000, decompress_ms_per_mb=5.12, cost_some_per_mb=0.0
+        ),
+    )
+    rounds = 10
+    steps = [(i * 1_000, 12_000) for i in range(200)]
+
+    start = time.perf_counter()
+    first_summary = None
+    for r in range(rounds):
+        procs = [
+            SimProcess(p.name, p.pid, p.oom_score_adj, p.anon_kb, p.file_kb, p.state)
+            for p in template
+        ]
+        sim = MemorySimulator(cfg, procs)
+        summary = sim.run(steps)
+        assert summary["steps"] == len(steps), summary["steps"]
+        assert summary["swap_in_kb"] > 0, "换入基准应产生 swap-in"
+        assert summary["swap_in_steps"] > 0 and summary["swap_in_steps"] <= len(steps)
+        assert summary["swap_in_ms"] > 0.0, summary["swap_in_ms"]
+        # 页数按每步换入量向上取整后累计（pswpin 口径）
+        expected_pages = sum((r.swap_in_kb + 3) // 4 for r in sim.history if r.swap_in_kb > 0)
+        assert summary["swap_in_pages"] == expected_pages, (
+            summary["swap_in_pages"],
+            expected_pages,
+        )
+        assert summary["swap_in_cost_some"] == 0.0
+        assert 0 <= summary["zram_used_kb"] <= cfg.zram_limit_kb
+        assert summary["kills"] == 0, summary["kills"]
+        assert summary["min_free_kb"] == 500_000, summary["min_free_kb"]
+        if first_summary is None:
+            first_summary = summary
+        else:
+            assert summary == first_summary, "swap-in replay is not deterministic"
+    elapsed = (time.perf_counter() - start) * 1000.0
+
+    detail = (
+        f"200 procs × 200 steps × {rounds} rounds, avg {elapsed / rounds:.3f} ms/round "
+        f"(swap_in_kb={first_summary['swap_in_kb']} steps={first_summary['swap_in_steps']} "
+        f"pages={first_summary['swap_in_pages']} ms={first_summary['swap_in_ms']} "
+        f"zram_used={first_summary['zram_used_kb']} swaps={first_summary['swapped_kb']} "
+        f"kills={first_summary['kills']})"
+    )
+    check_budget("sim_swap_in_cycle", elapsed, SWAP_IN_CYCLE_BUDGET_MS, detail)
+
+
 def main() -> int:
     bench_ok_steps()
     bench_reclaim_cycle()
@@ -461,6 +523,7 @@ def main() -> int:
     bench_lmkd_lowmem_cycle()
     bench_refault_cycle()
     bench_lmkd_refault_thrashing_cycle()
+    bench_swap_in_cycle()
     if failures:
         print("BENCH SIM FAILED: " + "; ".join(failures))
         return 1

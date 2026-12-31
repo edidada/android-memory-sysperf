@@ -57,10 +57,20 @@
   策略与诊断共享同一个 tracker（每步只在 `LmkdStrategy.decide` 里 observe 一次），`MemorySample` 传入
   `workingset_refault_pages / file_cache_pages`，`pgscan/pgsteal` 不参与 thrashing，kill 由策略内部的
   `reset_after_kill` 重设窗口（见 knowledge/12 第 7.7 节）。
+- 可选 zram swap-in 缺页（`SimConfig.swap_in` 不为 None 且 `fault_kb_per_step > 0` 时启用，见
+  knowledge/12 第 7.13 节）：每步 alloc（与 workingset refault）之后、水位判定之前，从 cached/frozen
+  存活进程**仍在 zram 里**的匿名页（`swapped_kb` / `zram_kb`）按 oom_score_adj 降序、pid 升序换入最多
+  `fault_kb_per_step` kB 原始页：`anon_kb += x`、`zram_kb -= c`（`c = int(x / ratio)`，取完该进程全部
+  换出页时 `c = zram_kb`）、`swapped_kb -= x`、`zram_used_kb -= c`、`free_kb = max(0, free_kb − (x − c))`
+  ——净效应与换出相反；换入 kB 按 `SwapInConfig.page_kb` 折成页数累计为 `swap_in_pages`（pswpin 口径），
+  按 `decompress_ms_per_mb` 折算解压耗时 `swap_in_ms`，按 `cost_some_per_mb` 经 `PsiDynamics.add_some`
+  叠加 some 增量 `swap_in_cost_some`（叠加时点在 `psi.observe` 与换出代价之后、策略 `decide` 之前，
+  因此不改本步反压判定、但会进入本步的 `psi_level` 与策略输入）。换入让空闲下降，可能本步就再次触发
+  回收把同一批页换出去（换入-换出抖动）。
 
 模型假设（与现实的差距见 knowledge/12 第 8 节）：
-- 只模拟"内存分配导致空闲下降"这一条主线，不模拟释放、kswapd 异步延迟、swap 回读 refault
-  （refault 只建模文件页被回收后的缺页回读，不建模 zram 换入与压缩 CPU 耗时）；
+- 只模拟"内存分配导致空闲下降"这一条主线，不模拟释放、kswapd 异步延迟；zram 换入已由 `SimConfig.swap_in`
+  建模（解压耗时 + some 反馈 + 账本回退见 knowledge/12 第 7.13 节），但不模拟 zram 写回与 swap 文件；
 - 空闲内存钳制在 0：分配超过当前空闲时记 free=0，缺口靠随后的回收/kill 补（杀不掉时用
   blocked_reason 标记，真实系统此时是持续 direct reclaim 甚至内核 OOM）；
 - 文件页回收只针对 cached/frozen，不区分 page cache / 匿名页 LRU 细节；
@@ -116,6 +126,11 @@ from .swap_cost import (
     SwapCostConfig,
     SwapCostModel,
     validate_swap_cost_config,
+)
+from .swapin import (
+    SwapInConfig,
+    SwapInModel,
+    validate_swap_in_config,
 )
 from .watermark import DIRECT_RECLAIM, KSWAPD, OK, reclaim_action
 
@@ -180,6 +195,13 @@ class SimConfig:
       some 增量（`swap_cost_some`，经 `PsiDynamics.add_some` 叠加）；`scope="backpressure"`
       等价第 7.9 节的旧口径（只看 `PsiBackpressureConfig` 两系数）。设置 `swap_cost` 后旧的两系数
       不再生效（统一由 `swap_cost` 决定）；None（默认）= 回退到旧反压系数 / 不计代价。
+    - swap_in：`swapin.SwapInConfig`（zram 换入缺页：`page_kb` / `fault_kb_per_step` /
+      `decompress_ms_per_mb` / `cost_some_per_mb`）；设置后每步 alloc（与 workingset refault）之后、水位
+      判定之前，从 cached/frozen 存活进程仍在 zram 里的匿名页换入最多 `fault_kb_per_step` kB 原始页（见
+      knowledge/12 第 7.13 节）：压缩块释放、`swap_kb` 回退、`free_kb` 净减 `x − int(x / ratio)`；解压耗时
+      记 `swap_in_ms`、页数记 `swap_in_pages`（pswpin 口径）、`cost_some_per_mb > 0` 时经 `add_some` 叠加
+      some 增量 `swap_in_cost_some`（**要求同时启用 `psi`**，否则构造时报 ValueError）。None（默认）=
+      不换入、与旧版完全一致。
     """
 
     mem_total_kb: int = 8 * 1024 * 1024
@@ -200,6 +222,7 @@ class SimConfig:
     refault_kb_per_step: int = 0
     lmkd_thrashing_source: str = "pgscan"
     swap_cost: SwapCostConfig | None = None
+    swap_in: SwapInConfig | None = None
 
 
 @dataclass
@@ -213,8 +236,8 @@ class SimProcess:
     file_kb: int = 0
     state: str = CACHED
     killed: bool = False
-    swapped_kb: int = 0  # 累计换出到 zram 的原始匿名页 kB
-    zram_kb: int = 0     # 当前在 zram 中占用的压缩后 kB
+    swapped_kb: int = 0  # 当前仍在 zram 中的原始匿名页 kB（换出累加、换入回退、被杀清零）
+    zram_kb: int = 0     # 当前在 zram 中占用的压缩后 kB（换入释放、被杀清零）
     evicted_kb: int = 0  # 已被回收（丢弃）的 cached/frozen 文件页 kB，可被 workingset refault 回读
 
 
@@ -262,6 +285,10 @@ class StepResult:
     lmkd_thrashing: bool = False  # 策略模式本轮是否判定 thrashing（非策略模式恒 False）
     swap_compress_ms: float = 0.0  # 本步按有效换出代价模型计入的压缩 CPU 耗时（scope=all 含常规换出；未启用恒 0.0）
     swap_cost_some: float = 0.0  # 本步按有效换出代价模型经 add_some 叠加到 some 的增量（未启用/系数 0 恒 0.0）
+    swap_in_kb: int = 0  # 本步从 zram 换入的原始匿名页 kB（未启用 swap_in / 无可换入页恒 0）
+    swap_in_pages: int = 0  # 累计换入页数（/proc/vmstat pswpin 口径，按 SwapInConfig.page_kb 向上取整）
+    swap_in_ms: float = 0.0  # 本步换入页的 zram 解压 CPU 耗时（按 decompress_ms_per_mb，默认 0.0）
+    swap_in_cost_some: float = 0.0  # 本步因换入解压经 add_some 叠加到 some 的增量（按 cost_some_per_mb）
 
 
 def _validate_config(config: SimConfig) -> None:
@@ -310,6 +337,12 @@ def _validate_config(config: SimConfig) -> None:
                 "swap_cost 需要同时启用 psi（换出代价的 some 增量经 PsiDynamics.add_some 叠加）"
             )
         validate_swap_cost_config(config.swap_cost)
+    if config.swap_in is not None:
+        validate_swap_in_config(config.swap_in)
+        if config.swap_in.cost_some_per_mb > 0.0 and config.psi is None:
+            raise ValueError(
+                "swap_in.cost_some_per_mb > 0 需要同时启用 psi（换入代价的 some 增量经 PsiDynamics.add_some 叠加）"
+            )
 
 
 class MemorySimulator:
@@ -352,7 +385,11 @@ class MemorySimulator:
         )
         # 有效换出代价模型：SimConfig.swap_cost 优先，否则回退旧的反压系数（scope=backpressure）
         self.swap_cost: SwapCostModel | None = _resolve_swap_cost(self.config)
+        self.swap_in: SwapInModel | None = (
+            SwapInModel(self.config.swap_in) if self.config.swap_in is not None else None
+        )
         self.workingset_refault_pages = 0
+        self.swap_in_pages = 0
         self.processes: list[SimProcess] = list(processes)
         if free_kb is None:
             resident = sum(p.anon_kb + p.file_kb for p in self.processes if not p.killed)
@@ -534,6 +571,51 @@ class MemorySimulator:
         total_file_kb = sum(p.file_kb for p in self.processes if not p.killed)
         return kb_to_pages(total_file_kb, page_kb)
 
+    def _swap_in(self, limit_kb: int) -> int:
+        """把最多 limit_kb 原始匿名页从 zram 换入回 cached/frozen 进程（swap-in fault），返回换入 kB。
+
+        - 候选为 `zram_kb > 0`（仍在 zram 里有压缩块）的 cached/frozen 存活进程，按 oom_score_adj 降序、
+          pid 升序取（与 `_swap_out` / `_refault_file` 同口径）；
+        - 每个进程当前在 zram 里的原始页估计 `orig_backed = min(swapped_kb, ceil(zram_kb × ratio))`；
+          换入 `x = min(remaining, orig_backed)` 原始页：取完（`x >= orig_backed`）时释放它全部 `zram_kb`，
+          否则释放 `c = min(zram_kb, int(x / ratio))`（与 `_swap_out` 的 `int(x / ratio)` 截断对称）；
+        - 账本：`anon_kb += x`、`swapped_kb -= x`、`zram_kb -= c`、`zram_used_kb -= c`，
+          空闲净减 `x − c`（恢复 x kB 物理页、释放 c kB 压缩块），触底钳制为 0（缺口留给随后的水位判定）。
+        """
+        if limit_kb <= 0:
+            return 0
+        ratio = self.config.compress_ratio
+        remaining = limit_kb
+        total_orig = 0
+        total_comp = 0
+        candidates = [
+            p
+            for p in self.processes
+            if not p.killed and p.state in RECLAIMABLE_STATES and p.zram_kb > 0
+        ]
+        candidates.sort(key=lambda p: (-p.oom_score_adj, p.pid))
+        for p in candidates:
+            if remaining <= 0:
+                break
+            orig_backed = min(p.swapped_kb, math.ceil(p.zram_kb * ratio))
+            if orig_backed <= 0:
+                continue
+            x = min(remaining, orig_backed)
+            if x >= orig_backed:
+                c = p.zram_kb
+            else:
+                c = min(p.zram_kb, int(x / ratio))
+            p.swapped_kb -= x
+            p.zram_kb -= c
+            p.anon_kb += x
+            self.zram_used_kb -= c
+            total_orig += x
+            total_comp += c
+            remaining -= x
+        if total_orig > 0:
+            self.free_kb = max(0, self.free_kb - (total_orig - total_comp))
+        return total_orig
+
     def _mem_available_kb(self) -> int:
         """教学近似 MemAvailable = 空闲 + cached/frozen 存活进程剩余文件页（不含 active、不含可换出匿名页）。"""
         reclaimable_file_kb = sum(
@@ -590,6 +672,14 @@ class MemorySimulator:
                 page_kb = cfg.refault.page_kb
                 self.workingset_refault_pages += kb_to_pages(refault_kb, page_kb)
 
+        # zram swap-in 缺页（knowledge/12 7.13）：被换出的 cached/frozen 匿名页再次被访问 → 从 zram 解压换入
+        # 回物理内存（压缩块释放、空闲净减 x − c），空闲下降会直接进入本步的水位判定（可能立刻再换出）
+        swap_in_kb = 0
+        if cfg.swap_in is not None and cfg.swap_in.fault_kb_per_step > 0:
+            swap_in_kb = self._swap_in(cfg.swap_in.fault_kb_per_step)
+            if swap_in_kb > 0:
+                self.swap_in_pages += kb_to_pages(swap_in_kb, cfg.swap_in.page_kb)
+
         action = reclaim_action(self.free_kb, self.watermarks)
 
         reclaimed_file_kb = 0
@@ -640,6 +730,17 @@ class MemorySimulator:
             if cost_some > 0.0:
                 psi_some = self.psi.add_some(cost_some)
                 swap_cost_some_applied = cost_some
+
+        # 换入代价（knowledge/12 7.13）：解压耗时 + some 增量，叠加时点在 observe / 换出代价之后、
+        # 策略 decide 之前——不改本步反压判定，但会进入本步 psi_level 与策略输入
+        swap_in_ms = 0.0
+        swap_in_cost_some_applied = 0.0
+        if self.swap_in is not None and swap_in_kb > 0:
+            swap_in_ms = self.swap_in.decompress_ms(swap_in_kb)
+            swap_in_some = self.swap_in.swap_in_some(swap_in_kb)
+            if swap_in_some > 0.0 and self.psi is not None:
+                psi_some = self.psi.add_some(swap_in_some)
+                swap_in_cost_some_applied = swap_in_some
 
         # vmstat 近似累计（策略模式读，非策略模式只记账不影响行为）
         self._update_vmstat(action, reclaimed_file_kb, swapped_kb, alloc_kb)
@@ -812,6 +913,10 @@ class MemorySimulator:
             lmkd_thrashing=lmkd_thrashing,
             swap_compress_ms=swap_compress_ms,
             swap_cost_some=swap_cost_some_applied,
+            swap_in_kb=swap_in_kb,
+            swap_in_pages=self.swap_in_pages,
+            swap_in_ms=swap_in_ms,
+            swap_in_cost_some=swap_in_cost_some_applied,
         )
         self.history.append(result)
         return result
@@ -885,4 +990,9 @@ class MemorySimulator:
             "lmkd_max_thrashing_pct": max(
                 (r.lmkd_thrashing_pct for r in results), default=0.0
             ),
+            "swap_in_kb": sum(r.swap_in_kb for r in results),
+            "swap_in_pages": self.swap_in_pages,
+            "swap_in_ms": round(sum(r.swap_in_ms for r in results), 3),
+            "swap_in_cost_some": round(sum(r.swap_in_cost_some for r in results), 3),
+            "swap_in_steps": sum(1 for r in results if r.swap_in_kb > 0),
         }
