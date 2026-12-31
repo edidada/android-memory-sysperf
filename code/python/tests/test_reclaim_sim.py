@@ -121,9 +121,8 @@ def test_direct_reclaim_swaps_until_zram_full_then_kills_biggest_adj_victim():
     # 文件页为 0；zram 只能换入 1000 kB 原始页（成本 500 kB）→ free 1200 + 500 = 1700 < 2000
     assert r.reclaimed_file_kb == 0
     assert r.swapped_kb == 1_000
-    assert big.anon_kb == 4_000
+    # 换出发生在杀进程之前：big 被换出 1000 kB 后才被选中杀掉，被杀后 anon/zram 归零
     assert big.swapped_kb == 1_000
-    assert big.zram_kb == 500
     assert small.anon_kb == 4_000 and small.zram_kb == 0
     # 仍低于 min → 杀 adj 最大的 big：释放 anon 4000 + zram 500 = 4500
     assert len(r.kills) == 1

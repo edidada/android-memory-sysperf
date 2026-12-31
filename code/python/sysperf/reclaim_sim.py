@@ -14,6 +14,8 @@
 
 模型假设（与现实的差距见 knowledge/12 第 7 节）：
 - 只模拟"内存分配导致空闲下降"这一条主线，不模拟释放、kswapd 异步延迟、swap 回读 refault；
+- 空闲内存钳制在 0：分配超过当前空闲时记 free=0，缺口靠随后的回收/kill 补（杀不掉时用
+  blocked_reason 标记，真实系统此时是持续 direct reclaim 甚至内核 OOM）；
 - 文件页回收只针对 cached/frozen，不区分 page cache / 匿名页 LRU 细节；
 - 杀进程只看水位（低于 min 且回收无果），真实 LMKD 主要由 PSI（some/full stall）触发；
 - 所有默认值（水位、zram 上限、压缩比、冷却时间）都是教学默认值，不是任何真机标定值。
@@ -254,7 +256,9 @@ class MemorySimulator:
         if alloc_kb < 0:
             raise ValueError("alloc_kb 不能为负")
         cfg = self.config
-        self.free_kb -= alloc_kb
+        # 空闲不会为负：触底为 0 表示继续分配只能靠"回收出内存"来满足（真实系统此时是持续
+        # direct reclaim / 触发内核 OOM，模型用 blocked_reason 标记）
+        self.free_kb = max(0, self.free_kb - alloc_kb)
         action = reclaim_action(self.free_kb, self.watermarks)
 
         reclaimed_file_kb = 0

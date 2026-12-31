@@ -33,6 +33,7 @@
 | 匿名页换出 | cached/frozen 进程 `anon_kb` 换出到 zram，压缩后占 `int(x / ratio)` kB | 不模拟 swap cache、refault、kswapd 异步延迟 |
 | 杀进程 | 回收后仍 `< min` → 用 `lmkd.select_victim` 选 victim 杀，释放 `anon + file + zram 占用` | 只按水位触发，真实 LMKD 主要由 PSI stall 触发 |
 | 防连杀 | `kill_timeout_ms` 冷却：两次 kill 间隔不足则 `blocked_reason="kill_timeout"` | 无 `max_allocs_killed` 等配额 |
+| 空闲为负 | 钳制在 0：分配超过空闲时记 `free_kb=0`，杀不掉用 `blocked_reason` 标记 | 真实系统此时持续 direct reclaim，极端触发内核 OOM |
 | 进程状态 | 复用 `freezer_model` 的 `active / cached / frozen` | 不模拟 adj 变化、保活传播（见 `keepalive_policy.py`） |
 
 > 面试时要说清：这是一个**教学记账模型**，用来说明联动方向与数量级；真机结论必须靠
