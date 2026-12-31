@@ -23,6 +23,7 @@
 | ftrace / perfetto 启动 trace 文本解析：`tracing_mark_write` B/E/S/F/C 标记 → 切片（按线程 LIFO）、冷启动阶段拆解（`startProcess`→`bindApplication`→`activityStart`→`activityResume`→`Choreographer#doFrame`）、`sched_wakeup`→`sched_switch` 等 CPU（runnable）时长统计；`perfetto_config.py` 新增 `build_memory_trace_config` 详细 pbtxt（`ftrace_config` 事件/atrace 分类/`atrace_apps`、`sys_stats_config` meminfo/vmstat 周期采样、`proc_stats`、`packages_list`） | `code/python/sysperf/ftrace_startup.py`、`code/python/sysperf/perfetto_config.py`、`tests/test_ftrace_startup.py`、`tests/test_perfetto_config.py`、`tests/fixtures/startup_trace.txt`、`benchmarks/bench_ftrace.py`、`knowledge/06-perfetto-trace.md`（2.1.1 / 3.1 / 3.2） | pytest 103 + `bench_ftrace` 微基准预算（CI） | 2026-12-31 12:47 定时任务 |
 | 冻结/保活策略扩展：`KeepAliveProcess`（前台服务类型 / `top`·`visible`·`foregroundService` 绑定 / 运行中 Job 作业任一存在即保持 active 不冻结；保活事件触发解冻并计 `thaw_count`；最后保活解除后 `reenter_defer_ms=30s` + `debounce_ms=10s` 才允许冻结；`freeze_block_reason` / `advance_all` 批量验收）；`JobQuotaTracker`（按包按 24h 窗口的常规/加急配额，非 active 分桶、后台启动、与 FGS 并发 ×0.5，下限 60s，`reserve`/`remaining_ms`/`next_reset_ms`）；`JobWakeScheduler`（深度 Doze 非加急延后到维护窗口、配额耗尽延后到窗口重置，二者均不解冻不扣配额；接受时冻结进程先解冻 `run_at=now+thaw_latency_ms` 并登记 running job，`complete_job` 释放后重新计时） | `code/python/sysperf/keepalive_policy.py`、`tests/test_keepalive_policy.py`（23 例）、`benchmarks/bench_keepalive.py`（4 项微基准）、`knowledge/05-freezer-cached-keepalive.md`（2.4 / 2.5 / 面试题 +2 / 自查 +2）、`knowledge/07-android-14-16-memory-changes.md`（4.1） | pytest 126 + `bench_keepalive` 微基准预算（CI） | 2026-12-31 13:07 定时任务 |
 | 端到端内存回收仿真：`MemorySimulator`（alloc → `watermark.reclaim_action` → cached/frozen 文件页回收 → zram 换出 `cost=int(x/ratio)`、`x_need=ceil(need*ratio/(ratio-1))`、受 zram 上限约束 → 仍 `< min` 才走 LMKD：`kill_timeout_ms` 冷却 `blocked_reason=kill_timeout` / 无候选 `no_victim` / `select_victim` 杀进程释放 anon+file+zram；空闲钳制为 0）；`StepResult`、`run()`、`summary()` 聚合；CI action 升 `checkout@v5` / `setup-python@v6` / `setup-java@v5` | `code/python/sysperf/reclaim_sim.py`、`tests/test_reclaim_sim.py`（13 例）、`benchmarks/bench_sim.py`（3 项微基准）、`knowledge/12-end-to-end-reclaim-simulation.md`、`code/README.md`、`README.md`、`sysperf/__init__.py` | pytest 139 + `bench_sim` 微基准预算（CI） | 2026-12-31 13:27 定时任务 |
+| PSI 动态模型 + `reclaim_sim` 接入 PSI 触发路径：`PsiDynamics`（direct_reclaim 推高 some、连续 `full_after_consecutive_direct` 个 direct 才推高 full、kswapd 微增 some 并衰减 full、ok 指数衰减、低于 `min_reported` 归零、峰值记录、kill 后 `relieve()` 按 `relief_factor` 折扣并清零连续计数）；`SimConfig` 新增 `psi`（默认 None 保持仅水位）与 `psi_kill_level=CRITICAL`；`step()` 回收后用 `lmkd.decide_kill_level(free, total, some, psi_full_avg10=full)`，`level >= psi_kill_level` 时即使空闲 ≥ min 也每步多杀一个（`KillEvent.reason="psi_critical"`），冷却中 `blocked_reason="kill_timeout"` / 无候选 `no_victim` 且压力不折扣；`StepResult` 加 `psi_some_avg10/psi_full_avg10/psi_level/psi_triggered`，`summary()` 加 `psi_kills/psi_triggered_steps/psi_some_avg10/psi_full_avg10/psi_peak_some_avg10/psi_peak_full_avg10` | `code/python/sysperf/psi_dynamics.py`、`code/python/sysperf/reclaim_sim.py`、`tests/test_psi_dynamics.py`（11 例）、`code/python/benchmarks/bench_psi.py`（3 项微基准）、`knowledge/12-end-to-end-reclaim-simulation.md`（新第 7 节 + 面试题/自查/差距）、`knowledge/02-lmkd-psi.md`（4.1 指向） | pytest 150 + `bench_psi` 微基准预算（CI） | 2026-12-31 13:48 定时任务 |
 
 ## 审核问题处理状态（`docs/05-repo-audit.md`，基线 `6b070c2`）
 
@@ -33,6 +34,7 @@
 
 ## 最近测试报告
 
+- `tests-reports/report-20261231-1348.md`（PSI 动态模型 + reclaim_sim 接入 PSI 触发路径 + bench_psi 微基准；含一次回归 bug 修复记录）
 - `tests-reports/report-20261231-1327.md`（端到端内存回收仿真 + CI action 升级 + bench_sim 微基准；含一次 pytest 失败修复记录）
 - `tests-reports/report-20261231-1307.md`（冻结/保活策略扩展：前台服务/绑定/作业的冻结资格 + JobScheduler 配额与冻结唤醒约束 + bench_keepalive 微基准）
 - `tests-reports/report-20261231-1247.md`（ftrace 启动 trace 文本解析 + perfetto 内存详细配置 + bench_ftrace 微基准）
@@ -43,8 +45,8 @@
 
 ## 下一步候选（按优先级）
 
-1. **外部审核报告补审**：`docs/05-repo-audit.md` 基线为 `6b070c2`，未覆盖后续 watermark/knowledge/10、report、parsers、P1/P2 修复、ftrace 解析、`keepalive_policy.py`、`reclaim_sim.py` 与 knowledge/05、07、12 新章节；
-2. **reclaim_sim 接入 PSI 触发路径**：杀进程条件从"仅水位"扩展为 `lmkd.decide_kill_level(psi_some/full)` 触发，并补一个 PSI 动态（direct reclaim 步累积 stall、空闲恢复后衰减）的教学模型；
-3. **真机状态解析对接**：新增 `dumpsys activity processes`（frozen/cached/`thaw_count`）与 `dumpsys jobscheduler`（配额/历史/待机分桶）文本解析模块，用真机输出驱动 `keepalive_policy.py` 的 `KeepAliveProcess` / `JobQuotaTracker` 做回放校验；
-4. **真机 trace 回放**：用 lab01/lab03 真机抓一份 ftrace 文本 / 冷启动 trace 替换合成 fixture，验证 `ftrace_startup.py` 与 `build_memory_trace_config` 在真实数据上的表现；
-5. **LMKD 高级策略补齐**：`lmkd.py` 尚未实现 swap 余量、thrashing、refault、kill_timeout、upgrade/downgrade pressure 的建模（当前 kill 冷却只在 `reclaim_sim.py` 里按水位路径简化实现）。
+1. **外部审核报告补审**：`docs/05-repo-audit.md` 基线为 `6b070c2`，未覆盖后续 watermark/knowledge/10、report、parsers、P1/P2 修复、ftrace 解析、`keepalive_policy.py`、`reclaim_sim.py`、`psi_dynamics.py` 与 knowledge/05、07、12 新章节；
+2. **真机状态解析对接**：新增 `dumpsys activity processes`（frozen/cached/`thaw_count`）与 `dumpsys jobscheduler`（配额/历史/待机分桶）文本解析模块，用真机输出驱动 `keepalive_policy.py` 的 `KeepAliveProcess` / `JobQuotaTracker` 做回放校验；
+3. **真机 trace 回放**：用 lab01/lab03 真机抓一份 ftrace 文本 / 冷启动 trace 替换合成 fixture，验证 `ftrace_startup.py` 与 `build_memory_trace_config` 在真实数据上的表现；
+4. **LMKD 高级策略补齐**：`lmkd.py` 尚未实现 swap 余量、thrashing、refault、kill_timeout、upgrade/downgrade pressure 的建模（PSI 动态模型目前是线性近似，比例/PSI 阈值固定，未接入 `upgrade_pressure` / `down_pressure` 与 swap 余量）；
+5. **PSI 反压回收**：让 PSI 高时参与触发更激进的回收/换出节奏（当前 PSI 只接入杀进程判定），并给 `bench_psi.py` 的 `psi_sim_rounds` 补一个会触发 direct reclaim → full 累积的场景。
