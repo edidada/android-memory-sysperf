@@ -31,6 +31,7 @@
 - P0-2 `scripts/parse_lmkd.py` am_kill 5 元组 → 11:43 轮已修复
 - P1（编号 3~7）→ 12:08 轮已修复
 - P2（文档勘误与代码小修，共 8 项）→ 12:27 轮已修复
+- 2026-12-31 用户要求补充「修复追踪」：`docs/05-repo-audit.md` 追加第 5 节（逐项状态表、P2 逐条、审核未覆盖的新增能力点、遗留结论），`docs-check` 清单加入 `docs/05-repo-audit.md`；审核正文保持原貌不改
 
 ## 最近测试报告
 
@@ -45,7 +46,7 @@
 
 ## 下一步候选（按优先级）
 
-1. **外部审核报告补审**：`docs/05-repo-audit.md` 基线为 `6b070c2`，未覆盖后续 watermark/knowledge/10、report、parsers、P1/P2 修复、ftrace 解析、`keepalive_policy.py`、`reclaim_sim.py`、`psi_dynamics.py` 与 knowledge/05、07、12 新章节；
+1. **外部审核报告补审**：`docs/05-repo-audit.md` 第 5 节已追加「修复追踪（截至 `7a8d8cb`）」，但审核正文基线仍为 `6b070c2`，未对后续 watermark/knowledge/10、report、parsers、P1/P2 修复、ftrace 解析、`keepalive_policy.py`、`reclaim_sim.py`、`psi_dynamics.py` 与 knowledge/05、07、12 新章节做第二轮独立审核；
 2. **真机状态解析对接**：新增 `dumpsys activity processes`（frozen/cached/`thaw_count`）与 `dumpsys jobscheduler`（配额/历史/待机分桶）文本解析模块，用真机输出驱动 `keepalive_policy.py` 的 `KeepAliveProcess` / `JobQuotaTracker` 做回放校验；
 3. **真机 trace 回放**：用 lab01/lab03 真机抓一份 ftrace 文本 / 冷启动 trace 替换合成 fixture，验证 `ftrace_startup.py` 与 `build_memory_trace_config` 在真实数据上的表现；
 4. **LMKD 高级策略补齐**：`lmkd.py` 尚未实现 swap 余量、thrashing、refault、kill_timeout、upgrade/downgrade pressure 的建模（PSI 动态模型目前是线性近似，比例/PSI 阈值固定，未接入 `upgrade_pressure` / `down_pressure` 与 swap 余量）；

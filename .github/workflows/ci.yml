@@ -113,7 +113,7 @@ jobs:
         run: |
           for f in \
             README.md PROGRESS.md \
-            docs/01-jd-breakdown.md docs/02-learning-roadmap.md docs/03-project-portfolio.md docs/04-tools-cheatsheet.md \
+            docs/01-jd-breakdown.md docs/02-learning-roadmap.md docs/03-project-portfolio.md docs/04-tools-cheatsheet.md docs/05-repo-audit.md \
             knowledge/00-from-app-to-system.md knowledge/01-ams-process-priority.md knowledge/02-lmkd-psi.md \
             knowledge/03-kernel-mm-zram-swap.md knowledge/04-cgroup-v1-v2.md knowledge/05-freezer-cached-keepalive.md \
             knowledge/06-perfetto-trace.md knowledge/07-android-14-16-memory-changes.md knowledge/08-ai-runtime-prediction.md \

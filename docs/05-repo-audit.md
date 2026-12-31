@@ -97,3 +97,51 @@
 1. **优先修复 `scripts/meminfo_diff.py` 与 `scripts/parse_lmkd.py`**，并为两者补齐 fixture 测试接入 `.github/workflows/ci.yml`。
 2. **修正 `cgroup.py` hybrid 查找优先级**，以及 `knowledge/` 中的 5 处笔误/格式对齐。
 3. 本文件仅作审核报告新增，尚未提交与推送；确认内容后可根据需要决定是否将本次审核报告纳入版本控制或按清单逐项修复后再统一提交。
+
+---
+
+## 5. 修复追踪（截至 `7a8d8cb`，2026-12-31）
+
+> 本节在审核报告入库（`ea5ad85`）后由主开发环境（Win11 工作副本）补充，用于对照第 3 节清单的落地情况。第 1~4 节保持审核时原貌不改；上文第 4 节末尾「尚未提交与推送」一句已被 `ea5ad85` 取代。审核基线 `6b070c2` 之后仓库又推进了 7 个能力点，详见 5.3。
+
+### 5.1 第 3 节清单逐项状态
+
+| 编号 | 问题摘要 | 状态 | 修复 commit | 关键改动 | 验证 / 回归依据 |
+| --- | --- | --- | --- | --- | --- |
+| P0-1 | `meminfo_diff.py` 未限定 `Total PSS by process:` 段，重复累加 + 分类混入 | ✅ 已修复 | `7b49cb2`（微基准预算调整 `f71f86f`） | 解析逻辑下沉到 `code/python/sysperf/meminfo_diff.py`，只在 `Total PSS by process:` 段内解析，遇到下一个 `Total PSS by ...:` 标题或空行即停；清理未用的 `defaultdict` / `TOTAL_ROW`；`scripts/meminfo_diff.py` 改为薄 CLI，`--top` 缺参数或非正整数报错 | `tests/test_meminfo_diff.py` 6 例（含 A/B fixture 对比）；`benchmarks/bench_parsers.py`：`diff_meminfo` 200 进程 ×1000 次 143.710 ms（预算 400 ms）；CI `scripts-check` 用 fixture 实跑脚本 |
+| P0-2 | `parse_lmkd.py` `am_kill` 只认 4 元组、第 3 项写死整数 | ✅ 已修复 | `7b49cb2`（fixture 期望修正 `96bd193`） | 新增 `code/python/sysperf/lmkd_log.py`：`parse_kill_log` 同时兼容 5 元组 `[user,pid,proc,adj,reason]` 与旧 4 元组、同时识别 `oom_adj` / `oom_score_adj` 写法，`KillRecord` 保留进程名；脚本改薄 CLI | `tests/test_lmkd_log.py` 7 例，fixture `tests/fixtures/lmkd_events.txt`；`bench_parsers.py::parse_kill_log` |
+| P1-3 | `cgroup.py` hybrid 模式下可能选错 memory 路径 | ✅ 已修复 | `d6d58fb` | `find_memory_cgroup()` 优先返回 `controllers` 显式含 `memory` 的 v1 条目，其次回退 `hierarchy == "0"` 的 v2 统一条目，都没有抛 `ValueError` | `tests/test_cgroup.py` 9 例；`bench_policy.py::find_memory_cgroup_hybrid` 29.319 ms（预算 300 ms） |
+| P1-4 | `lmkd.py` 缺省 adj 当 0、同分规则与 docstring 不一致、未区分 PSI full | ✅ 已修复 | `d6d58fb` | ① 缺 `oom_score_adj` 的条目直接跳过；② 过滤 `adj < 0` 的系统关键进程；③ 同分规则写入 docstring：`kill_heaviest=True` 按 `(adj, rss_kb, pid)` 取大，`False` 按 `(adj, -pid)` 取小；④ `decide_kill_level` 新增 keyword-only `psi_full_avg10`、`psi_full_critical=40.0`：full ≥ 40 → CRITICAL，full ≥ `psi_medium` → 至少 MEDIUM | `tests/test_lmkd.py` 12 例；`bench_policy.py::decide_kill_level` 55.356 ms（预算 400 ms） |
+| P1-5 | `psi_parse.c` 判空/清零/尾部垃圾；`psi_monitor.c` `atof` 且不能传 0 阈值 | ✅ 已修复 | `d6d58fb` | `psi_parse.c`：`out == NULL` 返回错误码 + 自动 `memset(out, 0, sizeof(*out))`；`sscanf` 追加 `%n` 校验数字后粘连垃圾（`total=100abc` 拒收）；`psi_monitor.c`：`strtod` + `endptr` 严格解析阈值，允许 `0.0`，非法/超参返回退出码 2 | C job：`ALL C PSI TESTS PASSED (23 checks)`（原 13）+ `psi_monitor CLI robustness OK` |
+| P1-6 | `mem_snapshot.sh` 缺 Lab02~04 所需采集 | ✅ 已修复 | `d6d58fb` | 补采 `/sys/block/zram0/mm_stat`、`/proc/vmstat`、过滤后的 `vmstat_swap`（pswpin/pswpout/pgmajfault/pgscan/pgsteal/workingset_refault）、`/proc/cgroups`、`settings get global cached_apps_freezer`，以及 `logcat -b events` 过滤的 `lmkd_events.txt` 与 `logcat -s lmkd` 的 `lmkd_main.txt` | CI `scripts-check`：`bash -n scripts/mem_snapshot.sh`（真机采集待 lab 验证） |
+| P1-7 | CI 未覆盖 `scripts/` 与全部文档 | ✅ 已修复 | `7b49cb2`（scripts-check）、`d6d58fb` 起 docs-check 扩为全量清单 | `shell-check` 升级为 `scripts-check`：`bash -n` + `py_compile` + 三个脚本 CLI 实跑 fixture；`docs-check` 改为循环 `test -f`，覆盖 knowledge 00~12、docs 01~05、labs 5 份、全部测试报告 | CI run `52911239602`（HEAD `7a8d8cb`）：5 个 job 全 success（pytest 150 passed、C 23 checks、Java 20 checks、scripts-check OK、docs-check OK） |
+
+### 5.2 P2 逐条状态（均在 `19192f3` 修复）
+
+| 文件 | 问题 | 状态与改动 |
+| --- | --- | --- |
+| `knowledge/01-ams-process-priority.md` | `adjs 上限` 笔误、缺 `ProcessStateRecord` 说明 | ✅ 改为 `adj 上限`，补充新版本 AOSP 中 `setAdj` 等拆入 `ProcessStateRecord.java` 的说明 |
+| `knowledge/02-lmkd-psi.md` | `low（MEDIUM）` 易混、`am_kill` 缺进程名 | ✅ 明确 `psi_partial_stall_ms` 对应 `MEDIUM`；`am_kill` 更新为 5 元组 `[0,1234,com.example,950,empty]` |
+| `knowledge/03-kernel-mm-zram-swap.md` | 「Android 11 前后开始用 ZRAM + swap」偏保守 | ✅ 改为早期 Android 已引入 ZRAM、Android 11 前后变化在 PSI 驱动回收 / zram writeback 等策略协同 |
+| `knowledge/06-perfetto-trace.md` | 草稿字符 `java_heap? 视版本` | ✅ 改为 `android.java_hprof`（配合 heapprofd 配置） |
+| `knowledge/09-interview-qa.md` | `STARD 结构` 笔误 | ✅ 改为 `STAR 结构` |
+| `code/python/sysperf/zram.py` | `mm_stat` 前 6 项 bytes、后 3 项 pages 未注明 | ✅ docstring + 注释补齐单位说明，新增 `PAGE_UNIT_FIELDS` 常量 |
+| `code/python/sysperf/perfetto_config.py` | 配置草稿缺 `target_buffer: 0` | ✅ 两种配置的每个 `data_sources` 项均写入 `target_buffer: 0`；`tests/test_perfetto_config.py` 9 例 + `bench_config.py::build_trace_config` ×3000 总 2.132 ms（预算 500 ms） |
+| `code/java/OomAdjSimulator.java` | `BACKUP_APP_ADJ` 未使用、`pickVictim` 未过滤 `adj < 0` | ✅ 新增 `SYSTEM_ADJ = -900` 与 `backupAgent()`（映射到 `BACKUP_APP_ADJ`），`pickVictim` 过滤 `adj < 0`；自测 13 → 20 checks |
+
+### 5.3 审核未覆盖的新增能力点（基线 `6b070c2` 之后）
+
+| commit | 新增内容 |
+| --- | --- |
+| `589a249` | `watermark.py`：内核水位线（min/low/high 1:1.25:1.5、`scale_factor` 抬升）、`reclaim_action`（OK/KSWAPD/DIRECT_RECLAIM）、`parse_zoneinfo`；`knowledge/10` |
+| `9479390` | `ftrace_startup.py`：atrace 切片 / 冷启动阶段 / `sched_switch` runnable 延迟；`perfetto_config.build_memory_trace_config`（ftrace/atrace/meminfo/vmstat 数据源与计数器清单）；`knowledge/06` 扩写 |
+| `e28d793` | `keepalive_policy.py`：前台服务/绑定/作业保活下的冻结资格、JobScheduler 24h 配额与深度 Doze 唤醒约束；`knowledge/05`、`knowledge/07` 扩写 |
+| `cc238d2` | `reclaim_sim.py`：端到端内存回收仿真（水位 → 文件页 → zram 换出 → LMKD 杀进程）；`knowledge/12`；CI actions 升级 `checkout@v5` / `setup-python@v6` / `setup-java@v5` |
+| `ed7f796` | `psi_dynamics.py`：PSI some/full 教学动态模型；`reclaim_sim` 接入 PSI 触发路径（`psi_kill_level`、`psi_critical` 杀进程、`relieve` 折扣）；`knowledge/12` 新增第 7 节 |
+| `61ecb54` 等 | `tests-reports/` 8 份测试报告（11:26、11:43、12:08、12:27、12:47、13:07、13:27、13:48）与 `PROGRESS.md` 进度记录 |
+
+### 5.4 结论与遗留
+
+- 截至 `7a8d8cb`，本报告第 3 节列出的 P0（2 项）、P1（5 项）、P2（8 条）**已全部修复并纳入 CI 回归**，最新 CI run `52911239602` 5 个 job 全 success。
+- 尚未处理：本报告仅审核到基线 `6b070c2`，5.3 列出的 5 个新模块与新文档**尚未经过第二轮独立审核**（`PROGRESS.md` 候选清单第 1 项「外部审核报告补审」）。
+- 已知保留项（非审核要求，来自各轮报告遗留）：`lmkd.py` 高级策略（swap 余量、thrashing、refault、upgrade/downgrade pressure）未补齐；`psi_dynamics.py` 为线性近似（真实内核为 10s/60s/300s 窗口）；`mem_snapshot.sh` 新增采集项仅过 `bash -n`、未真机验证。
