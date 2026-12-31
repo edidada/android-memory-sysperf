@@ -1,7 +1,7 @@
 # 02 LMKD 与 PSI：系统内存压力的"裁判"
 
 > JD 能力点：深度修改与定制 LMKD 策略、理解 oom_adj、内存压力感知（PSI）。
-> 对应代码验证：`code/python/sysperf/lmkd.py`（策略模型）+ `code/c/psi_parse.c`（PSI 文本解析）。
+> 对应代码验证：`code/python/sysperf/lmkd.py` + `code/python/sysperf/lmkd_policy.py`（策略模型）+ `code/c/psi_parse.c`（PSI 文本解析）。
 
 ## 1. lmkd 是什么
 
@@ -88,7 +88,7 @@ lmkd 还会写出：`sys.lmk.minfree_levels`、`sys.lmk.reportkills`。
 - **不完整数据不默认可杀**：`select_victim` 遇到缺少 `oom_score_adj` 的条目直接跳过（修复前用 `p.get("oom_score_adj", 0)`，缺字段会被当成 0 分可杀进程，防御性差）；`oom_score_adj < 0` 仍视为系统关键进程不可杀；
 - **同分排序约定**：`kill_heaviest=True` 时 key 为 `(adj, rss_kb, pid)`（同分取更重、再同取大 pid）；`kill_heaviest=False` 时 key 为 `(adj, -pid)`（同分取小 pid，结果确定）。
 
-真实 lmkd 还会考虑：PSI monitor 的 `POLLPRI` 事件唤醒、`ro.lmk.swap_free_low_percentage`、thrashing/refault 比例、`ro.lmk.kill_timeout_ms` 冷却、`ro.lmk.upgrade_pressure` 升降级等（见上文属性表）。模型没有覆盖这些，面试时要主动说明边界。
+真实 lmkd 还会考虑：PSI monitor 的 `POLLPRI` 事件唤醒、`ro.lmk.swap_free_low_percentage`、thrashing/refault 比例、`ro.lmk.kill_timeout_ms` 冷却、`ro.lmk.upgrade_pressure` 升降级等（见上文属性表）。`lmkd.py` 本身没有覆盖这些；其中 PSI 等级滞回、swap 余量、thrashing（pgscan/pgsteal）与 kill_timeout 冷却已在 `code/python/sysperf/lmkd_policy.py`（`LmkdStrategy`）里做成了状态机模型，见 4.3 节——它同样是教学简化，面试时要主动说明边界。
 
 另：PSI 读数随时间怎么涨落（direct reclaim 推高 some、连续 direct 才推高 full、ok 步指数衰减、kill 后折扣释放）由 `code/python/sysperf/psi_dynamics.py` 的教学动态模型表达，并被 `reclaim_sim.py` 的 `SimConfig.psi` 开关接入杀进程判定；规则、走查与 what-if 见 `knowledge/12-end-to-end-reclaim-simulation.md` 第 7 节。
 
@@ -105,6 +105,61 @@ lmkd 是 C 实现，面试官常追问"你的解析代码遇到脏输入会怎�
 | 行长度 ≥ 256 字节 | 跳过该行，不截断解析 |
 
 `psi_monitor.c` 的命令行阈值解析同样收紧：用 `strtod` + `endptr` 严格校验（拒绝 `abc`、`10x`、负数和溢出，返回码 2），**允许阈值 0.0**（`has_threshold` 标志区分"没传阈值"与"阈值=0"）；返回码约定：0=OK，1=PRESSURE，2=参数/文件/解析错误。
+
+### 4.3 高级策略模型（`code/python/sysperf/lmkd_policy.py`）：滞回、thrashing、swap 余量、kill_timeout
+
+`lmkd.decide_kill_level` 是纯阈值函数（一次输入 → 一个等级，不记历史）。真实 lmkd 的 `mp_event_common` 还会记住状态：压力等级会滞回、用 vmstat 判断文件页是否在“抖动”、看 swap 余量、两次 kill 之间有冷却、每个等级有不同的 `oom_score_adj` 门槛。`lmkd_policy.LmkdStrategy` 把这几条做成可单测的状态机：
+
+`decide(MemorySample(now_ms, psi_some_avg10, psi_full_avg10, swap_total_kb, swap_free_kb, pgscan, pgsteal), processes) -> LmkdReclaimDecision`
+
+#### 规则表（配置 → 行为）
+
+| `LmkdConfig` 字段 | 对应的 `ro.lmk.*`（参考） | 默认值 | 模型里的含义 |
+| --- | --- | --- | --- |
+| `psi_partial_stall_ms` | `ro.lmk.psi_partial_stall_ms` | 70（低内存 200） | some stall ≥ 该值 → MEDIUM；`stall_ms = avg10 × 10` |
+| `psi_complete_stall_ms` | `ro.lmk.psi_complete_stall_ms` | 700 | full stall ≥ 该值 → CRITICAL |
+| `critical_upgrade` | `ro.lmk.critical_upgrade` | False | 为 True 时 MEDIUM 可凭 some 压力升级到 CRITICAL |
+| `upgrade_pressure` | `ro.lmk.upgrade_pressure` | 100 | 升级阈值 = complete × 该百分比（100 = 要求 some 自身达到 complete 阈值） |
+| `downgrade_pressure` | `ro.lmk.downgrade_pressure` | 100 | 降级滞回比例（100 = 无滞回）；跌破“入口阈值 × 比例”才降级 |
+| `swap_free_low_percentage` | `ro.lmk.swap_free_low_percentage` | 10 | swap 余量百分比 < 该值 → `swap_low` |
+| `thrashing_limit` | `ro.lmk.thrashing_limit` | 100（低内存 30） | 抖动阈值基线：`100 × (scan - steal) / max(steal, 1)` 超过它才算抖动 |
+| `thrashing_limit_decay` | `ro.lmk.thrashing_limit_decay` | 10（低内存 50） | 每轮调整步长（占基线 %），同时就是衰减地板 |
+| `kill_timeout_ms` | `ro.lmk.kill_timeout_ms` | 100 | 两次 kill 的最小间隔 |
+| `medium_adj` / `critical_adj` | `ro.lmk.medium` / `ro.lmk.critical` | 800 / 0 | 各等级允许被杀的最小 `oom_score_adj` |
+| `kill_heaviest_task` | `ro.lmk.kill_heaviest_task` | False | 同分时是否优先杀 RSS 最大的（复用 `lmkd.select_victim`） |
+
+`LmkdConfig.for_low_ram()` 给出低内存预设（partial 200 / thrashing_limit 30 / decay 50），对应第 3 节属性表的 low-RAM 列。默认值下 `downgrade_pressure=100`、`upgrade_pressure=100`、`critical_upgrade=False`，即“无滞回、some 不能单独升 critical”。
+
+#### 每轮 `decide()` 的顺序
+
+1. **校验样本**：PSI 在 [0, 100]、swap 不为负且 `free ≤ total`、`pgscan/pgsteal` 不为负；非法抛 `ValueError`。
+2. **抖动**：用本轮 `pgscan/pgsteal` 累计值减上一轮得到增量 `scan_d / steal_d`，`thrashing_pct = 100 × (scan_d - steal_d) / max(steal_d, 1)`（未回收页相对已回收页的比例，越大越差；阈值 100 表示“未回收 : 已回收 = 1 : 1 即回收率 50%”）。首次采样、计数器变小（重启/回绕）、`scan_d ≤ 0` 时记 0；`thrashing = thrashing_pct > 当前有效阈值`。
+3. **swap**：`swap_free_pct = 100 × free / total`；`swap_low = swap_free_pct < swap_free_low_percentage`；设备没有 swap（`total == 0`）时记 `swap_free_pct = 100.0`、`swap_low = False`。
+4. **等级**：先按入口阈值算 enter（full ≥ complete 或升级条件满足 → CRITICAL；some ≥ partial → MEDIUM；否则 NONE）；`enter ≥ 上一轮等级` 立即升级；否则看降级滞回——上一轮 CRITICAL 时 `full ≥ complete × g`（或 `critical_upgrade` 且 `some ≥ t_up × g`）则保持，上一轮 MEDIUM 时 `some ≥ partial × g` 则保持，否则退回 enter。
+5. **门槛（按顺序判定 reason）**：NONE → `no_pressure`；等级低于 CRITICAL 且“既不抖动、swap 也不紧张” → `reclaim_effective`（内核回收/换出仍有效，不抢着杀）；距上次 kill 不足 `kill_timeout_ms` → `kill_timeout`；否则在 `oom_score_adj ≥ min_adj`（MEDIUM 用 `medium_adj`，CRITICAL 用 `critical_adj`）的进程里复用 `lmkd.select_victim` 选 victim：没有候选 → `no_victim`（`kill_allowed=True`），有 → `killed` 并记录 `last_kill_ms`、`kill_count += 1`。CRITICAL 跳过抖动/swap 门槛：complete stall 说明系统已经卡死，等内核回收来不及。
+6. **调整抖动阈值（供下一轮用）**：等级 NONE（压力解除）→ 减一个步长，不低于地板（地板 = 步长 = 基线 × decay%）；本轮抖动命中 → 加一个步长，不超过基线。`LmkdReclaimDecision.thrashing_limit` 返回的是**本轮判定时使用的**阈值，`strategy.thrashing_limit` 才是调整后的下一轮阈值。
+
+#### 走查：默认配置下从 MEDIUM 到 kill 与冷却
+
+| 轮次 | 输入 | 判定 |
+| --- | --- | --- |
+| 1 | now=0，some=6.9%（69ms），pgscan=pgsteal=1000 | NONE，`no_pressure`；首次采样无增量 → 抖动 0；判定阈值 100 → 衰减为 90 |
+| 2 | now=10，some=10%（100ms），增量 scan=1000 / steal=500 | 抖动 `100×500/500 = 100.0 > 90` → True；MEDIUM；空进程表 → `no_victim`；阈值回升到 100 |
+| 3 | now=20，some=10%，增量 scan=steal=1000 | 抖动 0 → `reclaim_effective`（先交给内核回收） |
+| 4 | now=30，some=10%，增量 scan=100 / steal=0 | `100×100/max(0,1) = 10000.0` → 抖动，`kill_allowed=True` |
+| 5 | now=40，full=70%（700ms），500 个进程 | CRITICAL 跳过抖动/swap 门槛；`adj ≥ 0` 里 `adj=999` 的进程被杀（`killed`） |
+| 6 | now=90（距上次 kill 50ms < 100ms） | `kill_timeout`，`cooldown_remaining_ms=50` |
+| 7 | now=140（距上次 kill 100ms） | 冷却结束，可再次 kill |
+
+滞回示例（`downgrade_pressure=50`）：MEDIUM 入口 70ms、滞回门槛 35ms → some 从 100ms 掉到 50ms 时仍保持 MEDIUM，掉到 34ms 才回 NONE；CRITICAL 滞回门槛 `full ≥ 350ms`，full 从 750ms 掉到 400ms 仍保持 CRITICAL，掉到 300ms 才按 enter 退回 MEDIUM（若 `critical_upgrade=True` 则还要看 `some ≥ t_up × 0.5`）。
+
+#### 与真实 lmkd 的差距
+
+- avg10 → ms 是线性换算（×10），真实内核的 PSI 是按窗口衰减的指数统计；
+- thrashing 公式是方向性近似（`(scan - steal) / steal`），真实 lmkd 的 `thrashing_limit_decay` 衰减细节不完全相同；
+- 未实现 `ro.lmk.direct_reclaim_threshold_ms`（判定卡在 direct reclaim）、`ro.lmk.pressure_after_kill_min_score`（kill 后仍不足时提高门槛）、`ro.lmk.swap_compression_ratio`、`ro.lmk.lowmem_min_oom_score`；
+- 工作集 refault（`workingset_refault`）未单独建模，仅用 pgscan/pgsteal 近似“抖了又回收不动”；
+- LOW 等级与 `ro.lmk.use_minfree_levels` 水位模式不在本模型内（旧 `decide_kill_level` 仍保留水位比例判定）。
 
 ## 5. PSI 读数的正确解读
 
@@ -127,6 +182,8 @@ lmkd 是 C 实现，面试官常追问"你的解析代码遇到脏输入会怎�
 3. `kill_heaviest_task` 开与不开的权衡是什么？
 4. 怎么证明一次 kill 是 LMKD 干的而不是内核 OOM killer？
 5. 内存压力大时，为什么 `some` 比 `full` 更早触发？
+6. 内存压力（MEDIUM）已经到了阈值，lmkd 为什么不一定马上杀进程？（答：先看内核回收是否还有效——不抖动且 swap 还有余量时换出能解决，LMKD 不抢着杀；只有抖动或 swap 见底才进入杀进程分支，`lmkd_policy.py` 第 4.3 节）
+7. lmkd 越杀越卡（杀完 cached 进程马上又抖动）可能是什么原因？（答：kill 释放的 anon 页让活跃进程重新从 zram/闪存换入文件页，反复 refault/抖动；lmkd 用 thrashing 判定 + 阈值衰减抑制杀循环，`kill_timeout_ms` 限速，根因通常在 zram/swap 配置或缓存任务过碎）
 
 ## 8. 自查清单
 
@@ -135,3 +192,5 @@ lmkd 是 C 实现，面试官常追问"你的解析代码遇到脏输入会怎�
 - [ ] 能说清 `ro.lmk.*` 中至少 5 个属性作用
 - [ ] 能用 `scripts/parse_lmkd.py` 统计出 kill 热点进程
 - [ ] 读过 `system/memory/lmkd/lmkd.cpp` 的 `init_psi_monitors()` 与 victim 选择逻辑
+- [ ] 能说清 `ro.lmk.thrashing_limit` 与 `swap_free_low_percentage` 分别在什么时候阻止 LMKD 杀进程
+- [ ] 能用 `lmkd_policy.LmkdStrategy` 复现一次「滞回降级」与「kill_timeout 冷却」

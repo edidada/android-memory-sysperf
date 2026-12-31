@@ -1,0 +1,339 @@
+"""LMKD 高级策略模型：PSI 等级滞回（upgrade/downgrade）、thrashing/swap 余量门槛、kill_timeout 冷却、按等级 oom_adj 阈值。
+
+对应知识点：`knowledge/02-lmkd-psi.md` 第 4.3 节。
+
+这是把 lmkd 在 PSI 模式下的高级判定规则简化成可单元测试的**教学模型**，不是源码复刻：
+
+- PSI 阈值换算：`ro.lmk.psi_partial_stall_ms`（默认 70）与 `ro.lmk.psi_complete_stall_ms`
+  （默认 700）以“每 1000ms 窗口内的 stall 毫秒数”为单位；`/proc/pressure/memory` 的 avg10 是
+  百分比，模型按 `stall_ms = avg10 × 10` 线性换算（avg10 = 7.0 → 70 ms）。
+- 压力等级：`full stall >= psi_complete_stall_ms` → CRITICAL；`some stall >= psi_partial_stall_ms`
+  → MEDIUM；否则 NONE。（LOW 只会出现在旧版 `lmkd.decide_kill_level` 的阈值模型里。）
+- 升级：`critical_upgrade=True` 且压力进入 MEDIUM 时，some stall 达到
+  `psi_complete_stall_ms × upgrade_pressure / 100` 可升级为 CRITICAL；
+  `upgrade_pressure=100`（默认）等价于要求 some stall 达到 complete 阈值。
+- 降级滞回：`downgrade_pressure`（默认 100，即无滞回）——压力回落后，原等级要等压力跌破
+  “入口阈值 × downgrade_pressure / 100”才降级；CRITICAL 看 full（或升级用的 some 阈值）。
+- thrashing：用 `/proc/vmstat` 的 `pgscan` / `pgsteal` **累计值差值**计算
+  `thrashing_pct = 100 × (scan - steal) / max(steal, 1)`（未回收页相对已回收页的比例，越大越差；
+  阈值 100 表示“未回收 : 已回收 = 1 : 1（回收率 50%）”才判抖动）。有效阈值 `thrashing_limit`
+  会变化：等级 NONE（压力解除）时每轮向下衰减 `thrashing_limit × thrashing_limit_decay / 100`，
+  地板为同一衰减步长；抖动命中（MEDIUM 及以上）时按同一大步长向上回到基线 `thrashing_limit`。
+- swap 余量：`swap_free_pct = 100 × swap_free_kb / swap_total_kb`，低于
+  `swap_free_low_percentage`（默认 10）记为 `swap_low`；设备没有 swap（`swap_total_kb == 0`）时
+  `swap_free_pct` 记 100.0、`swap_low` 记 False。
+- 杀进程门槛（按顺序）：
+  1. 等级 NONE → 不杀（`no_pressure`）；
+  2. 等级低于 CRITICAL 且“既不抖动、swap 也不紧张” → 不杀（`reclaim_effective`，先靠内核回收/换出）；
+  3. 距上次 kill 不足 `kill_timeout_ms` → 不杀（`kill_timeout`，冷却中）；
+  4. 按等级取最小 `oom_score_adj`（MEDIUM → `medium_adj` 默认 800；CRITICAL → `critical_adj` 默认 0），
+     在阈值以上的进程里复用 `lmkd.select_victim` 选 victim；没有候选 → `no_victim`；
+  5. 否则 kill（`killed`，记录 `last_kill_ms` 并累计 `kill_count`）。
+  CRITICAL 不再看 thrashing / swap 门槛：complete stall 意味着系统已经卡死，等内核回收来不及。
+
+已知简化（与真实 `lmkd.cpp` 的差距）：avg10→ms 是线性近似而非真实的内核窗口统计；
+thrashing 公式是方向性近似（真实 lmkd 用 vmstat 计数与 `thrashing_limit_decay` 的衰减细节）；
+未实现 `ro.lmk.direct_reclaim_threshold_ms`、`ro.lmk.pressure_after_kill_min_score`、
+`ro.lmk.swap_compression_ratio`、`lowmem_min_oom_score` 等属性。
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Dict, Iterable, Optional
+
+from .lmkd import (
+    CRITICAL,
+    LEVEL_NAMES,
+    MEDIUM,
+    NONE,
+    select_victim,
+)
+
+# avg10 的 1 个百分点（1.00）对应每 1000ms 窗口内 10ms 的 stall
+MS_PER_AVG10_UNIT = 10.0
+
+# 判定原因（LmkdReclaimDecision.reason）
+REASON_KILLED = "killed"
+REASON_NO_VICTIM = "no_victim"
+REASON_NO_PRESSURE = "no_pressure"
+REASON_RECLAIM_EFFECTIVE = "reclaim_effective"
+REASON_KILL_TIMEOUT = "kill_timeout"
+
+
+def avg10_to_stall_ms(avg10: float) -> float:
+    """把 PSI avg10（百分比）换算成“每 1000ms 窗口的 stall 毫秒数”。"""
+    return avg10 * MS_PER_AVG10_UNIT
+
+
+@dataclass(frozen=True)
+class LmkdConfig:
+    """lmkd 高级策略参数（默认值参考 lmkd README 与 knowledge/02 属性表，均为教学默认值）。
+
+    - psi_partial_stall_ms / psi_complete_stall_ms：MEDIUM / CRITICAL 的 PSI 入口阈值（毫秒 stall）；
+    - critical_upgrade：是否允许在 MEDIUM 压力下用 some 压力升级到 CRITICAL（ro.lmk.critical_upgrade）；
+    - upgrade_pressure：升级阈值占 complete 阈值的百分比（100 = 需要 some 达到 complete 阈值）；
+    - downgrade_pressure：降级滞回比例（100 = 无滞回，跌破入口阈值立即降级）；
+    - swap_free_low_percentage：swap 余量低于此百分比视为 swap 紧张；
+    - thrashing_limit / thrashing_limit_decay：抖动阈值基线与衰减步长（占基线的百分比）；
+    - kill_timeout_ms：两次 kill 的最小间隔（冷却）；
+    - medium_adj / critical_adj：MEDIUM / CRITICAL 等级允许被杀的最小 oom_score_adj；
+    - kill_heaviest_task：同分时是否优先杀 RSS 最大的（对应 ro.lmk.kill_heaviest_task）。
+    """
+
+    psi_partial_stall_ms: float = 70.0
+    psi_complete_stall_ms: float = 700.0
+    critical_upgrade: bool = False
+    upgrade_pressure: float = 100.0
+    downgrade_pressure: float = 100.0
+    swap_free_low_percentage: float = 10.0
+    thrashing_limit: float = 100.0
+    thrashing_limit_decay: float = 10.0
+    kill_timeout_ms: int = 100
+    medium_adj: int = 800
+    critical_adj: int = 0
+    kill_heaviest_task: bool = False
+
+    def __post_init__(self) -> None:
+        if self.psi_partial_stall_ms <= 0:
+            raise ValueError("psi_partial_stall_ms 必须 > 0")
+        if self.psi_complete_stall_ms <= 0:
+            raise ValueError("psi_complete_stall_ms 必须 > 0")
+        if self.psi_complete_stall_ms < self.psi_partial_stall_ms:
+            raise ValueError("psi_complete_stall_ms 不能小于 psi_partial_stall_ms")
+        if not (0 < self.upgrade_pressure <= 100):
+            raise ValueError("upgrade_pressure 必须在 (0, 100] 内")
+        if not (0 < self.downgrade_pressure <= 100):
+            raise ValueError("downgrade_pressure 必须在 (0, 100] 内")
+        if not (0 <= self.swap_free_low_percentage <= 100):
+            raise ValueError("swap_free_low_percentage 必须在 [0, 100] 内")
+        if self.thrashing_limit <= 0:
+            raise ValueError("thrashing_limit 必须 > 0")
+        if not (0 < self.thrashing_limit_decay <= 100):
+            raise ValueError("thrashing_limit_decay 必须在 (0, 100] 内")
+        if self.kill_timeout_ms < 0:
+            raise ValueError("kill_timeout_ms 必须 >= 0")
+        if self.critical_adj < 0:
+            raise ValueError("critical_adj 必须 >= 0")
+        if self.medium_adj <= self.critical_adj:
+            raise ValueError("medium_adj 必须大于 critical_adj")
+
+    @classmethod
+    def for_low_ram(cls) -> "LmkdConfig":
+        """低内存设备预设：partial stall 200ms、thrashing_limit 30、decay 50（见 knowledge/02 属性表）。"""
+        return cls(
+            psi_partial_stall_ms=200.0,
+            thrashing_limit=30.0,
+            thrashing_limit_decay=50.0,
+        )
+
+    @property
+    def thrashing_decay_step(self) -> float:
+        """每轮抖动阈值的调整步长（= 基线 × decay%），同时也是衰减地板。"""
+        return self.thrashing_limit * self.thrashing_limit_decay / 100.0
+
+
+@dataclass(frozen=True)
+class MemorySample:
+    """一次轮询的输入：PSI avg10 + swap 余量 + `/proc/vmstat` 的累计 pgscan / pgsteal。"""
+
+    now_ms: int
+    psi_some_avg10: float = 0.0
+    psi_full_avg10: float = 0.0
+    swap_total_kb: int = 0
+    swap_free_kb: int = 0
+    pgscan: int = 0
+    pgsteal: int = 0
+
+
+@dataclass(frozen=True)
+class LmkdReclaimDecision:
+    """一次 `decide()` 的判定结果。
+
+    - `kill_allowed`：门槛全部通过（`reason` 为 `killed` 或 `no_victim`）；
+    - `thrashing_limit`：**本轮判定时使用的**有效阈值（本轮结束后的衰减/回升值见
+      `strategy.thrashing_limit`，供下一轮使用）；
+    - `cooldown_remaining_ms`：本轮 kill 后为 0；被冷却拦住时为剩余冷却毫秒数。
+    """
+
+    level: int
+    level_name: str
+    kill_allowed: bool
+    reason: str
+    victim: Optional[Dict] = None
+    min_adj: int = 0
+    psi_some_stall_ms: float = 0.0
+    psi_full_stall_ms: float = 0.0
+    thrashing_pct: float = 0.0
+    thrashing_limit: float = 0.0
+    thrashing: bool = False
+    swap_free_pct: float = 100.0
+    swap_low: bool = False
+    cooldown_remaining_ms: int = 0
+
+
+class LmkdStrategy:
+    """lmkd 高级策略的状态机：每次 `decide(sample, processes)` 推进一轮。"""
+
+    def __init__(self, config: Optional[LmkdConfig] = None) -> None:
+        self.config = config or LmkdConfig()
+        self.level = NONE
+        self.thrashing_limit = float(self.config.thrashing_limit)
+        self.thrashing_pct = 0.0
+        self.thrashing = False
+        self.swap_free_pct = 100.0
+        self.swap_low = False
+        self.last_kill_ms: Optional[int] = None
+        self.kill_count = 0
+        self._last_pgscan: Optional[int] = None
+        self._last_pgsteal: Optional[int] = None
+
+    # ---------- 查询 ----------
+    def min_adj_for_level(self, level: Optional[int] = None) -> int:
+        """某等级允许被杀的最小 oom_score_adj（CRITICAL → critical_adj，其余 → medium_adj）。"""
+        lvl = self.level if level is None else level
+        if lvl >= CRITICAL:
+            return self.config.critical_adj
+        return self.config.medium_adj
+
+    def cooldown_remaining_ms(self, now_ms: int) -> int:
+        if self.last_kill_ms is None:
+            return 0
+        return max(0, self.config.kill_timeout_ms - (now_ms - self.last_kill_ms))
+
+    # ---------- 内部状态更新 ----------
+    def _validate_sample(self, s: MemorySample) -> None:
+        if not (0.0 <= s.psi_some_avg10 <= 100.0):
+            raise ValueError("psi_some_avg10 必须在 [0, 100] 内")
+        if not (0.0 <= s.psi_full_avg10 <= 100.0):
+            raise ValueError("psi_full_avg10 必须在 [0, 100] 内")
+        if s.swap_total_kb < 0 or s.swap_free_kb < 0:
+            raise ValueError("swap_total_kb / swap_free_kb 不能为负")
+        if s.swap_total_kb > 0 and s.swap_free_kb > s.swap_total_kb:
+            raise ValueError("swap_free_kb 不能大于 swap_total_kb")
+        if s.pgscan < 0 or s.pgsteal < 0:
+            raise ValueError("pgscan / pgsteal 不能为负")
+
+    def _update_thrashing(self, s: MemorySample) -> float:
+        """用 pgscan/pgsteal 的累计差值更新抖动比例；返回本轮判定用的有效阈值。"""
+        if self._last_pgscan is None or self._last_pgsteal is None:
+            scan_d = steal_d = 0
+        else:
+            scan_d = s.pgscan - self._last_pgscan
+            steal_d = s.pgsteal - self._last_pgsteal
+            if scan_d < 0 or steal_d < 0:
+                # 计数器回绕或设备重启：本轮按无增量处理
+                scan_d = steal_d = 0
+        self._last_pgscan = s.pgscan
+        self._last_pgsteal = s.pgsteal
+        if scan_d <= 0:
+            self.thrashing_pct = 0.0
+        else:
+            reclaimed = min(steal_d, scan_d)
+            unreclaimed = scan_d - reclaimed
+            self.thrashing_pct = round(100.0 * unreclaimed / max(reclaimed, 1), 3)
+        limit_used = self.thrashing_limit
+        self.thrashing = self.thrashing_pct > limit_used
+        return limit_used
+
+    def _update_swap(self, s: MemorySample) -> None:
+        if s.swap_total_kb > 0:
+            self.swap_free_pct = round(100.0 * s.swap_free_kb / s.swap_total_kb, 3)
+            self.swap_low = self.swap_free_pct < self.config.swap_free_low_percentage
+        else:
+            self.swap_free_pct = 100.0
+            self.swap_low = False
+
+    def _next_level(self, some_ms: float, full_ms: float) -> int:
+        """按入口阈值 + 降级滞回计算本轮压力等级。"""
+        c = self.config
+        g = c.downgrade_pressure / 100.0
+        t_med = c.psi_partial_stall_ms
+        t_crit = c.psi_complete_stall_ms
+        t_up = t_crit * c.upgrade_pressure / 100.0
+
+        if full_ms >= t_crit or (c.critical_upgrade and some_ms >= t_up):
+            enter = CRITICAL
+        elif some_ms >= t_med:
+            enter = MEDIUM
+        else:
+            enter = NONE
+
+        prev = self.level
+        if enter >= prev:
+            return enter
+        # 压力回落：原等级在滞回区内保持
+        if prev == CRITICAL:
+            if full_ms >= t_crit * g or (c.critical_upgrade and some_ms >= t_up * g):
+                return CRITICAL
+        if prev == MEDIUM and some_ms >= t_med * g:
+            return MEDIUM
+        return enter
+
+    def _apply_limit_decay(self) -> None:
+        """按本轮等级/抖动结果调整下一轮的有效抖动阈值。"""
+        step = self.config.thrashing_decay_step
+        floor = step
+        base = float(self.config.thrashing_limit)
+        if self.level == NONE:
+            self.thrashing_limit = round(max(floor, self.thrashing_limit - step), 3)
+        elif self.thrashing:
+            self.thrashing_limit = round(min(base, self.thrashing_limit + step), 3)
+
+    # ---------- 主入口 ----------
+    def decide(
+        self, sample: MemorySample, processes: Iterable[Dict] = ()
+    ) -> LmkdReclaimDecision:
+        """推进一轮 lmkd 判定：更新状态并（在门槛全部通过且有候选时）选出一个 victim。"""
+        self._validate_sample(sample)
+        c = self.config
+        some_ms = avg10_to_stall_ms(sample.psi_some_avg10)
+        full_ms = avg10_to_stall_ms(sample.psi_full_avg10)
+
+        limit_used = self._update_thrashing(sample)
+        self._update_swap(sample)
+        self.level = self._next_level(some_ms, full_ms)
+        cooldown = self.cooldown_remaining_ms(sample.now_ms)
+        min_adj = self.min_adj_for_level()
+
+        victim: Optional[Dict] = None
+        kill_allowed = False
+        if self.level == NONE:
+            reason = REASON_NO_PRESSURE
+        elif self.level < CRITICAL and not (self.thrashing or self.swap_low):
+            reason = REASON_RECLAIM_EFFECTIVE
+        elif cooldown > 0:
+            reason = REASON_KILL_TIMEOUT
+        else:
+            kill_allowed = True
+            candidates = [
+                p
+                for p in processes
+                if p.get("oom_score_adj") is not None and p["oom_score_adj"] >= min_adj
+            ]
+            victim = select_victim(candidates, kill_heaviest=c.kill_heaviest_task)
+            if victim is None:
+                reason = REASON_NO_VICTIM
+            else:
+                reason = REASON_KILLED
+                self.last_kill_ms = sample.now_ms
+                self.kill_count += 1
+                cooldown = 0
+
+        self._apply_limit_decay()
+
+        return LmkdReclaimDecision(
+            level=self.level,
+            level_name=LEVEL_NAMES[self.level],
+            kill_allowed=kill_allowed,
+            reason=reason,
+            victim=victim,
+            min_adj=min_adj,
+            psi_some_stall_ms=round(some_ms, 3),
+            psi_full_stall_ms=round(full_ms, 3),
+            thrashing_pct=self.thrashing_pct,
+            thrashing_limit=limit_used,
+            thrashing=self.thrashing,
+            swap_free_pct=self.swap_free_pct,
+            swap_low=self.swap_low,
+            cooldown_remaining_ms=cooldown,
+        )

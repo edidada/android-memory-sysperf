@@ -20,13 +20,14 @@
 | `python/sysperf/lmkd_log.py` | Python | 解析 `am_kill`（4/5 元组）与 lmkd 主日志 kill 记录并聚合统计 | `knowledge/11-dumpsys-meminfo-and-lmkd-log.md` |
 | `python/sysperf/reclaim_sim.py` | Python | 端到端内存回收仿真：水位判定 → cached/frozen 文件页回收 → zram 换出（压缩比/上限）→ 仍低于 min 时 LMKD 杀进程（冷却期、victim 选择、zram 释放）；可选 `SimConfig.psi` 启用 PSI 触发路径（`decide_kill_level` 到 `psi_kill_level` 即杀一个，`reason=psi_critical`） | `knowledge/12-end-to-end-reclaim-simulation.md` |
 | `python/sysperf/psi_dynamics.py` | Python | PSI some/full avg10 的动态教学模型：direct_reclaim 推高 some、连续 direct 才推高 full、kswapd 微增、ok 指数衰减、kill 后 `relieve` 折扣并清零连续 direct 计数 | `knowledge/12-end-to-end-reclaim-simulation.md`、`knowledge/02-lmkd-psi.md` |
+| `python/sysperf/lmkd_policy.py` | Python | LMKD 高级策略状态机 `LmkdStrategy`：PSI 等级滞回（`critical_upgrade`/`upgrade_pressure`/`downgrade_pressure`）、thrashing（vmstat `pgscan/pgsteal` 增量比 + `thrashing_limit_decay` 升降）与 swap 余量（`swap_free_low_percentage`）门槛、`kill_timeout_ms` 冷却、按等级 `oom_score_adj` 阈值 | `knowledge/02-lmkd-psi.md`（4.3） |
 | `c/psi_parse.c` + `c/psi_monitor.c` | C | 手写解析 `/proc/pressure/memory`（对齐 lmkd 用 C 实现的口味） | `knowledge/02-lmkd-psi.md` |
 | `java/OomAdjSimulator.java` | Java | AMS oom_adj 条件 → 分数 + LMKD victim 选择（教学模型，含 backup 300 与系统进程负分跳过） | `knowledge/01-ams-process-priority.md` |
 
 ## CI 怎么跑
 
 - Python：`cd code/python && python -m pytest -q tests`
-- Python 微基准（性能预算断言）：`cd code/python && python benchmarks/bench_watermark.py && python benchmarks/bench_parsers.py && python benchmarks/bench_policy.py && python benchmarks/bench_config.py && python benchmarks/bench_ftrace.py && python benchmarks/bench_keepalive.py && python benchmarks/bench_sim.py && python benchmarks/bench_psi.py`（输出 `BENCH ...` 行，超预算即失败）
+- Python 微基准（性能预算断言）：`cd code/python && python benchmarks/bench_watermark.py && python benchmarks/bench_parsers.py && python benchmarks/bench_policy.py && python benchmarks/bench_config.py && python benchmarks/bench_ftrace.py && python benchmarks/bench_keepalive.py && python benchmarks/bench_sim.py && python benchmarks/bench_psi.py && python benchmarks/bench_lmkd_policy.py`（输出 `BENCH ...` 行，超预算即失败）
 - C：`gcc -std=c11 -Wall -Wextra -Werror` 编译 `test_psi_parse.c` 与 `psi_monitor.c` 并运行
 - Java：`javac` 编译 `OomAdjSimulator.java`，`java OomAdjSimulator` 运行自测
 - 采集脚本：`bash -n scripts/mem_snapshot.sh` + `python -m py_compile scripts/*.py` + 用 fixture 跑 `scripts/meminfo_diff.py`、`scripts/parse_lmkd.py`；`scripts/mem_snapshot.sh` 额外采集 `zram mm_stat`、`/proc/vmstat`、`/proc/cgroups`、`cached_apps_freezer`、`logcat -s lmkd`，支撑 lab01~lab04 数据闭环
