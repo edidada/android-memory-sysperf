@@ -20,6 +20,7 @@
 | 真机日志解析稳健性：`dumpsys meminfo` 分段解析 + 增量对比、`am_kill` 4/5 元组与 lmkd 日志解析（修复审核 P0-1/P0-2） | `code/python/sysperf/meminfo_diff.py`、`code/python/sysperf/lmkd_log.py`、`scripts/meminfo_diff.py`、`scripts/parse_lmkd.py`、`benchmarks/bench_parsers.py`、`knowledge/11-dumpsys-meminfo-and-lmkd-log.md` | pytest + 微基准预算 + 脚本 CLI smoke（CI） | 2026-12-31 11:43 定时任务 |
 | 审核 P1 修复：cgroup hybrid 查找优先级、LMKD full/缺字段/同分边界、C PSI 解析健壮性（空指针/自动清零/尾部垃圾）、`psi_monitor` 严格阈值与 0.0 阈值、`mem_snapshot.sh` 补采 zram mm_stat/vmstat/cgroups/cached_apps_freezer/lmkd 日志 | `code/python/sysperf/cgroup.py`、`code/python/sysperf/lmkd.py`、`code/c/psi_parse.c/.h`、`code/c/psi_monitor.c`、`scripts/mem_snapshot.sh`、`benchmarks/bench_policy.py`、`knowledge/02`、`knowledge/04` | pytest 65 + C 23 checks + psi_monitor CLI 返回码断言 + `bench_policy` 微基准预算（CI） | 2026-12-31 12:08 定时任务 |
 | 审核 P2 文档勘误与代码小修：knowledge/01 adj 上限 + ProcessStateRecord、knowledge/02 partial/complete stall→MEDIUM/CRITICAL、knowledge/03 ZRAM 演进、knowledge/06 `android.java_hprof` + target_buffer、knowledge/09 STAR；`zram.py` 单位说明 + `PAGE_UNIT_FIELDS`、`perfetto_config.py` 加 `target_buffer: 0`、`OomAdjSimulator.java` 备份 300 / 系统进程 -900 / `pickVictim` 跳过 `adj<0` | `knowledge/01、02、03、06、09`、`code/python/sysperf/zram.py`、`code/python/sysperf/perfetto_config.py`、`code/java/OomAdjSimulator.java`、`tests/test_zram.py`、`tests/test_perfetto_config.py`、`benchmarks/bench_config.py` | pytest 69 + Java 20 checks + `bench_config` 微基准预算（CI） | 2026-12-31 12:27 定时任务 |
+| ftrace / perfetto 启动 trace 文本解析：`tracing_mark_write` B/E/S/F/C 标记 → 切片（按线程 LIFO）、冷启动阶段拆解（`startProcess`→`bindApplication`→`activityStart`→`activityResume`→`Choreographer#doFrame`）、`sched_wakeup`→`sched_switch` 等 CPU（runnable）时长统计；`perfetto_config.py` 新增 `build_memory_trace_config` 详细 pbtxt（`ftrace_config` 事件/atrace 分类/`atrace_apps`、`sys_stats_config` meminfo/vmstat 周期采样、`proc_stats`、`packages_list`） | `code/python/sysperf/ftrace_startup.py`、`code/python/sysperf/perfetto_config.py`、`tests/test_ftrace_startup.py`、`tests/test_perfetto_config.py`、`tests/fixtures/startup_trace.txt`、`benchmarks/bench_ftrace.py`、`knowledge/06-perfetto-trace.md`（2.1.1 / 3.1 / 3.2） | pytest 103 + `bench_ftrace` 微基准预算（CI） | 2026-12-31 12:47 定时任务 |
 
 ## 审核问题处理状态（`docs/05-repo-audit.md`，基线 `6b070c2`）
 
@@ -30,6 +31,7 @@
 
 ## 最近测试报告
 
+- `tests-reports/report-20261231-1247.md`（ftrace 启动 trace 文本解析 + perfetto 内存详细配置 + bench_ftrace 微基准）
 - `tests-reports/report-20261231-1227.md`（审核 P2 修复 + perfetto target_buffer + OomAdjSimulator + bench_config 微基准）
 - `tests-reports/report-20261231-1208.md`（审核 P1 修复 + bench_policy 微基准）
 - `tests-reports/report-20261231-1143.md`（dumpsys meminfo / LMKD 日志解析 + 微基准，修复审核 P0-1、P0-2）
@@ -37,7 +39,7 @@
 
 ## 下一步候选（按优先级）
 
-1. **ftrace / perfetto 启动 trace 文本解析**：解析简化 trace 行，统计冷启动各阶段耗时（对应 `knowledge/06`、`labs/lab04` 冷启动）；顺带展开 `perfetto_config.py` 的 ftrace/sys_stats 详细配置；
-2. **冻结/保活策略扩展**：加入前台服务、JobScheduler 配额约束（对应 `knowledge/05`、`knowledge/07`）；
-3. **升 CI action 版本**：处理 `actions/checkout@v4`、`actions/setup-java@v4` 的 Node.js 20 弃用告警；
-4. **外部审核报告补审**：`docs/05-repo-audit.md` 基线为 `6b070c2`，未覆盖 watermark/knowledge/10、report、parsers、P1/P2 修复等新内容。
+1. **冻结/保活策略扩展**：在 `freezer_model.py` 基础上加入前台服务（`foregroundService` 绑定不解冻/延后冻结）、JobScheduler 配额（`JobScheduler` 任务窗口与冻结进程唤醒约束）建模与测试，对应 `knowledge/05-freezer-cached-keepalive.md`、`knowledge/07-android-14-16-memory-changes.md`；
+2. **升 CI action 版本**：处理 `actions/checkout@v4`、`actions/setup-java@v4` 的 Node.js 20 弃用告警（如 checkout@v5 / setup-java@v5）；
+3. **外部审核报告补审**：`docs/05-repo-audit.md` 基线为 `6b070c2`，未覆盖 watermark/knowledge/10、report、parsers、P1/P2 修复、ftrace 解析等新内容；
+4. **真机 trace 回放**：用 lab01/lab03 真机抓一份 ftrace 文本 / 冷启动 trace 替换合成 fixture，验证 `ftrace_startup.py` 与 `build_memory_trace_config` 在真实数据上的表现。
