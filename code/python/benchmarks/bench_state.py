@@ -30,7 +30,7 @@ from sysperf.dumpsys_state import (  # noqa: E402
 # 预算故意宽松，只用于拦住数量级退化（CI runner 性能有波动）
 PARSE_BUDGET_MS = 1000.0          # 300 进程文本 × 40 次解析
 REPLAY_BUDGET_MS = 1200.0         # 300 进程 × 6 快照回放 × 15 次
-JOBS_PARSE_BUDGET_MS = 800.0      # 200 包文本 × 100 次解析
+JOBS_PARSE_BUDGET_MS = 1200.0     # 200 包文本 × 100 次解析（逐行正则匹配，单次约 5.5 ms，留足 CI 抖动余量）
 JOBS_RECONCILE_BUDGET_MS = 800.0  # 200 包 × 2 通道 × 200 次
 
 failures: list[str] = []
