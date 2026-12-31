@@ -17,7 +17,7 @@
 
 | 路径 | 内容 |
 | --- | --- |
-| `knowledge/00~12` | **详细知识点**（面向只有 App 开发经验的读者）：从 App → 系统层认知地图、AMS 优先级、LMKD/PSI、内核 mm 与 ZRAM、Cgroup、冻结保活（含 dumpsys 真机状态回放校验）、perfetto、Android 14-16 变更、AI 预测、面试问答、内核水位线与回收、dumpsys meminfo 与 kill 日志解析、端到端内存回收仿真与 PSI 触发路径（含 LmkdStrategy 策略模式接入）、LMKD 高级策略（PSI 滞回 / thrashing / swap 余量 / kill_timeout） |
+| `knowledge/00~12` | **详细知识点**（面向只有 App 开发经验的读者）：从 App → 系统层认知地图、AMS 优先级、LMKD/PSI、内核 mm 与 ZRAM、Cgroup、冻结保活（含 dumpsys 真机状态回放校验）、perfetto、Android 14-16 变更、AI 预测、面试问答、内核水位线与回收、dumpsys meminfo 与 kill 日志解析、端到端内存回收仿真与 PSI 触发路径（含 LmkdStrategy 策略模式接入）、LMKD 高级策略（PSI 滞回 / thrashing / swap 余量 / kill_timeout）、`ro.lmk.*` 属性解析校验与 A/B diff |
 | `code/python`、`code/c`、`code/java` | **逐能力点的最小验证代码 + 自测**，本机不编译，全部由 GitHub Actions 编译运行（见 `code/README.md`） |
 | `.github/workflows/ci.yml` | CI：pytest + gcc + javac + bash -n + 文档结构检查 |
 | `docs/01-jd-breakdown.md` | JD 逐条拆解：要求 → 能力点 → 验收标准 → 自测题 |

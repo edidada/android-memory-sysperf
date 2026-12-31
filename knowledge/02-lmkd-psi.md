@@ -160,6 +160,49 @@ lmkd 是 C 实现，面试官常追问"你的解析代码遇到脏输入会怎�
 - 未实现 `ro.lmk.direct_reclaim_threshold_ms`（判定卡在 direct reclaim）、`ro.lmk.pressure_after_kill_min_score`（kill 后仍不足时提高门槛）、`ro.lmk.swap_compression_ratio`、`ro.lmk.lowmem_min_oom_score`；
 - 工作集 refault（`workingset_refault`）未单独建模，仅用 pgscan/pgsteal 近似“抖了又回收不动”；
 - LOW 等级与 `ro.lmk.use_minfree_levels` 水位模式不在本模型内（旧 `decide_kill_level` 仍保留水位比例判定）。
+- 上面这些未建模属性在 4.4 的属性解析里归入 `unmapped`（保留原值、不报错）：拿到真机 `getprop` 时能一眼看清哪些 `ro.lmk.*` 参数模型还没覆盖。
+
+### 4.4 `ro.lmk.*` 属性解析、校验与 A/B diff（`code/python/sysperf/lmkd_props.py`）
+
+真机调参最先拿到的是一份 `adb shell getprop`（或 `adb shell getprop | grep ro.lmk`）。4.3 的模型参数是 `LmkdConfig` 的 Python 字段，而设备上是 12 个字符串属性；`lmkd_props.py` 把「抓属性 → 喂模型 → 对比调参前后」做成可单测的流水线：
+
+1. **解析**：`parse_getprop(text)` 读 `adb shell getprop` 全量格式 `[key]: [value]`，也接受手写的 `key=value` / `key: value`；忽略空行、`#` 注释与无法识别的行，重复 key 后者覆盖；`parse_lmkd_props` 只保留 `ro.lmk.` 前缀（全量 getprop 通常上千行，非 `ro.lmk.` 属性全部丢弃）。
+2. **值解析**：`int` 只认十进制整数（`1.5`、`1_000`、`0x10`、`abc` 都判非法）；`float` 拒绝 `nan`/`inf` 与下划线写法；`bool` 接受 `true/false/1/0`（忽略大小写），`yes/no` 判非法。
+3. **校验与诊断**：先整体 `LmkdConfig` 校验（`replace(base, **overrides)`）。整体失败再**逐字段相对 base 试探**——所以「`psi_partial_stall_ms` 70→800 与 `psi_complete_stall_ms` 700→900 同时上调」不会因为单独看越过 base 的 complete=700 而误报；只丢弃真正非法的字段（`invalid_value`），其余照常生效。若两个字段各自合法但合并后跨字段冲突（如 `medium=500` 与 `critical=600`，违反 `medium_adj > critical_adj`），记 `invalid_config` 并把 `config` 置为 `None`，`overrides` 保留两个值方便排查。
+4. **归类不报错**：真实 lmkd 有、模型未建模的 6 个属性（`ro.lmk.low`、`ro.lmk.use_minfree_levels`、`ro.lmk.direct_reclaim_threshold_ms`、`ro.lmk.pressure_after_kill_min_score`、`ro.lmk.swap_compression_ratio`、`ro.lmk.lowmem_min_oom_score`）进 `unmapped`；不认识的 `ro.lmk.*` 进 `unknown`；二者都不影响 `ok`（`ok == 无诊断且 config 非 None`）。
+5. **反向渲染**：`render_getprop(LmkdConfig)` 输出 12 行 `getprop` 文本（bool → `true/false`，整数值 float 去掉 `.0`，如 `[ro.lmk.psi_partial_stall_ms]: [200]`），`parse_lmkd_props(render_getprop(cfg)).config == cfg` 往返一致，可直接贴进 `device.mk` / `system.prop` 或作为期望配置基线。
+6. **A/B diff**：`diff_lmkd_props(a_text, b_text, base=...)` 输出原始属性 `added / removed / changed`，并在两侧 config 都构建成功时输出**生效字段** `config_changes`（字段名 → (a 值, b 值)）；非法属性被丢弃，不会出现在 `config_changes` 里。
+
+属性 → `LmkdConfig` 映射（字段名与类型见 `PROPERTY_SPECS`）：
+
+| 属性 | 字段 | 类型 |
+| --- | --- | --- |
+| `ro.lmk.psi_partial_stall_ms` / `ro.lmk.psi_complete_stall_ms` | `psi_partial_stall_ms` / `psi_complete_stall_ms` | float |
+| `ro.lmk.critical_upgrade` / `ro.lmk.kill_heaviest_task` | 同名字段 | bool |
+| `ro.lmk.upgrade_pressure` / `ro.lmk.downgrade_pressure` / `ro.lmk.swap_free_low_percentage` | 同名字段 | float |
+| `ro.lmk.thrashing_limit` / `ro.lmk.thrashing_limit_decay` | 同名字段 | float |
+| `ro.lmk.kill_timeout_ms` | `kill_timeout_ms` | int |
+| `ro.lmk.medium` / `ro.lmk.critical` | `medium_adj` / `critical_adj` | int |
+
+**走查（fixtures：`getprop_lmkd_a.txt` 低内存默认 → `getprop_lmkd_b.txt` 调参后）**
+
+| 属性 | A（低内存默认） | B（调参后） | 生效配置变化 |
+| --- | --- | --- | --- |
+| `ro.lmk.medium` | 800 | 700 | `medium_adj` 800 → 700 |
+| `ro.lmk.critical_upgrade` | false | true | False → True |
+| `ro.lmk.upgrade_pressure` | 100 | 80 | 100.0 → 80.0 |
+| `ro.lmk.downgrade_pressure` | 100 | 150（非法） | 无变化（B 丢弃该字段，回落 base=100） |
+| `ro.lmk.thrashing_limit` | 30 | 60 | 30.0 → 60.0 |
+| `ro.lmk.thrashing_limit_decay` | 50 | 20 | 50.0 → 20.0 |
+| `ro.lmk.kill_timeout_ms` | 100 | 250 | 100 → 250 |
+| `ro.lmk.kill_heaviest_task` | false | true | False → True |
+| `ro.lmk.experimental_psi_window` | — | 500（未知） | 无（`unknown`，不影响 `ok`） |
+
+- A 的 12 个合法属性解析后恰好等于 `LmkdConfig.for_low_ram()`；6 个未建模属性进 `unmapped`，无诊断（`ok=True`）。
+- B 有一条 `invalid_value` 诊断（`ro.lmk.downgrade_pressure=150`），其余 11 个字段照常生效（`ok=False`、`config` 非 None）；`diff_lmkd_props` 的 `changed` 有 8 项、`config_changes` 只有 7 项——差额就是被丢弃的 `downgrade_pressure`。
+- 联动效果（同一输入 `MemorySample(now_ms=0, psi_some_avg10=60)` → 600ms stall）：A 配置（partial=200ms、不允许升级）→ **MEDIUM**，不抖动且 swap 不紧张 → `reclaim_effective` 不杀；B 配置（`critical_upgrade=true`、`upgrade_pressure=80` → some 门槛 700×0.8=560ms ≤ 600ms）→ 直接 **CRITICAL**，跳过抖动/swap 门槛进入杀进程分支（空进程表 → `no_victim`）。这就是工业上调 `ro.lmk.*` 做 A/B 时「同一段 trace 在模型里跑出不同等级/不同 kill 时机」的最小验证。
+
+> 真机调参提示：`ro.` 前缀是只读属性，init 早期设定后运行期 `setprop` 会被拒绝；要改得在 `device.mk` / `system.prop` / vendor `build.prop` 或 vendor init `.rc` 里改，重启后 `adb shell getprop | grep ro.lmk` 抓两份对比（配合 `diff_lmkd_props` 与 `reclaim_sim` 策略模式做 what-if）。
 
 ## 5. PSI 读数的正确解读
 
@@ -184,6 +227,7 @@ lmkd 是 C 实现，面试官常追问"你的解析代码遇到脏输入会怎�
 5. 内存压力大时，为什么 `some` 比 `full` 更早触发？
 6. 内存压力（MEDIUM）已经到了阈值，lmkd 为什么不一定马上杀进程？（答：先看内核回收是否还有效——不抖动且 swap 还有余量时换出能解决，LMKD 不抢着杀；只有抖动或 swap 见底才进入杀进程分支，`lmkd_policy.py` 第 4.3 节）
 7. lmkd 越杀越卡（杀完 cached 进程马上又抖动）可能是什么原因？（答：kill 释放的 anon 页让活跃进程重新从 zram/闪存换入文件页，反复 refault/抖动；lmkd 用 thrashing 判定 + 阈值衰减抑制杀循环，`kill_timeout_ms` 限速，根因通常在 zram/swap 配置或缓存任务过碎）
+8. 真机上想改 `ro.lmk.thrashing_limit` 做 A/B，`adb shell setprop ro.lmk.thrashing_limit 60` 为什么改不动？怎么验证改了？（答：`ro.` 前缀是只读系统属性，init 阶段设定后运行期 `setprop` 被拒绝；要在 `device.mk` / `system.prop` / vendor `build.prop` 或 vendor init `.rc` 里改，重启后 `getprop | grep ro.lmk` 抓两份，用 `lmkd_props.diff_lmkd_props` 看原始差异和生效 `LmkdConfig` 字段变化，再用 `reclaim_sim` 策略模式在合成 trace 上做 what-if，最后真机 `dumpsys`/lmkd 日志确认 kill 数变化）
 
 ## 8. 自查清单
 
@@ -194,3 +238,4 @@ lmkd 是 C 实现，面试官常追问"你的解析代码遇到脏输入会怎�
 - [ ] 读过 `system/memory/lmkd/lmkd.cpp` 的 `init_psi_monitors()` 与 victim 选择逻辑
 - [ ] 能说清 `ro.lmk.thrashing_limit` 与 `swap_free_low_percentage` 分别在什么时候阻止 LMKD 杀进程
 - [ ] 能用 `lmkd_policy.LmkdStrategy` 复现一次「滞回降级」与「kill_timeout 冷却」
+- [ ] 能用 `lmkd_props.parse_lmkd_props` 把 `getprop` 的 `ro.lmk.*` 解析成 `LmkdConfig`，识别非法/未建模/未知属性，并用 `diff_lmkd_props` 对比调参前后两套属性
