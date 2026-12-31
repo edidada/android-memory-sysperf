@@ -622,7 +622,87 @@ thrashing 仍用 `pgscan/pgsteal` 近似。本节把它回接：新增 `LmkdStra
 - `pgscan/pgsteal` 口径是教学近似（`kswapd` 步 `scan = steal`、`direct` 步 `scan = steal + alloc_kb`），真实 lmkd 只保留 workingset refault 口径；
 - `file_cache_pages` 仍是「存活进程 `file_kb` 之和」，真机是 `nr_active_file + nr_inactive_file`；
 - `lmkd_thrashing_source="refault"` 共享 tracker 时诊断 `refault_thrashing` 取策略决策的 kill 前值，`summary()` 的 `refault_thrashing_pct` 仍是 tracker 当前值（kill 后为 0）；
-- 未建模 zram 换入、压缩 CPU 耗时与 per-cgroup PSI；联合 what-if（`thrashing_source` × `thrashing_limit` × 反压阈值 × 压缩比）仍留作后续。
+- 未建模 zram 换入、压缩 CPU 耗时与 per-cgroup PSI；联合 what-if（`thrashing_source` × `thrashing_limit` × 反压阈值 × 压缩比）仍留作后续（多参数网格扫描见 7.8 节 `lmkd_whatif`）。
+
+### 7.8 参数联合 what-if 扫描：`lmkd_whatif.run_grid`
+
+7.4 / 7.7 节的 what-if 都是「一次只改一个变量」：手工构造 `SimConfig` 回放一次、对比一个指标。真机调参更常见的问题是
+**两个参数一起改会怎样**：把 `ro.lmk.thrashing_limit` 调低、同时把 PSI 反压阈值调低，谁先让策略杀进程？反压提前回收以后
+thrashing 门槛还有没有机会触发？`code/python/sysperf/lmkd_whatif.py` 把这类问题做成可单测的笛卡尔积扫描：
+对每个参数组合新建一次 `MemorySimulator`（进程由工厂重新构造）跑同一段 `steps`，收集 `summary()` 与 kill 步序号，
+再给出**主效应**（`marginal`）与**两轴交叉表**（`pivot`）。
+
+| 概念 | 说明 |
+| --- | --- |
+| 轴（axis） | `参数名 → 取值序列`。支持三种写法：`ro.lmk.<属性>`（`lmkd_props.PROPERTY_SPECS` 的 18 个属性，经 `FIELD_TO_PROPERTY` 归一成 `lmkd.<字段>`）、`lmkd.<LmkdConfig 字段>`、`backpressure.<PsiBackpressureConfig 字段>`（`some_threshold / full_threshold / target_margin_kb`） |
+| `normalize_axis(name)` / `canonical_axis_name(name)` | 轴名归一：`ro.lmk.thrashing_limit` → `("lmkd", "thrashing_limit")` / `"lmkd.thrashing_limit"`；未知轴名抛 `ValueError` |
+| `make_config(base, params)` | `dataclasses.replace` 生成新 `SimConfig`（`base` 是 frozen 不被改）；`lmkd.*` 轴要求 `base.lmkd` 非 None、`backpressure.*` 轴要求 `base.psi_backpressure` 非 None；`LmkdConfig` 校验在 `replace` 时立即触发 |
+| `run_grid(base, processes_factory, steps, axes, *, free_kb=None, max_points=256)` | 对 `axes` 的笛卡尔积逐点回放并返回 `WhatIfResult`。校验：`axes` 非空 / 取值非空 / 归一后不重复 / 总点数 ≤ `max_points`；某个组合非法时抛 `ValueError("参数组合 {...} 非法: ...")` 并保留原始异常为 `__cause__` |
+| `WhatIfPoint` | `params`（规范轴名 → 取值）、`summary`（`MemorySimulator.summary()` 原样）、`kill_steps`（出现任一 `KillEvent` 的步序号，1-based，tuple）；派生属性 `first_kill_step`（无 kill 为 `None`） |
+| `WhatIfResult` | `len()`、`find({...})`（可只给部分轴，必须唯一；未匹配 `KeyError`）、`values(metric)`、`best(metric, minimize=True)`、`marginal(axis, metric)`（单轴均值 = 主效应）、`pivot(axis_a, axis_b, metric)`（两轴交叉表）、`rows(metrics)`（表格行） |
+| 指标名（metric） | `summary()` 里的任意字段；派生指标 `first_kill_step`（首次 kill 的步序号，可能为 `None`）、`kill_steps`（出现 kill 的步数）。`marginal` / `pivot` / `best` 只接受数值（`None` 抛 `ValueError`） |
+
+**走查 D：2×2 联合网格（`tests/test_lmkd_whatif.py::test_joint_grid_hand_traced_4_points`）**
+
+配置：`SimConfig(mem_total_kb=40_000, low=500, min=300, zram_limit_kb=0, compress_ratio=2.0, kill_timeout_ms=1_000,
+psi=PsiDynamicsConfig(some_gain_kswapd=8.0, some_gain_direct=15.0, full_gain_direct=0.0,
+full_after_consecutive_direct=2, decay_factor=0.5, relief_factor=0.4),
+lmkd=LmkdConfig(kill_timeout_ms=0, medium_adj=800, critical_adj=0), swap_total_kb=0,
+psi_backpressure=PsiBackpressureConfig(some_threshold=40.0, full_threshold=10.0, target_margin_kb=200))`；
+进程 `com.example.cached`（pid 100、adj 900、anon 0、file 1000 kB、cached），初始空闲 `free_kb=600`；
+步序列 `(ts 0, alloc 350) (ts 1000, alloc 350)`。轴：`backpressure.some_threshold ∈ {40.0, 6.0}` ×
+`ro.lmk.thrashing_limit ∈ {50.0, 300.0}`。
+
+单步机制：（1）alloc；（2）空闲 < min(300) → direct_reclaim，回收文件页补到 low(500)，vmstat 记 `scan = steal + alloc`；
+（3）PSI：direct 步 `some += 15.0`（连续第 2 个 direct 步才开始累计 full，但 `full_gain_direct=0` → full 恒 0）→ some 15.0 / 30.0
+（150 / 300 ms ≥ 70 ms → MEDIUM，`thrashing_limit` 不衰减）；（4）反压：some ≥ 阈值且空闲 < low + 200 = 700 → 再回收文件页补到 700；
+（5）`LmkdStrategy.decide`：pgscan 口径 `thrashing_pct = 100 × (scan_d − steal_d) / max(steal_d, 1)`，首次 decide 增量为 0 → `0.0`；
+MEDIUM 下只有 `thrashing_pct > 有效 thrashing_limit` 才放行杀进程。
+
+| 组合（some_threshold, thrashing_limit） | 第 1 步 | 第 2 步 | kills | `lmkd_reason_counts` | `reclaimed_file_kb` | `backpressure_steps` | `evicted_file_kb` |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| (40.0, 50.0) | direct：回收 250 → free 500；pgscan/pgsteal += 600/250；`reclaim_effective` | direct：回收 350 → pgscan/pgsteal 1300/600 → 增量 700/350 → `thrashing_pct = 100 × (700−350)/350 = 100.0 > 50` → 抖动 → **kill**（freed 400，free 900，kill 后 relieve：some 30.0 → 12.0） | 1 | `{"reclaim_effective": 1, "killed": 1}` | 600 | 0 | 0 |
+| (40.0, 300.0) | 同上 | 同上，但 `100.0 ≤ 300` → `reclaim_effective`，不杀（some 保持 30.0） | 0 | `{"reclaim_effective": 2}` | 600 | 0 | 600 |
+| (6.0, 50.0) | direct：回收 250 → free 500；some 15.0 ≥ 6.0 → 反压再回收 200 到 700（`reclaimed_file_kb` 450，pgscan/pgsteal += 800/450）；`reclaim_effective` | alloc 350 → free 350 ∈ [300, 500) → **kswapd**：回收 150 → free 500 → some 15+8=23.0 仍 ≥ 6.0 → 反压再回收 200 到 700（`reclaimed_file_kb` 150+200=350，pgscan/pgsteal += 350/350 同步）→ 增量 350/350 → `thrashing_pct = 0.0` → `reclaim_effective` | 0 | `{"reclaim_effective": 2}` | 800 | 2（`backpressure_file_kb` 400） | 800 |
+| (6.0, 300.0) | 同上 | 同上 | 0 | `{"reclaim_effective": 2}` | 800 | 2 | 800 |
+
+| 指标 | (40.0, 50.0) | (40.0, 300.0) | (6.0, 50.0) | (6.0, 300.0) |
+| --- | --- | --- | --- | --- |
+| `kswapd_steps` / `direct_reclaim_steps` | 0 / 2 | 0 / 2 | 1 / 1 | 1 / 1 |
+| `min_free_kb` | 500 | 500 | 700 | 700 |
+| `lmkd_thrashing_steps` / `lmkd_max_thrashing_pct` | 1 / 100.0 | 0 / 100.0 | 0 / 0.0 | 0 / 0.0 |
+| `lmkd_min_available_kb` | 900 | 900 | 900 | 900 |
+| `psi_some_avg10`（结束值）/ `psi_peak_some_avg10` | 12.0 / 30.0 | 30.0 / 30.0 | 23.0 / 23.0 | 23.0 / 23.0 |
+| `first_kill_step` | 2 | `None` | `None` | `None` |
+
+**主效应 ≠ 交叉效应**（`test_joint_grid_marginal_and_pivot_expose_interaction`）：
+
+| 查询 | 结果 | 解读 |
+| --- | --- | --- |
+| `marginal("backpressure.some_threshold", "kills")` | `{40.0: 0.5, 6.0: 0.0}` | 只看单轴均值：反压阈值 6.0 像是“把 kill 从 0.5 降到 0” |
+| `marginal("lmkd.thrashing_limit", "kills")` | `{50.0: 0.5, 300.0: 0.0}` | 只看单轴均值：thrashing_limit 50 像是“把 kill 从 0 提到 0.5” |
+| `pivot("backpressure.some_threshold", "lmkd.thrashing_limit", "kills")` | `{(40.0, 50.0): 1.0, (40.0, 300.0): 0.0, (6.0, 50.0): 0.0, (6.0, 300.0): 0.0}` | 交叉表才看得出：**只有 `(40.0, 50.0)` 杀进程**；把反压阈值调到 6.0 后 `thrashing_limit=50` 也不再杀——反压把第 2 步从 direct 变成 kswapd，pgscan 与 pgsteal 同步增长 → thrashing 0 → 门槛根本没有机会触发 |
+| `marginal("backpressure.some_threshold", "reclaimed_file_kb")` | `{40.0: 600.0, 6.0: 800.0}` | 反压的代价是回收量：两次反压合计多回收 400 kB 文件页（`backpressure_file_kb=400`），总 `reclaimed_file_kb` 800 vs 600 |
+
+结论：调 `thrashing_limit` 能不能影响 kill，前提是「压力路径里有 unreclaimed 的 scan」；反压阈值一旦把 direct 步摊平成 kswapd 步，
+`thrashing_limit` 就变成无效参数。这正是「单参数 what-if 会误导、要看交叉表」的例子。
+
+**what-if 指引**
+
+| 想回答的问题 | 怎么扫 | 看哪个指标 |
+| --- | --- | --- |
+| 调 `ro.lmk.thrashing_limit` 与 PSI 反压阈值，谁先杀进程 | `ro.lmk.thrashing_limit` × `backpressure.some_threshold` | `kills` / `first_kill_step` 的 `pivot` 表（走查 D） |
+| swap 压缩比对 swap 余量门槛的影响 | `ro.lmk.swap_compression_ratio` × `ro.lmk.swap_free_low_percentage` | `lmkd_reason_counts` / `lmkd_kills` |
+| 内存极低兜底门槛与 thrashing 门槛 | `ro.lmk.lowmem_min_oom_score` × `ro.lmk.thrashing_limit` | `lmkd_reason_counts`、`lmkd_lowmem_steps` |
+| 反压 margin 与换出量 | `backpressure.target_margin_kb` × `backpressure.some_threshold` | `swapped_kb` / `zram_peak_kb` / `backpressure_steps` |
+| 调参组合是否非法（单字段越界 / 跨字段冲突） | 任意轴，非法值会被 `run_grid` 以 `参数组合 {...} 非法:` 报出来 | 无需指标，直接看异常 |
+
+**与真实调参的差距（针对本节）**
+
+- 扫描的是教学模型（`SimConfig` + `LmkdStrategy`），结论是方向性的：合成 trace 换成真机 `dumpsys` / PSI 回放才有标定意义；
+- `processes_factory` 每个点重新构造进程，进程状态不会跨点串联（真机调参是多轮独立采样，这一点一致）；
+- 只扫 `LmkdConfig` 与 `PsiBackpressureConfig` 字段；`SimConfig` 自身的 `compress_ratio / zram_limit_kb / low_watermark_kb` 还没做成轴（可直接改 `base` 后重扫）；
+- 每个点的 `summary()` 只保留聚合值，逐 `StepResult` 不进入 `WhatIfPoint`（需要逐步对比时直接用 `MemorySimulator` 跑单点）。
 
 ## 8. 与真实内核 / LMKD 的差距
 
@@ -649,7 +729,9 @@ thrashing 仍用 `pgscan/pgsteal` 近似。本节把它回接：新增 `LmkdStra
 7. **PSI 反压回收也是简化**：模型只在 some/full 达固定阈值时按"low + 固定 margin"提前回收 cached/frozen 页，
    不算压缩 CPU 耗时与 per-cgroup PSI（`memory.pressure`）和 memcg 级回收；内核的 `watermark_boost` 是
    动态抬升水位，模型用固定 `target_margin_kb` 近似；反压多换出的缓存进程匿名页与被回读的文件页
-   （第 7.6 节）之间的交叉影响也尚未做联合 what-if。
+   （第 7.6 节）之间的交叉影响也尚未做联合 what-if。多参数联合 what-if 已由第 7.8 节的 `lmkd_whatif.run_grid`
+   覆盖（`lmkd.*` / `ro.lmk.*` × `backpressure.*` 的笛卡尔积 + `marginal` / `pivot`），但仍只是教学模型上的方向性结论；
+   `SimConfig` 自身的字段（`compress_ratio` / `zram_limit_kb` / `low_watermark_kb`）尚未做成扫描轴。
 
 ## 9. 面试问答
 
@@ -712,6 +794,13 @@ thrashing 仍用 `pgscan/pgsteal` 近似。本节把它回接：新增 `LmkdStra
     `thrashing_limit` → 放行 MEDIUM 杀进程。走查 C（7.7 节）：同一 7 步序列 pgscan 口径 `reclaim_effective ×7`、victim 存活；
     refault 口径第 7 步 121% > 100% 杀掉 victim（free 500 → 1300）。此外 refault 口径用的是**衰减后的有效阈值**
     （NONE 时每轮减 `thrashing_limit × decay%`，抖动命中加回基线），kill 后策略内部 `reset_after_kill` 重设窗口。
+13. **为什么要做参数联合 what-if，而不是一次只改一个参数？`marginal` 和 `pivot` 的区别是什么？**
+    单轴均值（`marginal`，主效应）会把交互效应平均掉：7.8 节走查 D 里 `thrashing_limit` 的 `marginal` 显示
+    `{50.0: 0.5, 300.0: 0.0}`，单看像是“50 就会杀”，但交叉表 `pivot("backpressure.some_threshold", "lmkd.thrashing_limit", "kills")`
+    显示只有 `(40.0, 50.0)` 这一格杀进程——反压阈值调到 6.0 后第 2 步从 direct 变成 kswapd（pgscan/pgsteal 同步 +350），
+    thrashing 恒 0，`thrashing_limit=50` 也没有机会触发。所以调两个以上参数时要用 `run_grid` 扫笛卡尔积、用 `pivot`
+    看交叉表，并配合 `first_kill_step` / `lmkd_reason_counts` 定位是哪条门槛先放行或拦截（无 kill 的 `first_kill_step` 是
+    `None`，不能直接进 `marginal`）。
 
 ## 10. 自查清单
 
@@ -737,4 +826,7 @@ thrashing 仍用 `pgscan/pgsteal` 近似。本节把它回接：新增 `LmkdStra
 - [ ] 能手算 `WorkingsetThrashTracker` 跨窗衰减（`growth=44`、`windows_passed=2` → `44>>2=11`），并解释 kill 后 `reset_after_kill` 使 `refault_thrashing_pct` 归零、`refault_max_thrashing_pct` 保留峰值
 - [ ] 能说清 `SimConfig.lmkd_thrashing_source` 的两种取值与配置校验（`"refault"` 必须同时有 `lmkd` 与 `refault`），以及策略与诊断为什么共享同一个 tracker
 - [ ] 能手算走查 C 的 `refault_thrashing` 序列 `0 → 11 → 33 → 55 → 77 → 99 → 121`，并解释为什么 pgscan 口径 7 步全 `reclaim_effective` 而 refault 口径第 7 步杀进程（7.7 节）
+- [ ] 能说清 `lmkd_whatif.run_grid` 的三种轴写法（`ro.lmk.*` / `lmkd.<字段>` / `backpressure.<字段>`）与校验（空 axes、空取值、归一重复、`max_points`、组合非法抛 `参数组合 {...} 非法`）
+- [ ] 能手算走查 D 的 `(40.0, 50.0)`：第 2 步 pgscan 增量 700 / pgsteal 增量 350 → `thrashing_pct = 100.0 > 50` → kill；并解释为什么 `(6.0, 50.0)` 不杀（反压把 direct 变 kswapd）
+- [ ] 能解释 `marginal`（主效应）与 `pivot`（交叉表）在走查 D 里结论为什么不同，以及 `first_kill_step` 为 `None` 时为什么不能直接进 `marginal`（7.8 节）
 - [ ] 能说出 hit/未命中阈值时 `_apply_limit_decay` 对 refault 口径有效阈值的影响（NONE 衰减 → 更早判抖动；抖动命中 → 回升基线）

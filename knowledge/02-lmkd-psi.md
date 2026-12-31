@@ -225,6 +225,8 @@ lmkd 是 C 实现，面试官常追问"你的解析代码遇到脏输入会怎�
 - 联动效果（同一输入 `MemorySample(now_ms=0, psi_some_avg10=60)` → 600ms stall）：A 配置（partial=200ms、不允许升级）→ **MEDIUM**，不抖动且 swap 不紧张 → `reclaim_effective` 不杀；B 配置（`critical_upgrade=true`、`upgrade_pressure=80` → some 门槛 700×0.8=560ms ≤ 600ms）→ 直接 **CRITICAL**，跳过抖动/swap 门槛进入杀进程分支（空进程表 → `no_victim`）。这就是工业上调 `ro.lmk.*` 做 A/B 时「同一段 trace 在模型里跑出不同等级/不同 kill 时机」的最小验证。
 
 > 真机调参提示：`ro.` 前缀是只读属性，init 早期设定后运行期 `setprop` 会被拒绝；要改得在 `device.mk` / `system.prop` / vendor `build.prop` 或 vendor init `.rc` 里改，重启后 `adb shell getprop | grep ro.lmk` 抓两份对比（配合 `diff_lmkd_props` 与 `reclaim_sim` 策略模式做 what-if）。
+>
+> 联合 what-if：单参数 A/B 只能看主效应。多参数一起调（如 `ro.lmk.thrashing_limit` × PSI 反压阈值）用 `code/python/sysperf/lmkd_whatif.py` 的 `run_grid` 做笛卡尔积扫描——轴名可直接写 `ro.lmk.<属性>`（内部按 `PROPERTY_SPECS` 归一成 `lmkd.<字段>`）或 `backpressure.<PsiBackpressureConfig 字段>`，`marginal` 给单轴均值、`pivot` 给两轴交叉表，`first_kill_step` / `kill_steps` 比较谁先杀。走查与交叉效应见 `knowledge/12` 7.8 节：`thrashing_limit=50` 在反压阈值 40（不触发）时第 2 步杀进程，反压阈值调到 6 后第 2 步变成 kswapd、thrashing 0 → 不再杀。
 
 ### 4.5 剩余 6 个 `ro.lmk.*` 属性建模（`LmkdConfig` 18 字段全覆盖）
 
@@ -479,3 +481,4 @@ lmkd_thrashing_steps / lmkd_max_thrashing_pct`。
 - [ ] 能解释 `swap_compression_ratio=2` 时 `swap_low` 可能从 True 变 False 的原因、ratio=0 的“忽略余量”语义，以及 `lowmem` 兜底为何在 level=NONE 也会杀按 701 门槛（4.5）
 - [ ] 能手算 `WorkingsetThrashTracker` 的窗口跨窗衰减：基线 file 999 页、`observe(1500, 500, 1999)` 得 `50 >> 1 = 25`，窗内再叠 `prev_thrash_growth` 得 35 / 65；并说清 kill 后 `reset_after_kill` 为什么要清零 `prev_thrash_growth`（4.6）
 - [ ] 能说清 `thrashing_source="pgscan"` 与 `"refault"` 的区别、`MemorySample.workingset_refault_pages / file_cache_pages` 的语义，以及 `LmkdStrategy` 在 refault 口径下为什么用**有效阈值**（衰减后的 `thrashing_limit`）做比较并在 kill 后 `reset_after_kill`（4.6）
+- [ ] 能用 `lmkd_whatif.run_grid` 对两个 `ro.lmk.*` / 反压参数做联合扫描，并用 `pivot` 解释为什么单轴 `marginal` 均值会掩盖交叉效应（4.4、knowledge/12 7.8）

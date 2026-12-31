@@ -19,5 +19,7 @@
 - psi_dynamics.py   PSI some/full avg10 动态教学模型（direct/kswapd/ok 步的累积与衰减、kill 后折扣释放）+ PSI 反压判定器
 - lmkd_policy.py    LMKD 高级策略状态机（PSI 等级滞回、thrashing（pgscan 默认 / refault 窗口口径可选）/swap 余量门槛、kill_timeout 冷却、按等级 adj 阈值、minfree 水位定级 / direct reclaim 卡死 / kill 后保护 / 内存极低兜底 / swap 压缩比折算）
 - lmkd_props.py     ro.lmk.* 系统属性解析/校验 → LmkdConfig 映射（18 个属性全覆盖）、getprop 反向渲染、两套属性的 A/B diff
+- lmkd_whatif.py    LmkdConfig（ro.lmk.* / lmkd.* 轴）× PsiBackpressureConfig（backpressure.* 轴）参数联合 what-if：
+                    run_grid 笛卡尔积逐点回放 MemorySimulator，WhatIfResult 提供 find/values/best/marginal（主效应）/pivot（两轴交叉表）/rows
 - dumpsys_state.py  解析 dumpsys activity processes / dumpsys jobscheduler，回放进 keepalive_policy 做冻结状态与配额核对
 """
