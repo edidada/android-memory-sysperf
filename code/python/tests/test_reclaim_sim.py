@@ -237,6 +237,8 @@ def test_run_replays_allocation_sequence_and_summarises():
         "backpressure_file_kb": 0,
         "backpressure_swapped_kb": 0,
         "backpressure_compress_ms": 0.0,
+        "swap_compress_ms": 0.0,
+        "swap_cost_some": 0.0,
         "lmkd_mode": False,
         "lmkd_kills": 0,
         "lmkd_reason_counts": {},

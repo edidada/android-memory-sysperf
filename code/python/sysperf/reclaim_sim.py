@@ -25,6 +25,12 @@
   `swap_cost_some_per_mb` 把本步反压换出的原始匿名页量折算成 some avg10 额外增量（经
   `PsiDynamics.add_some` 叠加并刷新峰值），`compress_ms_per_mb` 折算成 zram 压缩 CPU 耗时
   （`StepResult.backpressure_compress_ms`，累计进 `summary()`）；两系数默认 0.0 = 不计代价。
+  换出代价可推广到**全部换出**（见 knowledge/12 第 7.10 节）：`SimConfig.swap_cost`
+  （`swap_cost.SwapCostConfig`，要求同时启用 `psi`）优先于旧的反压系数——`scope="all"` 时
+  常规水位回收（kswapd / direct 的 `_swap_out`）与反压换出一起计代价，`scope="backpressure"`
+  等价旧口径；本步合计压缩耗时记 `StepResult.swap_compress_ms` / `summary()["swap_compress_ms"]`，
+  本步叠加到 some 的代价增量记 `StepResult.swap_cost_some` / `summary()["swap_cost_some"]`；
+  `backpressure_compress_ms` 仍只统计反压换出那部分。
 - 可选 LMKD 策略模式（`SimConfig.lmkd` 不为 None 时启用，见 knowledge/12 第 7.3 节）：把杀进程
   决策从"水位 + kill_timeout + reclaim_adj_threshold"换成 `lmkd_policy.LmkdStrategy.decide()`：
   每步构造 `MemorySample`（PSI avg10 来自 `self.psi`；swap 余量来自 `swap_total_kb` 与存活
@@ -105,10 +111,32 @@ from .psi_dynamics import (
     PsiDynamicsConfig,
     validate_backpressure_config,
 )
+from .swap_cost import (
+    SCOPE_BACKPRESSURE,
+    SwapCostConfig,
+    SwapCostModel,
+    validate_swap_cost_config,
+)
 from .watermark import DIRECT_RECLAIM, KSWAPD, OK, reclaim_action
 
 # 本模型里可被回收（文件页 / 换出匿名页 / 被杀）的进程状态
 RECLAIMABLE_STATES = (CACHED, FROZEN)
+
+
+def _resolve_swap_cost(config: "SimConfig") -> SwapCostModel | None:
+    """有效换出代价模型：`SimConfig.swap_cost` 优先；否则回退到旧的反压换出系数（scope=backpressure）。"""
+    if config.swap_cost is not None:
+        return SwapCostModel(config.swap_cost)
+    bp = config.psi_backpressure
+    if bp is not None and (bp.swap_cost_some_per_mb > 0.0 or bp.compress_ms_per_mb > 0.0):
+        return SwapCostModel(
+            SwapCostConfig(
+                swap_cost_some_per_mb=bp.swap_cost_some_per_mb,
+                compress_ms_per_mb=bp.compress_ms_per_mb,
+                scope=SCOPE_BACKPRESSURE,
+            )
+        )
+    return None
 
 
 @dataclass(frozen=True)
@@ -146,6 +174,12 @@ class SimConfig:
     - lmkd_thrashing_source：策略模式 thrashing 口径，`"pgscan"`（默认，`pgscan/pgsteal` 增量比）
       或 `"refault"`（lmkd.cpp workingset refault 窗口口径，需要同时设置 `lmkd` 与 `refault`；
       策略与诊断共享同一个 `WorkingsetThrashTracker`，kill 后由策略重设窗口）。
+    - swap_cost：`swap_cost.SwapCostConfig`（换出代价模型的 scope 与两系数）；设置后启用
+      **全部换出计代价**（要求同时启用 `psi`，否则构造时报 ValueError）：`scope="all"`（默认）
+      时常规水位换出（kswapd / direct）与反压换出都按系数折算压缩耗时（`swap_compress_ms`）与
+      some 增量（`swap_cost_some`，经 `PsiDynamics.add_some` 叠加）；`scope="backpressure"`
+      等价第 7.9 节的旧口径（只看 `PsiBackpressureConfig` 两系数）。设置 `swap_cost` 后旧的两系数
+      不再生效（统一由 `swap_cost` 决定）；None（默认）= 回退到旧反压系数 / 不计代价。
     """
 
     mem_total_kb: int = 8 * 1024 * 1024
@@ -165,6 +199,7 @@ class SimConfig:
     refault: RefaultConfig | None = None
     refault_kb_per_step: int = 0
     lmkd_thrashing_source: str = "pgscan"
+    swap_cost: SwapCostConfig | None = None
 
 
 @dataclass
@@ -225,6 +260,8 @@ class StepResult:
     refault_thrashing: int = 0  # 本轮 lmkd 窗口口径 thrashing 百分比（未启用 refault 恒 0）
     lmkd_thrashing_pct: float = 0.0  # 策略模式本轮判定用的 thrashing%（pgscan 或 refault，非策略模式恒 0.0）
     lmkd_thrashing: bool = False  # 策略模式本轮是否判定 thrashing（非策略模式恒 False）
+    swap_compress_ms: float = 0.0  # 本步按有效换出代价模型计入的压缩 CPU 耗时（scope=all 含常规换出；未启用恒 0.0）
+    swap_cost_some: float = 0.0  # 本步按有效换出代价模型经 add_some 叠加到 some 的增量（未启用/系数 0 恒 0.0）
 
 
 def _validate_config(config: SimConfig) -> None:
@@ -267,6 +304,12 @@ def _validate_config(config: SimConfig) -> None:
         if config.psi is None:
             raise ValueError("psi_backpressure 需要同时启用 psi（some/full 输入来自 PsiDynamics）")
         validate_backpressure_config(config.psi_backpressure)
+    if config.swap_cost is not None:
+        if config.psi is None:
+            raise ValueError(
+                "swap_cost 需要同时启用 psi（换出代价的 some 增量经 PsiDynamics.add_some 叠加）"
+            )
+        validate_swap_cost_config(config.swap_cost)
 
 
 class MemorySimulator:
@@ -307,6 +350,8 @@ class MemorySimulator:
             if self.config.psi_backpressure is not None
             else None
         )
+        # 有效换出代价模型：SimConfig.swap_cost 优先，否则回退旧的反压系数（scope=backpressure）
+        self.swap_cost: SwapCostModel | None = _resolve_swap_cost(self.config)
         self.workingset_refault_pages = 0
         self.processes: list[SimProcess] = list(processes)
         if free_kb is None:
@@ -566,7 +611,6 @@ class MemorySimulator:
         backpressure = False
         bp_file_kb = 0
         bp_swapped_kb = 0
-        bp_compress_ms = 0.0
         if (
             self.backpressure is not None
             and self.psi is not None
@@ -579,12 +623,23 @@ class MemorySimulator:
                 bp_swapped_kb = self._swap_out(bp_target)
                 reclaimed_file_kb += bp_file_kb
                 swapped_kb += bp_swapped_kb
-                if bp_swapped_kb > 0:
-                    # 反压换出代价：压缩 CPU 耗时 + 换出本身推高的 some（代价系数默认 0.0 = 不计）
-                    bp_compress_ms = self.backpressure.compress_ms(bp_swapped_kb)
-                    cost_some = self.backpressure.swap_cost_some(bp_swapped_kb)
-                    if cost_some > 0.0:
-                        psi_some = self.psi.add_some(cost_some)
+
+        # 换出代价（knowledge/12 7.9 / 7.10）：有效模型 = SimConfig.swap_cost，或由旧反压系数回退
+        # （scope=backpressure）。scope="all" 时常规换出（swapped_kb 中非反压部分）与反压换出一起
+        # 计代价；scope="backpressure" 时只计反压换出。计代价时点在 _update_vmstat / refault /
+        # 策略 decide 之前——策略本步读到的是计代价后的 some。
+        swap_compress_ms = 0.0
+        bp_compress_ms = 0.0
+        swap_cost_some_applied = 0.0
+        if self.swap_cost is not None and self.psi is not None:
+            regular_swapped_kb = swapped_kb - bp_swapped_kb
+            charged_kb = self.swap_cost.charged_kb(regular_swapped_kb, bp_swapped_kb)
+            swap_compress_ms = self.swap_cost.compress_ms(charged_kb)
+            bp_compress_ms = self.swap_cost.compress_ms(bp_swapped_kb)
+            cost_some = self.swap_cost.swap_cost_some(charged_kb)
+            if cost_some > 0.0:
+                psi_some = self.psi.add_some(cost_some)
+                swap_cost_some_applied = cost_some
 
         # vmstat 近似累计（策略模式读，非策略模式只记账不影响行为）
         self._update_vmstat(action, reclaimed_file_kb, swapped_kb, alloc_kb)
@@ -755,6 +810,8 @@ class MemorySimulator:
             refault_thrashing=refault_thrashing,
             lmkd_thrashing_pct=lmkd_thrashing_pct,
             lmkd_thrashing=lmkd_thrashing,
+            swap_compress_ms=swap_compress_ms,
+            swap_cost_some=swap_cost_some_applied,
         )
         self.history.append(result)
         return result
@@ -798,6 +855,8 @@ class MemorySimulator:
             "backpressure_compress_ms": round(
                 sum(r.backpressure_compress_ms for r in results), 3
             ),
+            "swap_compress_ms": round(sum(r.swap_compress_ms for r in results), 3),
+            "swap_cost_some": round(sum(r.swap_cost_some for r in results), 3),
             "lmkd_mode": self.strategy is not None,
             "lmkd_kills": self.lmkd_kills,
             "lmkd_reason_counts": dict(self.lmkd_reason_counts),

@@ -6,12 +6,17 @@
 > 对应代码：`code/python/sysperf/reclaim_sim.py`（组合 `watermark.py`、`lmkd.py`、`freezer_model.py`，
 > 以及策略模式下的 `lmkd_policy.py`）、
 > `code/python/sysperf/psi_dynamics.py`（PSI some/full 动态教学模型与反压判定器 `PsiBackpressure`，
-> `code/python/sysperf/psi_dynamics.py`（PSI some/full 动态教学模型与反压判定器 `PsiBackpressure`，
-> 第 7 节的 PSI 触发路径、第 7.4 节的反压回收、第 7.9 节的反压换出代价系数）
+> 第 7 节的 PSI 触发路径、第 7.4 节的反压回收、第 7.9 节的反压换出代价系数）、
+> `code/python/sysperf/swap_cost.py`（换出代价模型 `SwapCostConfig` / `SwapCostModel`，第 7.10 节）、
+> `code/python/sysperf/lmkd_whatif.py`（参数联合 what-if 扫描 `run_grid` / `WhatIfResult`，第 7.8 节）、
+> `code/python/sysperf/cost_benefit.py`（代价-收益联合扫描预设 `run_cost_benefit_scan` / `CostBenefitRow` / `pareto`，第 7.10 节）。
 > 微基准：`code/python/benchmarks/bench_sim.py`（含策略模式回放 `sim_lmkd_strategy_cycle`）、
-> `code/python/benchmarks/bench_psi.py`（`psi_observe / psi_decide_level / psi_sim_rounds /
+> `code/python/benchmarks/bench_psi.py`（`psi_observe / psi_sim_rounds /
 > psi_direct_full_rounds / psi_backpressure_rounds / psi_backpressure_cost_helpers /
-> psi_backpressure_cost_rounds`，GitHub Actions 运行，输出性能数据）。
+> psi_backpressure_cost_rounds`）、
+> `code/python/benchmarks/bench_whatif.py`（`whatif_make_config / whatif_joint_grid`）、
+> `code/python/benchmarks/bench_cost_benefit.py`（`swap_cost_all_rounds / cost_benefit_grid`），
+> GitHub Actions 运行，输出性能数据）。
 
 ## 1. 为什么单点模型不够，要做端到端仿真
 
@@ -38,7 +43,7 @@
 | 水位判定（min/low/high） | 复用 `watermark.reclaim_action`：`< min` direct reclaim，`[min, low)` kswapd | 只有 min/low，无 high 停回收阈值 |
 | 文件页回收 | 只回收 cached/frozen 进程的 `file_kb`，按 `oom_score_adj` 从高到低 | 不区分 page cache / 匿名 LRU，active 进程文件页不回收 |
 | 匿名页换出 | cached/frozen 进程 `anon_kb` 换出到 zram，压缩后占 `int(x / ratio)` kB | 不模拟 swap cache、refault、kswapd 异步延迟 |
-| PSI 反压回收 | `SimConfig.psi_backpressure`：some/full 达阈值且 free < low + margin 时提前按同一阶梯回收（第 7.4 节）；换出代价可选系数 `compress_ms_per_mb` / `swap_cost_some_per_mb`（第 7.9 节，默认 0.0 不计） | 未模拟换出后的 refault、per-cgroup PSI、`watermark_boost`；压缩耗时与 some 抬升只是线性系数，常规水位换出与 zram 换入不计代价 |
+| PSI 反压回收 | `SimConfig.psi_backpressure`：some/full 达阈值且 free < low + margin 时提前按同一阶梯回收（第 7.4 节）；换出代价可选系数 `compress_ms_per_mb` / `swap_cost_some_per_mb`（第 7.9 节，默认 0.0 不计）；`SimConfig.swap_cost`（`SwapCostConfig`，第 7.10 节）把代价推广到 `scope="all"`（常规水位换出 + 反压换出都计，默认）或 `scope="backpressure"`（等价第 7.9 节旧口径） | 未模拟换出后的 refault（第 7.6 节单独建模）、per-cgroup PSI、`watermark_boost`；压缩耗时与 some 抬升只是线性系数，zram 换入（swap-in）与写回不计代价 |
 | 杀进程 | 回收后仍 `< min` → 用 `lmkd.select_victim` 选 victim 杀，释放 `anon + file + zram 占用` | 默认只按水位触发；启用 `SimConfig.psi` 后叠加 PSI 触发路径（`decide_kill_level`，见第 7 节）；设置 `SimConfig.lmkd` 后用 `LmkdStrategy.decide` 做策略决策（第 7.3 节） |
 | 防连杀 | `kill_timeout_ms` 冷却：两次 kill 间隔不足则 `blocked_reason="kill_timeout"` | 无 `max_allocs_killed` 等配额 |
 | 空闲为负 | 钳制在 0：分配超过空闲时记 `free_kb=0`，杀不掉用 `blocked_reason` 标记 | 真实系统此时持续 direct reclaim，极端触发内核 OOM |
@@ -67,7 +72,8 @@ step(alloc_kb, ts_ms):
 本次 kill 列表、以及"仍低于 min 但没能继续杀"的 `blocked_reason`。`run()` 按
 `(ts_ms, alloc_kb)` 顺序回放，`summary()` 聚合出：各类步数、总回收文件页、总换出、
 zram 峰值、kill 次数与名单、最低空闲、阻塞步数、存活进程数（启用 PSI 时还有 `psi_*` 字段，见第 7 节；
-启用反压时还有 `backpressure_steps / backpressure_file_kb / backpressure_swapped_kb / backpressure_compress_ms`，见第 7.4、7.9 节）。
+启用反压时还有 `backpressure_steps / backpressure_file_kb / backpressure_swapped_kb / backpressure_compress_ms`，见第 7.4、7.9 节；
+启用有效换出代价模型后还有 `swap_compress_ms`（按 scope 计入的全部换出压缩耗时）与 `swap_cost_some`（累计叠加到 some 的代价增量），见第 7.10 节）。
 
 > 以上是默认（`SimConfig.psi=None`）的"只按水位"路径；真实 LMKD 主要由 PSI stall 触发，
 > 对应开关与动态模型见第 7 节；把 `LmkdStrategy` 接进仿真（等级滞回 / thrashing / swap 余量 /
@@ -704,7 +710,7 @@ MEDIUM 下只有 `thrashing_pct > 有效 thrashing_limit` 才放行杀进程。
 
 - 扫描的是教学模型（`SimConfig` + `LmkdStrategy`），结论是方向性的：合成 trace 换成真机 `dumpsys` / PSI 回放才有标定意义；
 - `processes_factory` 每个点重新构造进程，进程状态不会跨点串联（真机调参是多轮独立采样，这一点一致）；
-- 只扫 `LmkdConfig` 与 `PsiBackpressureConfig` 字段；`SimConfig` 自身的 `compress_ratio / zram_limit_kb / low_watermark_kb` 还没做成轴（可直接改 `base` 后重扫）；
+- 只扫 `LmkdConfig` / `PsiBackpressureConfig` / `SwapCostConfig` 字段；`SimConfig` 自身的 `compress_ratio / zram_limit_kb / low_watermark_kb` 还没做成轴（可直接改 `base` 后重扫）；
 - 每个点的 `summary()` 只保留聚合值，逐 `StepResult` 不进入 `WhatIfPoint`（需要逐步对比时直接用 `MemorySimulator` 跑单点）。
 
 ### 7.9 PSI 反压换出代价建模：换出不是免费的（`swap_cost_some_per_mb` / `compress_ms_per_mb`）
@@ -719,7 +725,7 @@ zram 压缩要花 CPU、压缩路径本身也会让任务多等一会儿（PSI �
 | `compress_ms_per_mb`（默认 0.0） | 每 1 MB 原始匿名页的 zram 压缩 CPU 耗时（ms）。折算 `PsiBackpressure.compress_ms(swapped_kb) = round(swapped_kb × 系数 / 1024, 3)`；累计到 `StepResult.backpressure_compress_ms` 与 `summary()["backpressure_compress_ms"]` |
 | `PsiDynamics.add_some(delta)` | 把外部压力源（这里就是换出代价）叠加到 some：按 `some_max` 封顶、四舍五入 3 位、刷新 `peak_some_avg10`；**不改** `full_avg10` 与 `consecutive_direct_steps`；`delta < 0` 抛 `ValueError`，`delta == 0.0` 直接返回当前值 |
 | 计代价的时点 | `psi.observe(action)` → 反压回收（文件页 → zram 换出）→ 若 `bp_swapped_kb > 0` 计代价（`add_some` 更新 some、记压缩耗时）→ 之后 `decide_kill_level` / `LmkdStrategy.decide` 读到的是**计代价后**的 some |
-| 只对反压换出计代价 | 常规水位回收的换出（`swapped_kb` 里非反压部分）不计；反压只回收了文件页（`bp_swapped_kb == 0`）也不计 |
+| 只对反压换出计代价 | 常规水位回收的换出（`swapped_kb` 里非反压部分）不计；反压只回收了文件页（`bp_swapped_kb == 0`）也不计。把代价推广到全部换出见第 7.10 节（`SimConfig.swap_cost`，`scope="all"`） |
 | 校验 | 两个系数必须 `>= 0`（且非 NaN），否则 `validate_backpressure_config` 抛 `ValueError`（match 字段名） |
 | 与 what-if 联动 | `BACKPRESSURE_FIELDS` 由 `dataclasses.fields(PsiBackpressureConfig)` 推导 → `backpressure.swap_cost_some_per_mb` / `backpressure.compress_ms_per_mb` 自动成为 `lmkd_whatif.run_grid` 的轴 |
 
@@ -758,6 +764,96 @@ swap_cost_some_per_mb=2.56 或 0.0, compress_ms_per_mb=5.12 或 0.0))`；
 CPU 频率/调度与 zstd/lz4 算法选择，且压缩在 kswapd / 提交换出的任务上下文里发生、与分配线程争 CPU；
 `swap_cost_some_per_mb` 只推高 some，没有建模 zram 换入（swap-in）缺页、也没有建模 per-cgroup（`memory.pressure`）级的反压。
 
+### 7.10 换出代价推广到全部换出 + 代价-收益联合扫描预设（`swap_cost.py` / `cost_benefit.py`）
+
+7.9 节把「换出不是免费的」只挂在**反压**换出上，但真实内核里常规水位回收（kswapd / direct reclaim 的 `_swap_out`）
+与反压提前回收走的是同一条 zram 压缩路径。本节做两件事：
+
+1. 把代价系数提升为独立的换出代价模型 `SwapCostModel`（`sysperf/swap_cost.py`），经 `SimConfig.swap_cost` 接入
+   `reclaim_sim.step()`，`scope="all"` 时**常规换出与反压换出一起计代价**，`scope="backpressure"` 保留 7.9 节旧口径做对照；
+2. 在 `lmkd_whatif.run_grid` 上增加 `swap_cost.*` 轴，并给出「`some_threshold × swap_cost_some_per_mb`」的
+   代价-收益联合扫描预设 `run_cost_benefit_scan`（`sysperf/cost_benefit.py`，带多指标帕累托前沿），回答
+   **「调低反压阈值换来的 some 峰值收益，算上换出代价之后还剩多少」**。
+
+**换出代价模型（`swap_cost.py`）**
+
+| 字段 / 方法 | 口径 |
+| --- | --- |
+| `SwapCostConfig`（frozen） | `swap_cost_some_per_mb`（默认 0.0）、`compress_ms_per_mb`（默认 0.0）、`scope`（默认 `"all"`；可选 `"backpressure"`） |
+| `validate_swap_cost_config` | `scope ∈ {"all", "backpressure"}`；两系数用 `not (x >= 0.0)` 校验（同时拦负数与 NaN），失败抛 `ValueError`（match 字段名） |
+| `SwapCostModel.charged_kb(regular, bp)` | 本步计入代价的换出量：`scope="all"` → `常规 + 反压`；`scope="backpressure"` → 仅反压；负数按 0 |
+| `SwapCostModel.swap_cost_some(kb)` / `compress_ms(kb)` | 与 7.9 节同公式：`round(kb × 系数 / 1024, 3)`；`kb <= 0` 或系数 0 → 0.0 |
+| `SimConfig.swap_cost`（默认 None） | 非 None 即启用有效换出代价模型（同时要求 `psi` 非 None，否则构造 `MemorySimulator` 时 `ValueError`）；**设置后旧 `PsiBackpressureConfig` 两系数不再生效**；为 None 且旧系数任一 > 0 → 自动回退 `SwapCostConfig(旧系数, scope="backpressure")`；其余情况不计代价 |
+| `step()` 计代价块 | 常规回收（文件页 → 换出到 low）→ `psi.observe(action)` → 反压回收（文件页 → 换出）→ 计代价：`regular_swapped = swapped_kb − bp_swapped_kb`，`charged = charged_kb(regular_swapped, bp_swapped_kb)`，`swap_compress_ms = compress_ms(charged)`，`backpressure_compress_ms = compress_ms(bp_swapped_kb)`（仍只统计反压部分），`cost_some = swap_cost_some(charged) > 0` 时 `psi.add_some(cost_some)`；时点仍在 `_update_vmstat` / refault / 策略 `decide` 之前 |
+| `StepResult` 新增 | `swap_compress_ms`（本步计入的全部压缩耗时）、`swap_cost_some`（本步经 `add_some` 叠加到 some 的代价增量） |
+| `summary()` 新增 | `swap_compress_ms`、`swap_cost_some`（逐 step 求和并 `round(…, 3)`）；`backpressure_compress_ms` 语义不变（只含反压换出部分） |
+| 与 what-if 联动 | `lmkd_whatif.normalize_axis` 新增 `swap_cost.<字段>`（`SWAP_COST_FIELDS` 由 `dataclasses.fields(SwapCostConfig)` 推导）；`run_grid` / `make_config` 要求 `base.swap_cost` 非 None，否则 `ValueError`；非法 scope 值在构造 `MemorySimulator` 时被拦、由 `run_grid` 包成 `参数组合 {...} 非法` |
+
+**走查 F：scope=all 把代价从「仅反压」推广到「全部换出」（`tests/test_swap_cost.py`）**
+
+配置同走查 E（`mem_total_kb=20_000`、`low=500`、`min=300`、`zram_limit_kb=2_000`、`compress_ratio=2.0`、
+`psi` 系数 `8.0 / 15.0 / 0.0 / 2 / 0.5 / 0.4`；进程 `com.example.cached` pid 100、adj 900、anon 1 200、file 200；
+`free_kb=600`；步 `(0, 350) (1 000, 350)`），`psi_backpressure=PsiBackpressureConfig(some_threshold=6.0, full_threshold=100.0, target_margin_kb=200)`
+（旧系数字段为 0）+ `swap_cost=SwapCostConfig(swap_cost_some_per_mb=2.56, compress_ms_per_mb=5.12, scope="all")`：
+
+| 步 | 常规换出 | 反压换出 | 计费换出量 | 压缩耗时（合计 / 反压） | some 轨迹 |
+| --- | --- | --- | --- | --- | --- |
+| 第 1 步 direct | 100 | 400 | 500 | `swap_compress_ms=2.5`（500×5.12/1024）/ `backpressure_compress_ms=2.0` | observe 15.0 → +500×2.56/1024 = +1.25 → **16.25** |
+| 第 2 步 kswapd | 300 | 400 | 700 | `swap_compress_ms=3.5`（700×5.12/1024）/ `backpressure_compress_ms=2.0` | observe 16.25+8.0=24.25 → +700×2.56/1024 = +1.75 → **26.0** |
+
+`summary()`：`swap_compress_ms=6.0`（常规 0.5 + 1.5，反压 2.0 + 2.0）、`backpressure_compress_ms=4.0`、`swap_cost_some=3.0`、
+`psi_peak_some_avg10=26.0`、`swapped_kb=1 200`、`backpressure_swapped_kb=800`、`reclaimed_file_kb=200`、
+`zram_used_kb=600`、`min_free_kb=700`、`kills=0`、`backpressure_steps=2`。
+
+与走查 E（旧口径只对 800 kB 反压换出计费）对比：`swapped_kb / backpressure_swapped_kb / reclaimed_file_kb / zram_used_kb /
+min_free_kb / kills / backpressure_steps / backpressure_compress_ms` 全部相等（`backpressure_compress_ms` 都是 4.0），
+但 `psi_peak_some_avg10` 25.0 → 26.0（常规 400 kB × 2.56/1024 = +1.0 被成本侵蚀）、总压缩耗时 4.0 → 6.0（常规 400 kB × 5.12/1024 = +2.0）。
+`scope="backpressure"` 的 `SwapCostConfig` 与旧 `PsiBackpressureConfig` 两系数**逐字段等价**（`StepResult` 全字段与 `summary()` 相等，
+`test_backpressure_scope_matches_legacy_backpressure_cost_fields`）。
+
+无背压时常规水位换出单独计代价（`scope="all"`，系数 2.56 / 5.12）：kswapd 换出 200 kB → observe 8.0 + 200×2.56/1024（+0.5）= 8.5、
+压缩 1.0 ms；direct 换出 500 kB → observe 15.0 + 1.25 = 16.25、压缩 2.5 ms；只回收文件页（无任何换出，常规与反压都只收文件页）→
+`swap_compress_ms=0.0`、`swap_cost_some=0.0`、some 保持 8.0。
+
+**代价-收益联合扫描预设（`cost_benefit.py`）**
+
+| 对象 | 口径 |
+| --- | --- |
+| 默认常量 | `DEFAULT_SOME_THRESHOLDS=(6.0, 10.0, 20.0)`、`DEFAULT_SWAP_COST_SOME_PER_MB=(0.0, 1.28, 2.56)`、`PARETO_METRICS=("peak_some", "backpressure_compress_ms", "kills")`；`BENEFIT_METRICS` / `COST_METRICS` 仅作字段分组文档用 |
+| `run_cost_benefit_scan(base, processes_factory, steps, *, some_thresholds=…, swap_cost_some_per_mb=…, free_kb=None, max_points=256)` | 固定两轴：`backpressure.some_threshold`（外层）× `swap_cost.swap_cost_some_per_mb`（内层），内部复用 `lmkd_whatif.run_grid`；要求 `base.psi_backpressure` 与 `base.swap_cost` 均非 None（否则 `ValueError`），两个取值序列非空（否则 `ValueError("some_thresholds 不能为空" / "swap_cost_some_per_mb 不能为空")`） |
+| `CostBenefitRow` | 一行 = 一个网格点：`some_threshold`、`swap_cost_some_per_mb`、`peak_some`（`psi_peak_some_avg10`，收益侧：越低越好）、`swapped_kb`、`backpressure_swapped_kb`、`reclaimed_file_kb`、`compress_ms`（`swap_compress_ms`，全部换出压缩耗时）、`backpressure_compress_ms`（反压部分）、`kills`、`backpressure_steps`；属性 `total_reclaimed_kb = reclaimed_file_kb + swapped_kb` |
+| `CostBenefitReport` | `len()`；`find(some_threshold, swap_cost_some_per_mb)`（无匹配 `KeyError`）；`rows_by_threshold(thr)`（无匹配 `KeyError`）；`pareto(metrics=PARETO_METRICS)`（多指标前沿，全部按「越小越好」：`a` 支配 `b` ⇔ 所有指标 `a ≤ b` 且至少一个严格 `<`；指标向量完全相同的行只保留最先出现的一行；空 `metrics` 或未知指标 `ValueError`）；`grid`（原始 `WhatIfResult`，可继续 `marginal` / `pivot`） |
+
+**走查 G：阈值 × 代价系数 2×2 网格（`tests/test_cost_benefit.py`）**
+
+底配置 = 走查 E + `swap_cost=SwapCostConfig(swap_cost_some_per_mb=0.0, compress_ms_per_mb=5.12, scope="all")`，
+轴 `some_threshold ∈ {6.0, 20.0}` × `swap_cost_some_per_mb ∈ {0.0, 2.56}`，`free_kb=600`，步同走查 E：
+
+| `some_threshold` | `swap_cost_some_per_mb` | `peak_some` | `swapped_kb` | `bp_swapped_kb` | `bp_compress_ms` | `compress_ms` | `kills` | `bp_steps` |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 6.0 | 0.0 | 23.0 | 1 200 | 800 | 4.0 | 6.0 | 0 | 2 |
+| 6.0 | 2.56 | 26.0 | 1 200 | 800 | 4.0 | 6.0 | 0 | 2 |
+| 20.0 | 0.0 | 30.0 | 1 200 | 400 | 2.0 | 6.0 | 0 | 1 |
+| 20.0 | 2.56 | 33.0 | 1 200 | 400 | 2.0 | 6.0 | 0 | 1 |
+
+手算要点：
+- 阈值 20.0 时第 1 步 direct 后 some 15.0 < 20.0 → 不触发反压，只有常规换出 100 kB（计费 100 kB → `compress_ms` 0.5，
+  代价系数 2.56 时 +0.25 → some 15.25）；第 2 步 direct 常规换出 700 + 反压换出 400 = 1 100 kB（→ 压缩 5.5 ms）→ free 700、some 30.0（计代价 33.0）；
+- 阈值 6.0 时两步都反压各换出 400 kB，常规换出只有 100 + 300 kB，所以 `compress_ms` 总和恒为 1 200 kB × 5.12/1024 = 6.0，
+  但反压部分 4.0 vs 2.0（提前换出更多）；本场景进程 anon 只有 1 200 kB，四点最终都把 1 200 kB 换完，因此 `swapped_kb` 相同；
+- 主效应（`grid.marginal`）：阈值 6.0 → 20.0 时 some 峰值均值 24.5 → 31.5（+7.0），反压压缩耗时均值 4.0 → 2.0 ms；
+  代价系数 0.0 → 2.56 时 some 峰值均值 26.5 → 29.5（+3.0 = 1 200 kB × 2.56/1024，总换出量固定时严格线性）；
+- 帕累托前沿（默认指标 `peak_some / backpressure_compress_ms / kills`）= `{(6.0, 0.0), (20.0, 0.0)}`：
+  同阈值下计代价点被无代价点支配（压缩耗时一样、峰值更高）；真实权衡只存在于「低阈值高压缩耗时（some 峰值 23.0）」与
+  「高阈值低压缩耗时（some 峰值 30.0）」之间——这正是「反压提前量值不值」的量化表达。
+  换指标 `("peak_some", "compress_ms")` 时 A 支配全部（总压缩耗时四点都是 6.0）；只换 `("swapped_kb",)` 时四点指标相同、去重只留 A。
+
+**与真实内核的差距（针对本节）**：`scope="all"` 仍只是把换出量线性折算成压缩耗时和 some 增量——`swap_cost.scope` 只改计费、
+不改回收节奏（真实内核里压缩成本会通过 CPU 争用反过来影响回收速度与分配延迟）；zstd/lz4 压缩率随页内容变化、
+zram 换入缺页（swap-in）、写回（writeback）、`watermark_boost` 与 per-cgroup PSI 都未建模；
+联合扫描仍限定 `some_threshold × swap_cost_some_per_mb` 两轴，`zram_limit_kb` / `compress_ratio` / `target_margin_kb` 可另行用 `run_grid` 组合；
+所有系数与阈值都是教学取值，不能当作真机标定结论。
+
 ## 8. 与真实内核 / LMKD 的差距
 
 1. **kswapd 是异步的**：模型里 kswapd 步把空闲补到 low 是"瞬时完成"，现实里回收速度跟不上
@@ -765,8 +861,9 @@ CPU 频率/调度与 zstd/lz4 算法选择，且压缩在 kswapd / 提交换出�
 2. **PSI 才是 LMKD 的主触发**：真实 lmkd 看 `/proc/pressure/memory` 的 some/full stall 和
    `MemAvailable`，不是"空闲 < min"直接杀；`lmkd.py` 的 `decide_kill_level` 已单独建模这部分；
 3. **换出有代价**：模型只算"压缩后占用"，不算 CPU 压缩耗时、zram 换入（swap-in）与 zram 写回；
-   反压换出的压缩耗时与 some 抬升已由第 7.9 节的可选系数（`compress_ms_per_mb` / `swap_cost_some_per_mb`，默认 0.0 = 不计）建模，
-   常规水位回收与 zram 换入/写回仍不计；
+   换出的压缩耗时与 some 抬升已由第 7.9 节的反压代价系数（`compress_ms_per_mb` / `swap_cost_some_per_mb`，默认 0.0 = 不计）
+   与第 7.10 节的换出代价模型（`SimConfig.swap_cost`，`scope="all"` 把常规水位换出与反压换出一起计费，
+   `scope="backpressure"` 等价旧口径）建模，但仍是线性系数；zram 换入/写回仍不计；
    文件页被回收后的**工作集回读**（`workingset_refault`）已由第 7.6 节（`SimConfig.refault` + `refault.py`）建模，
    并在第 7.7 节通过 `lmkd_thrashing_source="refault"` 回接成 `LmkdStrategy` 的 thrashing 门槛（默认仍是 `pgscan` 口径）；
 4. **文件页回收不挑进程**：内核回收 page cache 是全局 LRU，不按进程 adj 排序，
@@ -788,7 +885,9 @@ CPU 频率/调度与 zstd/lz4 算法选择，且压缩在 kswapd / 提交换出�
    （第 7.6 节）之间的交叉影响也尚未做联合 what-if。多参数联合 what-if 已由第 7.8 节的 `lmkd_whatif.run_grid`
    覆盖（`lmkd.*` / `ro.lmk.*` × `backpressure.*` 的笛卡尔积 + `marginal` / `pivot`），但仍只是教学模型上的方向性结论；
    反压换出的压缩 CPU 耗时与 some 抬升已由第 7.9 节的可选代价系数（`compress_ms_per_mb` / `swap_cost_some_per_mb`，
-   默认 0.0）建模，但只是线性近似、未建模换入与 per-cgroup PSI；
+   默认 0.0）建模，且第 7.10 节通过 `SimConfig.swap_cost`（`SwapCostConfig`，`scope="all"` / `"backpressure"`）把代价推广到全部换出，
+   并给出 `some_threshold × swap_cost_some_per_mb` 的代价-收益联合扫描预设（`cost_benefit.run_cost_benefit_scan` + 帕累托前沿），
+   但代价仍只是线性近似、未建模 zram 换入与 per-cgroup PSI，`swap_cost.scope` 也只改计费不改回收节奏；
    `SimConfig` 自身的字段（`compress_ratio` / `zram_limit_kb` / `low_watermark_kb`）尚未做成扫描轴。
 
 ## 9. 面试问答
@@ -868,6 +967,16 @@ CPU 频率/调度与 zstd/lz4 算法选择，且压缩在 kswapd / 提交换出�
     `zram_used_kb` 600、`min_free_kb` 700）完全不变；系数足够大时（如总内存 4 000 kB、`swap_cost_some_per_mb=3.84`）
     代价能把 some 从 8.5 推到 10.0，`psi_level` 由 none 抬到 low。所以调反压阈值不能只看「some 被压到多低」，
     要把代价系数一起放进 `run_grid` 扫描（`backpressure.compress_ms_per_mb` / `backpressure.swap_cost_some_per_mb` 已是合法轴）。
+15. **`scope="all"` 和 `scope="backpressure"` 差在哪？做反压调参时怎么看「代价-收益」？**
+    `scope="backpressure"` 只对反压换出计代价（与 7.9 节的旧 `PsiBackpressureConfig` 两系数逐字段等价，仅用于对照）；
+    `scope="all"` 把常规水位回收（kswapd / direct 的 `_swap_out`）也一起计费——在走查 F 里同一个 2 步场景，两者的
+    `swapped_kb=1 200 / backpressure_swapped_kb=800 / zram_used_kb=600 / kills=0 / backpressure_compress_ms=4.0` 完全一致，
+    但 `all` 多计了常规 400 kB 的压缩耗时（`swap_compress_ms` 4.0 → 6.0）与 some 增量（峰值 25.0 → 26.0）。
+    做调参时用 `cost_benefit.run_cost_benefit_scan` 扫 `some_threshold × swap_cost_some_per_mb`（走查 G 2×2）：
+    反压阈值 6.0 → 20.0 把 some 峰值均值从 24.5 压到 31.5 的另一面，是反压压缩耗时均值从 4.0 降到 2.0 ms；
+    代价系数把峰值均值整体抬 +3.0（= 1 200 kB × 2.56/1024）；默认帕累托前沿只剩 `(6.0, 0.0)` 与 `(20.0, 0.0)`——
+    同阈值下计代价点被无代价点支配，真正的权衡只在「低阈值高压缩耗时」和「高阈值低压缩耗时」之间。
+    这和面试官想听的「调参要有代价-收益账本、不能只看 some 被压到多低」是同一件事。
 
 ## 10. 自查清单
 
@@ -893,10 +1002,13 @@ CPU 频率/调度与 zstd/lz4 算法选择，且压缩在 kswapd / 提交换出�
 - [ ] 能手算 `WorkingsetThrashTracker` 跨窗衰减（`growth=44`、`windows_passed=2` → `44>>2=11`），并解释 kill 后 `reset_after_kill` 使 `refault_thrashing_pct` 归零、`refault_max_thrashing_pct` 保留峰值
 - [ ] 能说清 `SimConfig.lmkd_thrashing_source` 的两种取值与配置校验（`"refault"` 必须同时有 `lmkd` 与 `refault`），以及策略与诊断为什么共享同一个 tracker
 - [ ] 能手算走查 C 的 `refault_thrashing` 序列 `0 → 11 → 33 → 55 → 77 → 99 → 121`，并解释为什么 pgscan 口径 7 步全 `reclaim_effective` 而 refault 口径第 7 步杀进程（7.7 节）
-- [ ] 能说清 `lmkd_whatif.run_grid` 的三种轴写法（`ro.lmk.*` / `lmkd.<字段>` / `backpressure.<字段>`）与校验（空 axes、空取值、归一重复、`max_points`、组合非法抛 `参数组合 {...} 非法`）
+- [ ] 能说清 `lmkd_whatif.run_grid` 的四种轴写法（`ro.lmk.*` / `lmkd.<字段>` / `backpressure.<字段>` / `swap_cost.<字段>`）与校验（空 axes、空取值、归一重复、`max_points`、组合非法抛 `参数组合 {...} 非法`）
 - [ ] 能手算走查 D 的 `(40.0, 50.0)`：第 2 步 pgscan 增量 700 / pgsteal 增量 350 → `thrashing_pct = 100.0 > 50` → kill；并解释为什么 `(6.0, 50.0)` 不杀（反压把 direct 变 kswapd）
 - [ ] 能解释 `marginal`（主效应）与 `pivot`（交叉表）在走查 D 里结论为什么不同，以及 `first_kill_step` 为 `None` 时为什么不能直接进 `marginal`（7.8 节）
 - [ ] 能说出 hit/未命中阈值时 `_apply_limit_decay` 对 refault 口径有效阈值的影响（NONE 衰减 → 更早判抖动；抖动命中 → 回升基线）
 - [ ] 能说清反压代价两个系数的口径：`swap_cost_some_per_mb`（`round(swapped_kb × 系数 / 1024, 3)`，经 `add_some` 叠加并封顶 some_max、不动 full 与连续 direct 计数）与 `compress_ms_per_mb`（累计到 `backpressure_compress_ms`），以及为什么只对反压换出计代价、只回收文件页不计
 - [ ] 能手算走查 E：基线 some 15.0 → 23.0（峰值 23.0）、计代价 2.56 / 5.12 时 some 16.0 → 25.0（峰值 25.0）、`backpressure_compress_ms=4.0`，且两组换出账本一致（7.9 节）
 - [ ] 能解释 `add_some` 为什么用 `not (x >= 0.0)` 拦 NaN、为什么计代价必须放在 `decide` 之前（策略读到的 some 才是计代价后的值）
+- [ ] 能说清 `SimConfig.swap_cost` 的两种 scope 口径（`all` = 常规 + 反压一起计费；`backpressure` = 等价旧 `PsiBackpressureConfig` 两系数）、设了 `swap_cost` 后旧系数不再生效、以及缺 `psi` 为什么报错（7.10 节）
+- [ ] 能手算走查 F：`scope="all"` + 2.56 / 5.12 时 some 16.25 → 26.0、`swap_compress_ms=6.0`（常规 2.0 + 反压 4.0）、`backpressure_compress_ms=4.0`、`swap_cost_some=3.0`，且账本与走查 E 一致（7.10 节）
+- [ ] 能手算走查 G 的 2×2 网格四行（`peak_some` 23 / 26 / 30 / 33、`bp_compress_ms` 4 / 4 / 2 / 2、`compress_ms` 恒 6.0），并解释默认帕累托前沿为什么只剩 `(6.0, 0.0)` 与 `(20.0, 0.0)`（7.10 节）

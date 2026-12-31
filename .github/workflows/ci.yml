@@ -39,6 +39,7 @@ jobs:
           python benchmarks/bench_lmkd_props.py
           python benchmarks/bench_state.py
           python benchmarks/bench_whatif.py
+          python benchmarks/bench_cost_benefit.py
 
   c-tests:
     name: C PSI 解析器 (gcc)
