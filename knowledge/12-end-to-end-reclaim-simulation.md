@@ -863,7 +863,8 @@ CPU 频率/调度与 zstd/lz4 算法选择，且压缩在 kswapd / 提交换出�
     反压把空闲提前垫到 `low + target_margin_kb`，换来更低的 some 峰值，但代价是三件事：多换出的匿名页占用 zram、
     zram 压缩消耗 CPU（`compress_ms_per_mb` 折算成 `backpressure_compress_ms`）、压缩/回收路径本身拖慢分配线程
     （`swap_cost_some_per_mb` 经 `PsiDynamics.add_some` 额外推高 some，刷新峰值）。走查 E 里 800 kB 反压换出在
-    2.56 / 5.12 系数下把 some 峰值从 23.0 抬到 25.0、压缩耗时从 0 记到 4.0 ms，而换出账本（`swapped_kb` 800、
+    2.56 / 5.12 系数下把 some 峰值从 23.0 抬到 25.0、压缩耗时从 0 记到 4.0 ms，而换出账本（`swapped_kb` 1 200，
+    其中反压 800）、
     `zram_used_kb` 600、`min_free_kb` 700）完全不变；系数足够大时（如总内存 4 000 kB、`swap_cost_some_per_mb=3.84`）
     代价能把 some 从 8.5 推到 10.0，`psi_level` 由 none 抬到 low。所以调反压阈值不能只看「some 被压到多低」，
     要把代价系数一起放进 `run_grid` 扫描（`backpressure.compress_ms_per_mb` / `backpressure.swap_cost_some_per_mb` 已是合法轴）。
