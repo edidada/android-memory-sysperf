@@ -23,11 +23,16 @@ class SlidingWindowPredictor:
         return list(self._history)
 
     def predict(self, k: int = 3) -> List[Tuple[str, int]]:
-        """返回 [(app, score), ...] 前 k 名；分数 = 逆序位置权重之和（最近一次权重 1 起算）。"""
+        """返回 [(app, score), ...] 前 k 名。
+
+        分数 = 位置权重之和：最近一次权重为 len(history)，最久一次权重为 1，
+        即越近的使用记录权重越高。
+        """
         if k <= 0:
             raise ValueError("k 必须 > 0")
         scores: Dict[str, int] = {}
+        total = len(self._history)
         for index, app in enumerate(reversed(self._history)):
-            scores[app] = scores.get(app, 0) + (index + 1)
+            scores[app] = scores.get(app, 0) + (total - index)
         ranked = sorted(scores.items(), key=lambda item: (-item[1], item[0]))
         return ranked[:k]

@@ -7,8 +7,8 @@ def test_predict_ranks_recent_and_frequent():
     p = SlidingWindowPredictor(window=20)
     for app in ["a", "b", "a", "c", "a"]:
         p.observe(app)
-    # 逆序权重: a=1+3+5=9, b=4, c=2
-    assert p.predict(3) == [("a", 9), ("b", 4), ("c", 2)]
+    # 最近一次权重最高：a=5+3+1=9, c=4, b=2
+    assert p.predict(3) == [("a", 9), ("c", 4), ("b", 2)]
     assert p.predict(1) == [("a", 9)]
 
 
@@ -17,7 +17,9 @@ def test_window_drops_old_entries():
     for app in ["a", "b", "c", "d"]:
         p.observe(app)
     assert p.history == ["b", "c", "d"]
-    assert p.predict(1)[0][0] == "d"
+    # 最近权重最高：d=3, c=2, b=1；a 已被窗口丢弃
+    assert p.predict(3) == [("d", 3), ("c", 2), ("b", 1)]
+    assert all(app != "a" for app, _ in p.predict(3))
 
 
 def test_empty_history():
