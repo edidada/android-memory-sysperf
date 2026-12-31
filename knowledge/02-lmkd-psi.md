@@ -80,6 +80,30 @@ lmkd 还会写出：`sys.lmk.minfree_levels`、`sys.lmk.reportkills`。
 
 本仓库 `scripts/parse_lmkd.py`（解析逻辑在 `code/python/sysperf/lmkd_log.py`）同时兼容以上格式，详见 `knowledge/11-dumpsys-meminfo-and-lmkd-log.md`。
 
+### 4.1 教学模型与真实 lmkd 的边界（`code/python/sysperf/lmkd.py`）
+
+`decide_kill_level` / `select_victim` 是把 lmkd.cpp 的决策思路简化成可单测的规则，使用时必须知道简化点：
+
+- **压力等级同时看 some 与 full**：`some` 高说明"有任务在等内存"，`full` 高才是"所有非 idle 任务都被内存阻塞"（complete stall）。真实 lmkd 的 critical 通知（`ro.lmk.psi_complete_stall_ms`，默认 700ms）主要依据 complete stall；模型里新增 `psi_full_avg10` 参数：`full avg10 >= psi_full_critical`（默认 40）直接判 CRITICAL，`full >= psi_medium`（40）至少 MEDIUM，避免"some 很低但系统已经卡死"被判成 NONE；
+- **不完整数据不默认可杀**：`select_victim` 遇到缺少 `oom_score_adj` 的条目直接跳过（修复前用 `p.get("oom_score_adj", 0)`，缺字段会被当成 0 分可杀进程，防御性差）；`oom_score_adj < 0` 仍视为系统关键进程不可杀；
+- **同分排序约定**：`kill_heaviest=True` 时 key 为 `(adj, rss_kb, pid)`（同分取更重、再同取大 pid）；`kill_heaviest=False` 时 key 为 `(adj, -pid)`（同分取小 pid，结果确定）。
+
+真实 lmkd 还会考虑：PSI monitor 的 `POLLPRI` 事件唤醒、`ro.lmk.swap_free_low_percentage`、thrashing/refault 比例、`ro.lmk.kill_timeout_ms` 冷却、`ro.lmk.upgrade_pressure` 升降级等（见上文属性表）。模型没有覆盖这些，面试时要主动说明边界。
+
+### 4.2 C 解析器（`code/c/psi_parse.c`）的输入健壮性
+
+lmkd 是 C 实现，面试官常追问"你的解析代码遇到脏输入会怎样"。本仓库的 C 解析器按下列约定编写并由 `test_psi_parse.c` 断言：
+
+| 边界情况 | 约定 |
+| --- | --- |
+| `out == NULL` / `text == NULL` | 返回 0，不解引用空指针 |
+| 调用方未 `memset` 的脏缓冲区 | `parse_psi_text` 入口自动 `memset(out, 0, sizeof(*out))` |
+| `total=100abc` 这类数字后粘连垃圾 | 用 `sscanf(... "%llu %n")` 记录消费位置，剩余非空白则整行拒绝（`%n` 命中时也计入返回值，故判断 `matched < 5`） |
+| 行尾空格 / `\r\n` | 视为合法空白 |
+| 行长度 ≥ 256 字节 | 跳过该行，不截断解析 |
+
+`psi_monitor.c` 的命令行阈值解析同样收紧：用 `strtod` + `endptr` 严格校验（拒绝 `abc`、`10x`、负数和溢出，返回码 2），**允许阈值 0.0**（`has_threshold` 标志区分"没传阈值"与"阈值=0"）；返回码约定：0=OK，1=PRESSURE，2=参数/文件/解析错误。
+
 ## 5. PSI 读数的正确解读
 
 - `some` 高但 `full` 低：有部分任务在等内存，说明**有过回收压力但系统还能转**；

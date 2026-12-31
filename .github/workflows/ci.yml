@@ -29,6 +29,7 @@ jobs:
         run: |
           python benchmarks/bench_watermark.py
           python benchmarks/bench_parsers.py
+          python benchmarks/bench_policy.py
 
   c-tests:
     name: C PSI 解析器 (gcc)
@@ -44,6 +45,23 @@ jobs:
           gcc -std=c11 -Wall -Wextra -Werror -O2 -o /tmp/psi_monitor code/c/psi_parse.c code/c/psi_monitor.c
           /tmp/psi_monitor code/c/fixtures/psi_memory.txt 10.0
           /tmp/psi_monitor --help
+      - name: psi_monitor CLI robustness (threshold 0 / invalid args → exit code)
+        run: |
+          set +e
+          /tmp/psi_monitor code/c/fixtures/psi_memory.txt 0.0
+          rc_zero=$?
+          /tmp/psi_monitor code/c/fixtures/psi_memory.txt abc
+          rc_junk=$?
+          /tmp/psi_monitor code/c/fixtures/psi_memory.txt -1
+          rc_neg=$?
+          /tmp/psi_monitor code/c/fixtures/psi_memory.txt 10.0 extra
+          rc_extra=$?
+          set -e
+          test "$rc_zero" -eq 1 || { echo "threshold=0.0 应触发 PRESSURE(rc=1)，实际 rc=$rc_zero"; exit 1; }
+          test "$rc_junk" -eq 2 || { echo "非法阈值 abc 应返回 rc=2，实际 rc=$rc_junk"; exit 1; }
+          test "$rc_neg" -eq 2 || { echo "负阈值 -1 应返回 rc=2，实际 rc=$rc_neg"; exit 1; }
+          test "$rc_extra" -eq 2 || { echo "多余参数应返回 rc=2，实际 rc=$rc_extra"; exit 1; }
+          echo "psi_monitor CLI robustness OK"
 
   java-tests:
     name: Java oom_adj 模拟器 (javac)

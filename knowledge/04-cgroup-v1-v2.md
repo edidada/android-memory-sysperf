@@ -62,6 +62,26 @@ oom_group_kill 0
 
 > 具体 Frameworks 层代码可搜 `Process.setProcessProfile`、`Cgroup` 相关 native/JNI 实现，以及 `ActivityManagerConstants` 中与 cgroup 相关的配置。
 
+### 4.1 hybrid 环境：`/proc/<pid>/cgroup` 同时出现 v1 与 v2 行时怎么选
+
+部分机型/内核同时挂了 cgroup v1 控制器与 v2 统一层级，`/proc/<pid>/cgroup` 会像这样混着输出（**行顺序不保证**）：
+
+```
+0::/user.slice/user-0.slice          ← v2 统一层级（controllers 为空）
+3:cpu,io:/uid_10123/pid_5678         ← v1 的 cpu/io 控制器
+5:memory:/uid_10123/pid_5678         ← v1 的 memory 控制器（真正要用的内存组）
+```
+
+解析规则（`code/python/sysperf/cgroup.py: find_memory_cgroup`，已由单测覆盖）：
+
+1. **先按控制器精确匹配**：`controllers` 按逗号切分（去空白）后包含 `memory` 的条目优先返回；
+2. **找不到再回退统一层级**：`hierarchy == "0"` 的条目（纯 v2 设备只有这一行）；
+3. 两者都没有才报错 `ValueError`。
+
+反面教材（修复前的写法）：`if "memory" in controllers or entry["hierarchy"] == "0": return ...`，遍历到第一行 `0::` 就直接返回了 v2 路径，后续读 `memory.events` / `memory.max` 会读错文件甚至不存在。面试时这也是一个好例子：**"存在性判断"和"优先级判断"不能混在一个 if 里**。
+
+真机核对命令：`adb shell cat /proc/<pid>/cgroup` + `adb shell cat /proc/cgroups` + `adb shell mount | grep cgroup`（`scripts/mem_snapshot.sh` 已自动采集为 `proc_cgroups.txt`、`cgroup_mounts.txt`）。
+
 ## 5. 实操
 
 ```bash

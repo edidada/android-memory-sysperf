@@ -1,5 +1,6 @@
 #include "psi_parse.h"
 
+#include <ctype.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -9,10 +10,24 @@ static int parse_line(const char *line, psi_snapshot_t *out) {
     double avg60 = 0.0;
     double avg300 = 0.0;
     unsigned long long total = 0;
+    int consumed = 0;
 
-    int matched = sscanf(line, "%15s avg10=%lf avg60=%lf avg300=%lf total=%llu",
-                         kind, &avg10, &avg60, &avg300, &total);
-    if (matched != 5) {
+    /*
+     * 末尾的 " %n" 记录实际消费到的位置：若数字后粘连了垃圾字符
+     * （如 total=100abc），sscanf 仍会返回全部字段命中，但 %n 停在
+     * 数字末尾，后续非空白残留即可判定该行非法。
+     * 注意：%n 命中时也会计入返回值，因此用 matched < 5 判断而不是 != 5。
+     */
+    int matched = sscanf(line, "%15s avg10=%lf avg60=%lf avg300=%lf total=%llu %n",
+                         kind, &avg10, &avg60, &avg300, &total, &consumed);
+    if (matched < 5 || consumed <= 0) {
+        return 0;
+    }
+    const char *rest = line + consumed;
+    while (*rest != '\0' && isspace((unsigned char)*rest)) {
+        rest++;
+    }
+    if (*rest != '\0') {
         return 0;
     }
 
@@ -34,10 +49,19 @@ static int parse_line(const char *line, psi_snapshot_t *out) {
 }
 
 int parse_psi_text(const char *text, psi_snapshot_t *out) {
+    if (out == NULL) {
+        return 0;
+    }
+    /* 自动清零，不依赖调用方先 memset；空输入/全非法行时呈现全 0 快照 */
+    memset(out, 0, sizeof(*out));
+    if (text == NULL) {
+        return 0;
+    }
+
     int count = 0;
     const char *cursor = text;
 
-    while (cursor != NULL && *cursor != '\0') {
+    while (*cursor != '\0') {
         const char *newline = strchr(cursor, '\n');
         size_t len = (newline != NULL) ? (size_t)(newline - cursor) : strlen(cursor);
         char buffer[256];

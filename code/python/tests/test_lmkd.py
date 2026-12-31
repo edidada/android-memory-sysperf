@@ -79,6 +79,45 @@ def test_simulate_reclaim():
     assert "system_server" not in names
 
 
+def test_decide_psi_full_complete_stall():
+    total = 8000
+    free = 4000  # 内存比例宽松，仅看 PSI
+    # some 很低但 full 已达到 complete stall（默认 40）→ CRITICAL
+    assert decide_kill_level(free, total, 1.0, psi_full_avg10=45.0) == CRITICAL
+    # full 处于 [40 以下、30..] 的中间地带：>= psi_medium(40) 才算 MEDIUM，这里 25 不触发
+    assert decide_kill_level(free, total, 1.0, psi_full_avg10=25.0) == NONE
+    # full = 40.0 边界 → CRITICAL
+    assert decide_kill_level(free, total, 0.0, psi_full_avg10=40.0) == CRITICAL
+    # 自定义阈值
+    assert decide_kill_level(free, total, 0.0, psi_full_avg10=60.0, psi_full_critical=70.0) == MEDIUM
+    # 内存比例已 CRITICAL 时不因 full/ some 低而降级
+    assert decide_kill_level(100, total, 0.0, psi_full_avg10=0.0) == CRITICAL
+
+
+def test_select_victim_skips_missing_oom_score_adj():
+    procs = [
+        {"name": "broken_no_adj", "pid": 1, "rss_kb": 999999},
+        {"name": "com.ok", "pid": 2, "oom_score_adj": 700, "rss_kb": 1000},
+    ]
+    victim = select_victim(procs, kill_heaviest=True)
+    assert victim["name"] == "com.ok"
+    # 全部缺少 oom_score_adj 时不应误杀，返回 None
+    assert select_victim([{"name": "x", "pid": 1, "rss_kb": 1}]) is None
+    # 显式 0 仍然合法（可杀）
+    assert select_victim([{"name": "zero", "oom_score_adj": 0}])["name"] == "zero"
+
+
+def test_select_victim_docstring_tiebreak():
+    # kill_heaviest=True 且 adj、rss 都相同 → 取 pid 较大的（确定性）
+    procs = [
+        {"name": "small_pid", "pid": 10, "oom_score_adj": 800, "rss_kb": 500},
+        {"name": "big_pid", "pid": 20, "oom_score_adj": 800, "rss_kb": 500},
+    ]
+    assert select_victim(procs, kill_heaviest=True)["name"] == "big_pid"
+    # kill_heaviest=False 同分取 pid 较小的
+    assert select_victim(procs, kill_heaviest=False)["name"] == "small_pid"
+
+
 def test_simulate_reclaim_no_candidate():
     killed, free = simulate_reclaim(
         [{"name": "kernel", "pid": 1, "oom_score_adj": -1000, "rss_kb": 10}],

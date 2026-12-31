@@ -22,10 +22,10 @@
 ## CI 怎么跑
 
 - Python：`cd code/python && python -m pytest -q tests`
-- Python 微基准（性能预算断言）：`cd code/python && python benchmarks/bench_watermark.py && python benchmarks/bench_parsers.py`（输出 `BENCH ...` 行，超预算即失败）
+- Python 微基准（性能预算断言）：`cd code/python && python benchmarks/bench_watermark.py && python benchmarks/bench_parsers.py && python benchmarks/bench_policy.py`（输出 `BENCH ...` 行，超预算即失败）
 - C：`gcc -std=c11 -Wall -Wextra -Werror` 编译 `test_psi_parse.c` 与 `psi_monitor.c` 并运行
 - Java：`javac` 编译 `OomAdjSimulator.java`，`java OomAdjSimulator` 运行自测
-- 采集脚本：`bash -n scripts/mem_snapshot.sh` + `python -m py_compile scripts/*.py` + 用 fixture 跑 `scripts/meminfo_diff.py`、`scripts/parse_lmkd.py`
+- 采集脚本：`bash -n scripts/mem_snapshot.sh` + `python -m py_compile scripts/*.py` + 用 fixture 跑 `scripts/meminfo_diff.py`、`scripts/parse_lmkd.py`；`scripts/mem_snapshot.sh` 额外采集 `zram mm_stat`、`/proc/vmstat`、`/proc/cgroups`、`cached_apps_freezer`、`logcat -s lmkd`，支撑 lab01~lab04 数据闭环
 
 ## 提示
 

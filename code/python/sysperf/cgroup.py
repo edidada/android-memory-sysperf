@@ -1,7 +1,7 @@
 """解析 cgroup 相关信息。"""
 from __future__ import annotations
 
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 
 def parse_memory_events(text: str) -> Dict[str, int]:
@@ -36,9 +36,21 @@ def parse_proc_cgroup(text: str) -> List[Dict[str, str]]:
 
 
 def find_memory_cgroup(entries: List[Dict[str, str]]) -> str:
-    """从 parse_proc_cgroup 结果中找出内存控制器所在的路径。"""
+    """从 parse_proc_cgroup 结果中找出内存控制器所在的路径。
+
+    hybrid（v1 与 v2 统一层级并存）环境里，``/proc/<pid>/cgroup`` 可能同时出现
+    ``5:memory:/...`` 与 ``0::/...``（顺序不固定）。因此：
+    1. 优先返回 ``controllers`` 显式包含 ``memory`` 的 v1 条目；
+    2. 找不到时再回退到 ``hierarchy == "0"`` 的 v2 统一层级条目；
+    3. 都没有则抛 ValueError。
+    """
+    v2_fallback: Optional[str] = None
     for entry in entries:
-        controllers = entry["controllers"].split(",")
-        if "memory" in controllers or entry["hierarchy"] == "0":
+        controllers = [c.strip() for c in entry["controllers"].split(",") if c.strip()]
+        if "memory" in controllers:
             return entry["path"]
+        if v2_fallback is None and entry["hierarchy"] == "0":
+            v2_fallback = entry["path"]
+    if v2_fallback is not None:
+        return v2_fallback
     raise ValueError("未找到 memory 控制器对应的 cgroup 路径")

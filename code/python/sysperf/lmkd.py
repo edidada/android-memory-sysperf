@@ -17,19 +17,24 @@ def decide_kill_level(
     mem_total_kb: int,
     psi_some_avg10: float = 0.0,
     *,
+    psi_full_avg10: float = 0.0,
     low_ratio: float = 0.10,
     medium_ratio: float = 0.05,
     critical_ratio: float = 0.02,
     psi_low: float = 10.0,
     psi_medium: float = 40.0,
     psi_critical: float = 70.0,
+    psi_full_critical: float = 40.0,
 ) -> int:
-    """综合空闲内存比例与 PSI some avg10，返回压力等级（NONE/LOW/MEDIUM/CRITICAL）。
+    """综合空闲内存比例、PSI some/full avg10，返回压力等级（NONE/LOW/MEDIUM/CRITICAL）。
 
-    规则（二者取较高等级）：
-    - 可用比例 <= critical_ratio 或 psi >= psi_critical -> CRITICAL
-    - 可用比例 <= medium_ratio   或 psi >= psi_medium   -> MEDIUM
-    - 可用比例 <= low_ratio      或 psi >= psi_low      -> LOW
+    规则（各项取较高等级）：
+    - 可用比例 <= critical_ratio 或 some >= psi_critical -> CRITICAL
+    - 可用比例 <= medium_ratio   或 some >= psi_medium   -> MEDIUM
+    - 可用比例 <= low_ratio      或 some >= psi_low      -> LOW
+    - full avg10 >= psi_full_critical -> CRITICAL（真实 lmkd 的 critical 通知依据
+      PSI complete stall，即所有非 idle 任务都被内存阻塞，比 some 更严重）
+    - full 处于 [psi_medium, psi_full_critical) 时至少 MEDIUM
     """
     if mem_total_kb <= 0:
         raise ValueError("mem_total_kb 必须 > 0")
@@ -50,6 +55,11 @@ def decide_kill_level(
     elif psi_some_avg10 >= psi_low:
         level = max(level, LOW)
 
+    if psi_full_avg10 >= psi_full_critical:
+        level = max(level, CRITICAL)
+    elif psi_full_avg10 >= psi_medium:
+        level = max(level, MEDIUM)
+
     return level
 
 
@@ -58,12 +68,14 @@ def select_victim(
 ) -> Optional[Dict]:
     """从进程列表中选一个被杀进程。
 
-    processes 元素至少包含 "oom_score_adj"，可选 "rss_kb"、"pid"、"name"。
+    processes 元素必须包含 "oom_score_adj"，可选 "rss_kb"、"pid"、"name"。
+    - 缺少 "oom_score_adj" 的条目视为数据不完整直接跳过（不再默认当成 0）；
     - 过滤掉 oom_score_adj < 0 的进程（系统关键进程，视为不可杀）；
     - 优先选 oom_score_adj 最大的；
-    - kill_heaviest=True 时同分选 rss_kb 最大的；否则同分选 pid 最小的（确定性）。
+    - kill_heaviest=True 时同分选 rss_kb 最大的，rss_kb 也相同再取 pid 最大的；
+    - kill_heaviest=False 时同分选 pid 最小的（确定性；无 pid 按 0 处理）。
     """
-    candidates = [p for p in processes if p.get("oom_score_adj", 0) >= 0]
+    candidates = [p for p in processes if p.get("oom_score_adj") is not None and p["oom_score_adj"] >= 0]
     if not candidates:
         return None
     if kill_heaviest:

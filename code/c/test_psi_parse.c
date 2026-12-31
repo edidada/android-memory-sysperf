@@ -54,6 +54,35 @@ int main(void) {
     check(bad.some.present == 0 && bad.full.present == 0,
           "非法文本后 present 应为 0", __LINE__);
 
+    /* 空指针保护 */
+    check(parse_psi_text(sample, NULL) == 0, "out 为 NULL 应返回 0", __LINE__);
+    psi_snapshot_t null_out;
+    memset(&null_out, 0, sizeof(null_out));
+    check(parse_psi_text(NULL, &null_out) == 0, "text 为 NULL 应返回 0", __LINE__);
+    check(null_out.some.present == 0 && null_out.full.present == 0,
+          "text 为 NULL 时不应写入脏数据", __LINE__);
+
+    /* 调用方不预先 memset 时，函数内部自动清零并覆盖 */
+    psi_snapshot_t dirty;
+    memset(&dirty, 0xFF, sizeof(dirty));
+    count = parse_psi_text("some avg10=1.0 avg60=0.0 avg300=0.0 total=5", &dirty);
+    check(count == 1, "脏缓冲区应解析出 1 行", __LINE__);
+    check(dirty.some.present == 1, "some 应被重新置 1", __LINE__);
+    check(dirty.full.present == 0 && nearly_equal(dirty.full.avg10, 0.0),
+          "未出现的 full 行应被自动清零", __LINE__);
+
+    /* 数字后粘连垃圾字符必须整行拒绝 */
+    psi_snapshot_t junk;
+    count = parse_psi_text("some avg10=1.0 avg60=0.0 avg300=0.0 total=100abc\n", &junk);
+    check(count == 0, "total=100abc 应被拒绝", __LINE__);
+    check(junk.some.present == 0, "被拒绝行的 present 应为 0", __LINE__);
+    count = parse_psi_text("some avg10=1.0xyz avg60=0.0 avg300=0.0 total=100\n", &junk);
+    check(count == 0, "avg10 粘连后缀应被拒绝", __LINE__);
+
+    /* 尾部空白与 CRLF 属于合法行 */
+    count = parse_psi_text("some avg10=2.0 avg60=1.0 avg300=0.5 total=77   \r\n", &junk);
+    check(count == 1 && junk.some.total_us == 77ULL, "尾部空白/CRLF 应可解析", __LINE__);
+
     if (failures == 0) {
         printf("ALL C PSI TESTS PASSED (%d checks)\n", checks);
         return 0;
