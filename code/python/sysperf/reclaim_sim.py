@@ -27,6 +27,14 @@
   进程累计 `swapped_kb`；`pgscan/pgsteal` 由仿真按回收动作累计），候选取全部存活进程的
   oom_score_adj（阈值由 `LmkdConfig` 的 `medium_adj/critical_adj` 按等级决定），**一次 poll
   最多杀一个进程**（`KillEvent.reason="lmkd_<level>"`），杀后 `psi.relieve()`。
+  运行时内存输入（见 knowledge/12 第 7.5 节）：
+  - `MemorySample.mem_total_kb = SimConfig.mem_total_kb`；
+  - `MemorySample.mem_available_kb = min(mem_total_kb, free_kb + Σ cached/frozen 存活进程剩余 file_kb)`
+    （教学近似 MemAvailable：空闲 + 可立即回收的文件页，不含 active 进程文件页、不含可换出匿名页）；
+    供 `use_minfree_levels` 比例定级与 `lowmem_min_oom_score` 内存极低兜底使用；
+  - `MemorySample.direct_reclaim_ms` = 连续 direct_reclaim 步的累计卡顿时长：每步 action 为
+    direct_reclaim 时加 `SimConfig.direct_reclaim_step_ms`（默认 0.0 = 不模拟），任一非 direct 步清零；
+    供 `direct_reclaim_threshold_ms` 判定“卡死”使用。
 
 模型假设（与现实的差距见 knowledge/12 第 8 节）：
 - 只模拟"内存分配导致空闲下降"这一条主线，不模拟释放、kswapd 异步延迟、swap 回读 refault；
@@ -40,6 +48,9 @@
   PSI 等级输入来自 `psi`（不开 `psi` 时压力恒为 0 → `no_pressure`），不再用
   `decide_kill_level` 的空闲比例口径，也不再读 `reclaim_adj_threshold`；vmstat 的
   `pgscan/pgsteal` 是按回收动作构造的教学近似（direct 步 scan = steal + alloc_kb）；
+- 策略模式的 MemAvailable 只算 free + cached/frozen 剩余文件页，未计可换出匿名页与 active
+  文件页；`direct_reclaim_ms` 是 `direct_reclaim_step_ms × 连续 direct 步数` 的近似，不是内核计时；
+  `lowmem` 兜底不看等级（无 PSI 时等级 NONE 也会杀），`KillEvent.reason` 仍沿用 `lmkd_<level>`；
 - 所有默认值（水位、zram 上限、压缩比、冷却时间、PSI 增益/衰减）都是教学默认值，不是任何真机标定值。
 """
 from __future__ import annotations
@@ -100,7 +111,10 @@ class SimConfig:
       `swap_total_kb - Σ存活进程 swapped_kb` 计算，只用于策略模式的 swap 余量门槛；
     - psi_backpressure：`PsiBackpressureConfig`；设置后启用 **PSI 反压回收**（要求同时启用
       `psi`，否则构造时报 ValueError）：每步 observe 后 some/full 达到阈值即提前把空闲垫高到
-      `low_watermark_kb + target_margin_kb`；None（默认）= 不启用，行为与旧版完全一致。
+      `low_watermark_kb + target_margin_kb`；None（默认）= 不启用，行为与旧版完全一致；
+    - direct_reclaim_step_ms：策略模式下每个连续 direct_reclaim 步计入
+      `MemorySample.direct_reclaim_ms` 的毫秒数（0.0 = 不模拟 direct reclaim 卡顿时长，
+      `direct_reclaim_stuck` 恒 False；> 0 时连续 direct 步累加、任一非 direct 步清零）。
     """
 
     mem_total_kb: int = 8 * 1024 * 1024
@@ -116,6 +130,7 @@ class SimConfig:
     lmkd: LmkdConfig | None = None
     swap_total_kb: int = 0
     psi_backpressure: PsiBackpressureConfig | None = None
+    direct_reclaim_step_ms: float = 0.0
 
 
 @dataclass
@@ -165,6 +180,10 @@ class StepResult:
     backpressure: bool = False  # 本步是否触发 PSI 反压提前回收（some/full 达阈值且免费 < 目标水位）
     backpressure_file_kb: int = 0  # 反压额外回收的 cached/frozen 文件页 kB
     backpressure_swapped_kb: int = 0  # 反压额外换出的原始匿名页 kB
+    mem_available_kb: int = 0  # 策略模式传给 decide 的 MemAvailable 近似（非策略模式恒为 0）
+    direct_reclaim_ms: float = 0.0  # 本步结束时连续 direct_reclaim 卡顿时长累计（按 direct_reclaim_step_ms）
+    lowmem: bool = False  # 策略模式本轮是否命中 lowmem 兜底（非策略模式恒 False）
+    direct_reclaim_stuck: bool = False  # 策略模式本轮是否判定卡在 direct reclaim（非策略模式恒 False）
 
 
 def _validate_config(config: SimConfig) -> None:
@@ -186,6 +205,8 @@ def _validate_config(config: SimConfig) -> None:
         raise ValueError("psi_kill_level 必须是 LOW / MEDIUM / CRITICAL 之一")
     if config.swap_total_kb < 0:
         raise ValueError("swap_total_kb 不能为负")
+    if config.direct_reclaim_step_ms < 0:
+        raise ValueError("direct_reclaim_step_ms 不能为负")
     if config.psi_backpressure is not None:
         if config.psi is None:
             raise ValueError("psi_backpressure 需要同时启用 psi（some/full 输入来自 PsiDynamics）")
@@ -229,6 +250,8 @@ class MemorySimulator:
         # 策略模式用的 /proc/vmstat 近似累计计数与决策统计
         self.pgscan = 0
         self.pgsteal = 0
+        # 连续 direct_reclaim 步的累计卡顿时长（按 SimConfig.direct_reclaim_step_ms 累加，非 direct 步清零）
+        self.direct_reclaim_ms = 0.0
         self.lmkd_kills = 0
         self.lmkd_reason_counts: dict[str, int] = {}
         self.lmkd_peak_level = NONE
@@ -358,6 +381,13 @@ class MemorySimulator:
         """当前被换出到 zram 的原始匿名页总量（被杀进程的换出页随进程释放）。"""
         return sum(p.swapped_kb for p in self.processes if not p.killed)
 
+    def _mem_available_kb(self) -> int:
+        """教学近似 MemAvailable = 空闲 + cached/frozen 存活进程剩余文件页（不含 active、不含可换出匿名页）。"""
+        reclaimable_file_kb = sum(
+            p.file_kb for p in self.processes if not p.killed and p.state in RECLAIMABLE_STATES
+        )
+        return min(self.config.mem_total_kb, self.free_kb + reclaimable_file_kb)
+
     def _update_vmstat(
         self, action: str, reclaimed_file_kb: int, swapped_kb: int, alloc_kb: int
     ) -> None:
@@ -434,13 +464,24 @@ class MemorySimulator:
 
         # vmstat 近似累计（策略模式读，非策略模式只记账不影响行为）
         self._update_vmstat(action, reclaimed_file_kb, swapped_kb, alloc_kb)
+        # 连续 direct reclaim 卡顿时长（策略模式传给 MemorySample.direct_reclaim_ms）
+        if action == DIRECT_RECLAIM:
+            self.direct_reclaim_ms = round(
+                self.direct_reclaim_ms + cfg.direct_reclaim_step_ms, 3
+            )
+        else:
+            self.direct_reclaim_ms = 0.0
 
         kills: list[KillEvent] = []
         blocked_reason: str | None = None
+        mem_available_kb = 0
+        lowmem = False
+        direct_reclaim_stuck = False
 
         if self.strategy is not None:
             # ---- LMKD 策略模式：LmkdStrategy 一次 poll 最多杀一个进程 ----
             swap_free_kb = max(0, cfg.swap_total_kb - self._swap_used_kb())
+            mem_available_kb = self._mem_available_kb()
             sample = MemorySample(
                 now_ms=ts_ms,
                 psi_some_avg10=psi_some,
@@ -449,6 +490,9 @@ class MemorySimulator:
                 swap_free_kb=swap_free_kb,
                 pgscan=self.pgscan,
                 pgsteal=self.pgsteal,
+                mem_available_kb=mem_available_kb,
+                mem_total_kb=cfg.mem_total_kb,
+                direct_reclaim_ms=self.direct_reclaim_ms,
             )
             candidates = [
                 {
@@ -464,6 +508,8 @@ class MemorySimulator:
             self._record_decision(decision)
             psi_level = decision.level
             psi_triggered = decision.level >= cfg.psi_kill_level
+            lowmem = decision.lowmem
+            direct_reclaim_stuck = decision.direct_reclaim_stuck
             if decision.kill_allowed and decision.victim is not None:
                 victim = self._find_alive(int(decision.victim["pid"]))
                 if victim is not None:
@@ -542,6 +588,10 @@ class MemorySimulator:
             backpressure=backpressure,
             backpressure_file_kb=bp_file_kb,
             backpressure_swapped_kb=bp_swapped_kb,
+            mem_available_kb=mem_available_kb,
+            direct_reclaim_ms=self.direct_reclaim_ms,
+            lowmem=lowmem,
+            direct_reclaim_stuck=direct_reclaim_stuck,
         )
         self.history.append(result)
         return result
@@ -586,4 +636,11 @@ class MemorySimulator:
             "lmkd_kills": self.lmkd_kills,
             "lmkd_reason_counts": dict(self.lmkd_reason_counts),
             "lmkd_peak_level": LEVEL_NAMES[self.lmkd_peak_level],
+            "lmkd_lowmem_steps": sum(1 for r in results if r.lowmem),
+            "lmkd_direct_reclaim_stuck_steps": sum(1 for r in results if r.direct_reclaim_stuck),
+            "lmkd_min_available_kb": (
+                min((r.mem_available_kb for r in results), default=0)
+                if self.strategy is not None
+                else 0
+            ),
         }

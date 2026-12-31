@@ -88,7 +88,7 @@ lmkd 还会写出：`sys.lmk.minfree_levels`、`sys.lmk.reportkills`。
 - **不完整数据不默认可杀**：`select_victim` 遇到缺少 `oom_score_adj` 的条目直接跳过（修复前用 `p.get("oom_score_adj", 0)`，缺字段会被当成 0 分可杀进程，防御性差）；`oom_score_adj < 0` 仍视为系统关键进程不可杀；
 - **同分排序约定**：`kill_heaviest=True` 时 key 为 `(adj, rss_kb, pid)`（同分取更重、再同取大 pid）；`kill_heaviest=False` 时 key 为 `(adj, -pid)`（同分取小 pid，结果确定）。
 
-真实 lmkd 还会考虑：PSI monitor 的 `POLLPRI` 事件唤醒、`ro.lmk.swap_free_low_percentage`、thrashing/refault 比例、`ro.lmk.kill_timeout_ms` 冷却、`ro.lmk.upgrade_pressure` 升降级等（见上文属性表）。`lmkd.py` 本身没有覆盖这些；其中 PSI 等级滞回、swap 余量、thrashing（pgscan/pgsteal）与 kill_timeout 冷却已在 `code/python/sysperf/lmkd_policy.py`（`LmkdStrategy`）里做成了状态机模型，见 4.3 节——它同样是教学简化，面试时要主动说明边界。`LmkdStrategy` 也已接入 `reclaim_sim.py` 的策略模式（`SimConfig.lmkd` + `SimConfig.swap_total_kb`，一次 poll 最多杀一个进程、PSI 由 `SimConfig.psi` 提供），端到端走查与 what-if 见 `knowledge/12-end-to-end-reclaim-simulation.md` 第 7.3 节。
+真实 lmkd 还会考虑：PSI monitor 的 `POLLPRI` 事件唤醒、`ro.lmk.swap_free_low_percentage`、thrashing/refault 比例、`ro.lmk.kill_timeout_ms` 冷却、`ro.lmk.upgrade_pressure` 升降级等（见上文属性表）。`lmkd.py` 本身没有覆盖这些；其中 PSI 等级滞回、swap 余量、thrashing（pgscan/pgsteal）与 kill_timeout 冷却已在 `code/python/sysperf/lmkd_policy.py`（`LmkdStrategy`）里做成了状态机模型，见 4.3 节——它同样是教学简化，面试时要主动说明边界。`LmkdStrategy` 也已接入 `reclaim_sim.py` 的策略模式（`SimConfig.lmkd` + `SimConfig.swap_total_kb`，一次 poll 最多杀一个进程、PSI 由 `SimConfig.psi` 提供；`MemorySample` 的 `mem_available_kb / mem_total_kb / direct_reclaim_ms` 运行时输入也已由仿真传入，见第 7.5 节），端到端走查与 what-if 见 `knowledge/12-end-to-end-reclaim-simulation.md` 第 7.3、7.5 节。
 
 另：PSI 读数随时间怎么涨落（direct reclaim 推高 some、连续 direct 才推高 full、ok 步指数衰减、kill 后折扣释放）由 `code/python/sysperf/psi_dynamics.py` 的教学动态模型表达，并被 `reclaim_sim.py` 的 `SimConfig.psi` 开关接入杀进程判定；规则、走查与 what-if 见 `knowledge/12-end-to-end-reclaim-simulation.md` 第 7 节。同一模块里的 `PsiBackpressureConfig` / `PsiBackpressure` 给 `reclaim_sim.py` 提供 PSI 反压回收开关（`SimConfig.psi_backpressure`）：some/full 达阈值且空闲低于 `low + target_margin_kb` 时提前回收/换出，打断连续 direct 让 full 起不来，走查见第 7.4 节。
 
@@ -175,7 +175,7 @@ lmkd 是 C 实现，面试官常追问"你的解析代码遇到脏输入会怎�
 - `pressure_after_kill_min_score` 的保护周期只作用于紧邻一轮 poll（教学简化）；真实 lmkd 在 kill 后按 PSI monitor 重新评估、并结合 swap/thrashing 条件决定是否保持；
 - `swap_compression_ratio` 只折算“可换出原始数据量 = 剩余 swap × 压缩比”，不模拟 zram 实际占用 / 压缩后物理内存；
 - `direct_reclaim_threshold_ms` 只用于绕过 `reclaim_effective` 门槛，不会单独抬升等级或单独触发 kill；
-- `reclaim_sim.py` 的策略模式暂未传入 `mem_available_kb / mem_total_kb / direct_reclaim_ms` 三个新样本字段（保持既有仿真基线数字不变，见 `knowledge/12` 第 7.3 节）；
+- `reclaim_sim.py` 的策略模式已接入 `mem_available_kb / mem_total_kb / direct_reclaim_ms` 三个样本字段（`knowledge/12` 第 7.5 节）：`mem_available_kb = min(mem_total_kb, free + cached/frozen 剩余 file_kb)`（不含 active 文件页与可换出匿名页）、`direct_reclaim_ms` 按 `SimConfig.direct_reclaim_step_ms` 随连续 direct 步累加 / 非 direct 步清零（默认 0 = 不模拟），均为教学近似；
 - lmkd README 的 18 个 `ro.lmk.*` 属性现已全部建模，4.4 的 `UNMAPPED_PROPERTIES` 为空表（结构保留，供将来登记新属性）。
 
 ### 4.4 `ro.lmk.*` 属性解析、校验与 A/B diff（`code/python/sysperf/lmkd_props.py`）
@@ -333,7 +333,7 @@ lmkd 是 C 实现，面试官常追问"你的解析代码遇到脏输入会怎�
 - `pressure_after_kill_min_score` 只保护紧邻一轮 poll，真实 lmkd 会持续评估直到压力回落；
 - `swap_compression_ratio` 不模拟 zram 实际占用与压缩后物理内存，只把“剩余 swap × 压缩比”当作可换出原始数据量（ratio=0 按 README 语义取全量 `swap_total_kb`）；
 - `direct_reclaim_threshold_ms` 在模型里只绕过 `reclaim_effective`，不会改等级；真实 lmkd 把它作为“回收已卡死”的独立信号参与 kill 判定；
-- `reclaim_sim.py` 策略模式暂不传 `mem_available_kb / mem_total_kb / direct_reclaim_ms`，端到端仿真里 `lowmem` 与 `direct_reclaim_stuck` 恒为 False（保持既有基线数字）。
+- `reclaim_sim.py` 策略模式已接入 `mem_available_kb / mem_total_kb / direct_reclaim_ms`（`knowledge/12` 第 7.5 节）：仿真里 `lowmem` 只在回收资源耗尽、可用内存被打到 ≤ 2% 总内存时触发；`direct_reclaim_stuck` 需要 `SimConfig.direct_reclaim_step_ms > 0`（连续 direct 步累计，默认 0 时恒 False）。
 
 #### 面试题与自查（补充）
 

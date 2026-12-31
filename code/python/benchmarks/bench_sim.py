@@ -7,6 +7,12 @@
 - sim_victim_scan：2000 进程全为 active 时，每步判定 no_victim 的全量扫描开销
 - sim_lmkd_strategy_cycle：同一 200 进程 × 200 步回放，开启 `SimConfig.lmkd`（LmkdStrategy）
   + `SimConfig.psi` 策略模式，重复 10 轮（每步一次 decide + 候选构造 + 策略状态机）
+- sim_lmkd_pressure_cycle：策略模式高压力回放（200 进程 cached、zram 打满后连续 direct reclaim，
+  PSI full 一步到 80 → CRITICAL 并按 kill_timeout 每步杀一个），重复 10 轮，
+  覆盖策略模式 kill 路径 + `_kill` + `_mem_available_kb` + `direct_reclaim_step_ms` 累计
+- sim_lmkd_lowmem_cycle：策略模式 lowmem 兜底回放（总内存 100000 kB、空闲 1000 ≤ 2%、每步
+  alloc 1000 → 回收资源耗尽 → available=0 → `lowmem_min_oom_score` 兜底每步杀一个），
+  300 轮 × 100 步（每轮 100 个进程全被杀光）
 
 用法（在 code/python 目录下）:
     python benchmarks/bench_sim.py
@@ -29,6 +35,8 @@ OK_STEPS_BUDGET_MS = 800.0       # 2000 进程 / 20000 步 OK 路径
 RECLAIM_CYCLE_BUDGET_MS = 1500.0  # 200 进程 × 200 步 × 30 轮回放
 VICTIM_SCAN_BUDGET_MS = 1500.0   # 2000 进程 × 1000 步 no_victim 全量扫描
 STRATEGY_CYCLE_BUDGET_MS = 2000.0  # 200 进程 × 200 步 × 10 轮 LmkdStrategy 策略模式回放
+PRESSURE_CYCLE_BUDGET_MS = 2500.0  # 200 进程 × 200 步 × 10 轮策略模式高压力回放（CRITICAL kill 路径）
+LOWMEM_CYCLE_BUDGET_MS = 2000.0  # 100 进程 × 100 步 × 300 轮策略模式 lowmem 兜底回放
 
 failures: list[str] = []
 
@@ -221,11 +229,118 @@ def bench_lmkd_strategy_cycle() -> None:
     check_budget("sim_lmkd_strategy_cycle", elapsed, STRATEGY_CYCLE_BUDGET_MS, detail)
 
 
+def bench_lmkd_pressure_cycle() -> None:
+    """策略模式高压力场景：zram 打满后连续 direct，PSI full 一步到 80 → CRITICAL → 每步杀一个。"""
+    template = [
+        SimProcess(f"com.example.bg{i}", i, 900, anon_kb=50_000, file_kb=0, state=CACHED)
+        for i in range(200)
+    ]
+    cfg = SimConfig(
+        mem_total_kb=4_000_000,
+        low_watermark_kb=500_000,
+        min_watermark_kb=300_000,
+        zram_limit_kb=2_000_000,
+        compress_ratio=2.0,
+        kill_timeout_ms=1_000,
+        psi=PsiDynamicsConfig(
+            some_gain_direct=10.0,
+            full_gain_direct=80.0,
+            full_after_consecutive_direct=1,
+            relief_factor=0.9,
+        ),
+        lmkd=LmkdConfig(kill_timeout_ms=1_000, lowmem_min_oom_score=1001),
+        swap_total_kb=0,
+    )
+    rounds = 10
+    steps = [(i * 1_000, 100_000) for i in range(200)]
+
+    start = time.perf_counter()
+    first_summary = None
+    for r in range(rounds):
+        procs = [
+            SimProcess(p.name, p.pid, p.oom_score_adj, p.anon_kb, p.file_kb, p.state)
+            for p in template
+        ]
+        sim = MemorySimulator(cfg, procs, free_kb=800_000)
+        if r == 0:
+            assert sim.free_kb == 800_000, f"unexpected initial free {sim.free_kb}"
+            assert sim.strategy is not None
+        summary = sim.run(steps)
+        assert summary["lmkd_mode"] is True
+        assert summary["steps"] == len(steps), summary["steps"]
+        # 策略模式每步恰好一次 decide()：所有 reason 计数之和 == 步数
+        assert sum(summary["lmkd_reason_counts"].values()) == len(steps), summary["lmkd_reason_counts"]
+        assert summary["lmkd_kills"] > 0, "高压力场景应触发策略模式 kill"
+        assert summary["lmkd_peak_level"] == "critical", summary["lmkd_peak_level"]
+        if first_summary is None:
+            first_summary = summary
+        else:
+            assert summary == first_summary, "pressure replay is not deterministic"
+    elapsed = (time.perf_counter() - start) * 1000.0
+
+    detail = (
+        f"200 procs × 200 steps × {rounds} rounds, avg {elapsed / rounds:.3f} ms/round "
+        f"(ok={first_summary['ok_steps']} kswapd={first_summary['kswapd_steps']} "
+        f"direct={first_summary['direct_reclaim_steps']} lmkd_kills={first_summary['lmkd_kills']} "
+        f"peak={first_summary['lmkd_peak_level']} reasons={first_summary['lmkd_reason_counts']})"
+    )
+    check_budget("sim_lmkd_pressure_cycle", elapsed, PRESSURE_CYCLE_BUDGET_MS, detail)
+
+
+def bench_lmkd_lowmem_cycle() -> None:
+    """策略模式 lowmem 兜底：总内存 100000 kB（2% = 2000）、空闲 1000 → 每步 alloc 1000 打空 → 每步杀一个。"""
+    template = [
+        SimProcess(f"com.example.bg{i}", i, 900, anon_kb=1_000, file_kb=0, state=CACHED)
+        for i in range(100)
+    ]
+    cfg = SimConfig(
+        mem_total_kb=100_000,
+        low_watermark_kb=500,
+        min_watermark_kb=300,
+        zram_limit_kb=0,
+        compress_ratio=2.0,
+        kill_timeout_ms=0,
+        lmkd=LmkdConfig(kill_timeout_ms=0),
+    )
+    rounds = 300
+    steps = [(i * 1_000, 1_000) for i in range(100)]
+
+    start = time.perf_counter()
+    first_summary = None
+    for r in range(rounds):
+        procs = [
+            SimProcess(p.name, p.pid, p.oom_score_adj, p.anon_kb, p.file_kb, p.state)
+            for p in template
+        ]
+        sim = MemorySimulator(cfg, procs, free_kb=1_000)
+        summary = sim.run(steps)
+        assert summary["lmkd_mode"] is True
+        assert summary["lmkd_lowmem_steps"] == len(steps), summary["lmkd_lowmem_steps"]
+        assert summary["lmkd_kills"] == len(steps), summary["lmkd_kills"]
+        assert summary["lmkd_reason_counts"] == {"killed": len(steps)}, summary["lmkd_reason_counts"]
+        assert summary["lmkd_min_available_kb"] == 0, summary["lmkd_min_available_kb"]
+        assert summary["kills"] == len(steps) and summary["alive"] == 0
+        if first_summary is None:
+            first_summary = summary
+        else:
+            assert summary == first_summary, "lowmem replay is not deterministic"
+    elapsed = (time.perf_counter() - start) * 1000.0
+
+    detail = (
+        f"100 procs × 100 steps × {rounds} rounds, avg {elapsed / rounds:.3f} ms/round "
+        f"(lmkd_kills={first_summary['lmkd_kills']} lowmem_steps={first_summary['lmkd_lowmem_steps']} "
+        f"min_available_kb={first_summary['lmkd_min_available_kb']})"
+    )
+    check_budget("sim_lmkd_lowmem_cycle", elapsed, LOWMEM_CYCLE_BUDGET_MS, detail)
+
+
 def main() -> int:
     bench_ok_steps()
     bench_reclaim_cycle()
     bench_victim_scan()
     bench_lmkd_strategy_cycle()
+    bench_lmkd_pressure_cycle()
+    bench_lmkd_lowmem_cycle()
     if failures:
         print("BENCH SIM FAILED: " + "; ".join(failures))
         return 1

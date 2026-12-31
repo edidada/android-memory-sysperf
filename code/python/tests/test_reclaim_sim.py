@@ -240,6 +240,9 @@ def test_run_replays_allocation_sequence_and_summarises():
         "lmkd_kills": 0,
         "lmkd_reason_counts": {},
         "lmkd_peak_level": "none",
+        "lmkd_lowmem_steps": 0,
+        "lmkd_direct_reclaim_stuck_steps": 0,
+        "lmkd_min_available_kb": 0,
     }
     assert len(sim.history) == 3
     assert sim.history[2].action == DIRECT_RECLAIM

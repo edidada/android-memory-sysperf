@@ -200,6 +200,7 @@ PSI 连续两步 CRITICAL，第一次在 ts=100 杀 `v1` 后压力打折到 32/1
 | `SimConfig.psi=PsiDynamicsConfig(...)` | 策略模式的 PSI avg10 输入；**不开 `psi` 时压力恒为 0 → 等级 NONE → `no_pressure`**。等级只看 PSI stall（不再用 `decide_kill_level` 的空闲比例口径） |
 | `SimConfig.swap_total_kb` | 设备 swap 总量；`swap_free_kb = max(0, swap_total_kb − Σ存活进程 swapped_kb)`；0 = 无 swap（不紧张） |
 | `SimConfig.psi_kill_level` | 仅用于 `StepResult.psi_triggered = decision.level >= psi_kill_level` 的展示，不改变策略决策 |
+| `SimConfig.direct_reclaim_step_ms` | 策略模式运行时输入（7.5 节）：每个连续 direct_reclaim 步计入 `MemorySample.direct_reclaim_ms` 的毫秒数（默认 0.0 = 不模拟卡顿时长） |
 
 每步顺序（策略模式）：
 
@@ -208,8 +209,10 @@ PSI 连续两步 CRITICAL，第一次在 ts=100 杀 `v1` 后压力打折到 32/1
 3. 累计 vmstat 近似计数（供下一轮 thrashing 计算）：`steal = 本轮文件页回收 + 换出原始页`；
    kswapd 步 `scan = steal`（不产生抖动），**direct_reclaim 步 `scan = steal + alloc_kb`**
    （同步回收还要为本次分配扫描那些没回收掉的页）；`pgscan += scan`、`pgsteal += steal`；
-4. 构造 `MemorySample(now_ms, psi_some_avg10, psi_full_avg10, swap_total_kb, swap_free_kb, pgscan, pgsteal)`
-   与候选列表（**全部存活进程**的 `pid/name/oom_score_adj/rss_kb=anon+file`，不做 adj 预过滤）；
+4. 构造 `MemorySample(now_ms, psi_some_avg10, psi_full_avg10, swap_total_kb, swap_free_kb, pgscan, pgsteal, mem_available_kb, mem_total_kb, direct_reclaim_ms)`
+   与候选列表（**全部存活进程**的 `pid/name/oom_score_adj/rss_kb=anon+file`，不做 adj 预过滤）；后三个运行时
+   内存输入的口径见第 7.5 节（`mem_available_kb ≈ free + cached/frozen 剩余文件页`，
+   `direct_reclaim_ms` = 连续 direct 步累计时长，`mem_total_kb = SimConfig.mem_total_kb`）；
 5. `decision = strategy.decide(sample, candidates)`：**一次 poll（= 一步）最多杀一个进程**；
    - `killed` → 杀该 victim，`KillEvent.reason="lmkd_<level>"`（`lmkd_medium` / `lmkd_critical`），
      随后 `psi.relieve()`（与旧路径一致）；
@@ -349,6 +352,137 @@ some 到 12 就额外换出 2000 把空闲垫到 3600，下一步分配后仍在
 | zram 上限调小或压缩比调低 | 反压补不到目标（`backpressure=True` 但 `backpressure_*_kb` 很小）→ 压力继续累积到杀进程 | zram 不足时提前回收兜不住 |
 | 全是 active 进程 | 反压只置标志、回收 0 kB，压力照旧 | 没有 cached 可回收时只能靠 lmkd |
 
+### 7.5 策略模式接入运行时内存输入：MemAvailable、lowmem 兜底与 direct reclaim 卡顿
+
+第 7.3 节最初的策略模式只把 PSI、swap 余量与 `pgscan/pgsteal` 传进 `LmkdStrategy.decide`，`MemorySample`
+里后来为 `knowledge/02` 4.5 节 6 个属性新增的 `mem_available_kb / mem_total_kb / direct_reclaim_ms`
+一直是默认 0——于是 **`use_minfree_levels` 会因 `mem_total_kb == 0` 抛 `ValueError`，`lowmem` 与
+`direct_reclaim_stuck` 在仿真里恒为 False（静默失效）**。本节把这三个输入接入 `reclaim_sim`：
+
+| `MemorySample` 字段 | 仿真口径（`reclaim_sim.py`） |
+| --- | --- |
+| `mem_total_kb` | `SimConfig.mem_total_kb` |
+| `mem_available_kb` | `min(mem_total_kb, free_kb + Σ cached/frozen 存活进程剩余 file_kb)`——教学近似 MemAvailable：**空闲 + 可立即回收的文件页**；不含 active 进程的文件页，也不含可换出匿名页（`_mem_available_kb()`） |
+| `direct_reclaim_ms` | 连续 direct_reclaim 步的累计卡顿时长：每步 `action == direct_reclaim` 时 `+= SimConfig.direct_reclaim_step_ms`（`round(…, 3)`），**任一非 direct 步（ok / kswapd）清零**；默认 `0.0` = 不模拟 → `direct_reclaim_stuck` 恒 False |
+
+配套改动与约定：
+
+1. `SimConfig.direct_reclaim_step_ms: float = 0.0`，校验 `>= 0`；`MemorySimulator.direct_reclaim_ms` 为当前累计值；
+2. 计算时机：在本步回收（文件页、zram 换出、反压回收）之后、`strategy.decide()` 之前——所以 `mem_available_kb`
+   是**回收之后**的可用内存，已回收的文件页 / 已换出的匿名页不会重复计入；
+3. `StepResult` 追加 4 个诊断字段：`mem_available_kb`（非策略模式恒 0）、`direct_reclaim_ms`、
+   `lowmem`、`direct_reclaim_stuck`（后两个非策略模式恒 False）；
+4. `summary()` 追加 3 个字段：`lmkd_lowmem_steps`（`lowmem=True` 的步数）、
+   `lmkd_direct_reclaim_stuck_steps`（`direct_reclaim_stuck=True` 的步数）、`lmkd_min_available_kb`
+   （策略模式各步 `mem_available_kb` 的最小值；无步 / 非策略模式为 0）；
+5. 向后兼容：默认 `direct_reclaim_step_ms = 0.0` 时 `direct_reclaim_stuck` 恒 False；`lowmem` 只有
+   `available ≤ 2% × mem_total_kb` 才触发，既有策略用例的 free 都远高于 2% → 既有 246 例与既有基准数字不变
+   （`test_reclaim_sim.py` 的精确 summary 断言只补了 3 个零值字段）；
+6. `lowmem` 兜底优先于等级分支：**不看 PSI 等级**（未开 `psi`、等级 `NONE` 时也照杀），
+   `KillEvent.reason` 仍沿用 `f"lmkd_{decision.level_name}"` → 无 PSI 时是 `lmkd_none`。
+
+**走查 A：`direct_reclaim_ms` 连续 direct 步累加、回到 OK 清零（NONE 等级不杀）**
+
+配置：总内存 10000 kB、low=1400、min=1000、zram 上限 100000 kB（压缩比 2.0，每步能换出 1200 kB 原始页补回 low）、
+`LmkdConfig(direct_reclaim_threshold_ms=60, lowmem_min_oom_score=1001)`、`direct_reclaim_step_ms=30.0`；
+`victim`（pid 200，adj 900，cached，anon 20000），初始空闲 1400 kB，**未启用 psi**：
+
+| 步 | ts | alloc | free（alloc 后 → 回收后） | action | 回收 | decide | `direct_reclaim_ms` / `stuck` |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | 0 | 600 | 800 → 1400 | direct | 换出 1200（成本 600） | NONE → `no_pressure` | 30.0 / False |
+| 2 | 1000 | 600 | 800 → 1400 | direct | 换出 1200（成本 600） | NONE → `no_pressure` | 60.0 / **True**（但 NONE 不杀） |
+| 3 | 2000 | 0 | 1400 | ok | 无 | NONE → `no_pressure` | **0.0**（清零）/ False |
+| 4 | 3000 | 600 | 800 → 1400 | direct | 换出 1200 | NONE → `no_pressure` | 30.0 / False |
+
+`summary()`：`lmkd_reason_counts={"no_pressure": 4}`、`lmkd_direct_reclaim_stuck_steps=1`、`lmkd_kills=0`、
+`lmkd_min_available_kb=1400`（`test_direct_reclaim_ms_accumulates_and_resets_when_action_changes`）。
+注意 direct 步的 `pgscan = steal + alloc_kb` 会造出 50% 的 `thrashing_pct`（增量 scan 1800 / steal 1200），
+但 50 ≤ 阈值 100 不算抖动，且 NONE 等级先走 `no_pressure`，所以这里不杀。
+
+**走查 B：`direct_reclaim_stuck` 在仿真里放行 MEDIUM（无 thrashing）**
+
+配置：总内存 10000 kB、low=1400、min=1000、zram 上限 0（不能换出）；`psi`：`some_gain_direct=8`、
+`full_gain_direct=0`、`some_gain_kswapd=0`；`LmkdConfig(direct_reclaim_threshold_ms=60)`、
+`direct_reclaim_step_ms=30.0`；`victim`（pid 200，adj 900，cached，anon 1000），初始空闲 900 kB（`< min`）：
+
+| 步 | ts | alloc | some | 等级 | `direct_reclaim_ms` / `stuck` | 判定 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | 0 | 0 | 8.0 | MEDIUM（stall 80ms） | 30.0 / False | 首次 decide 无 vmstat 增量、无 swap → `reclaim_effective`（`blocked=reclaim_effective`，free 900 `< min`） |
+| 2 | 1000 | 0 | 16.0 | MEDIUM（stall 160ms） | 60.0 / **True** | alloc=0 → direct 步 `scan = steal + 0 = 0` → `thrashing_pct=0`；stuck 绕过 `reclaim_effective` → 杀 victim（freed 1000 → free 1900），`reason=lmkd_medium`，relieve 后 some 6.4 |
+
+`summary()`：`lmkd_kills=1`、`lmkd_reason_counts={"reclaim_effective": 1, "killed": 1}`、
+`lmkd_direct_reclaim_stuck_steps=1`、`lmkd_min_available_kb=900`、`blocked_steps=1`
+（`test_direct_reclaim_stuck_unlocks_medium_kill_without_thrashing`）。
+对照 `direct_reclaim_threshold_ms=0`（禁用）：卡顿时长仍累计（30 → 60），但 `stuck` 恒 False → 两轮都
+`reclaim_effective`、`lmkd_kills=0`（`test_direct_reclaim_threshold_zero_disables_stuck_gate`）。
+**要点**：若 direct 步带着 `alloc_kb > 0`，下一轮 `thrashing_pct` 会被抬高（见走查 A 的 50%），所以本走查用
+`alloc=0` 的连续 direct 步隔离“卡死”这一个门槛。
+
+**走查 C：`use_minfree_levels` 在仿真里按可用比例定级（LOW 需门槛 + `low_adj`；CRITICAL 杀 adj 0）**
+
+配置：总内存 10000 kB、low=800、min=500、zram 上限 0；`lmkd=LmkdConfig(use_minfree_levels=True, low_adj=900, lowmem_min_oom_score=1001)`，
+**未启用 psi**（some/full 恒 0 → 只看可用比例）；`swapper`（pid 100，adj 500，cached，anon 5000，`swapped_kb=950`）与
+`victim`（pid 200，adj 900，cached，anon 1000），`swap_total_kb=1000`，初始空闲 800 kB：
+
+| 步 | ts | alloc | free | action | available / 比例 | 等级 | 判定 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | 0 | 100 | 700 | kswapd | 700 / 7% | **LOW** | swap 余量 `1000−950=50` `< 10%` → `swap_low=True` 放行 → `min_adj=low_adj=900` → 杀 victim（`reason=lmkd_low`，freed 1000 → free 1700） |
+
+`summary()`：`lmkd_kills=1`、`lmkd_reason_counts={"killed": 1}`、`lmkd_min_available_kb=700`、`lmkd_peak_level="low"`。
+同一场景把 `low_adj` 换回默认 1001（禁用）：LOW 下没有进程够格 → `no_victim`（`reason_counts={"no_victim": 1}`），
+victim 保住（`test_minfree_mode_low_level_needs_swap_low_gate_and_uses_low_adj`）。
+
+再换一组：`active`（pid 300，adj 0，anon 1000）单独一个、初始空闲 300 kB、`lmkd=LmkdConfig(use_minfree_levels=True, lowmem_min_oom_score=1001)`，
+`step(150, 0)`：free 150 → `1.5% ≤ 2%` → **CRITICAL** → 跳过门槛、`min_adj=critical_adj=0` → 杀 adj 0 的 active
+（`reason=lmkd_critical`，free 1150，`lmkd_peak_level="critical"`，`psi_triggered=True`）。
+对照不开 `use_minfree_levels`：等级只看 PSI stall（未开 psi → NONE）→ `no_pressure`、不杀
+（`test_minfree_mode_critical_by_ratio_kills_adj_zero_when_lowmem_disabled`）。
+
+**走查 D：MemAvailable 口径 = free + cached/frozen 剩余文件页（active 不计）**
+
+总内存 10000 kB（2% = 200 kB）、low=100、min=50、zram 0、`lmkd=LmkdConfig()`（未开 psi），初始空闲 200 kB：
+
+| 进程 | `step(0, 0)` 的 `mem_available_kb` | `lowmem` | 结果 |
+| --- | --- | --- | --- |
+| cached（adj 900，file 1000，anon 0）+ active（adj 0，file 2000） | `200 + 1000 = 1200`（active 的 2000 不计） | False | `no_pressure`，不杀 |
+| cached（adj 900，anon 500，**file 0**）+ active（adj 0，file 2000） | `200 + 0 = 200`（恰 2%） | **True** | `min_adj=max(0, 701)=701` → 杀 cached（freed 500 → free 700，`reason=lmkd_none`，因为等级 NONE） |
+
+（`test_mem_available_counts_cached_file_pages_only_and_lowmem_kill`）
+
+**走查 E：回收资源耗尽后的 lowmem 兜底（A/B：701 → 杀、1001 → 退回 `reclaim_effective`）**
+
+配置：总内存 10000 kB、low=2500、min=2000、zram 上限 0；`victim`（pid 200，adj 900，cached，anon 1000），
+初始空闲 1500 kB，`step(1400, 0)` → free 100 `< min` → direct；无法换出/回收 → available 仍 100 ≤ 200（2%）：
+
+| 配置、进程 | `lowmem` | 等级（psi 默认：some 15 → MEDIUM） | 判定 | 结果 |
+| --- | --- | --- | --- | --- |
+| `LmkdConfig()`（默认 `lowmem_min_oom_score=701`）+ adj 900 | True | MEDIUM | lowmem 分支 → `min_adj=701` → 杀 victim（`reason=lmkd_medium`，relieve 后 some 6.0） | `lmkd_kills=1`、`lmkd_lowmem_steps=1`、`lmkd_min_available_kb=100` |
+| `LmkdConfig(lowmem_min_oom_score=1001)`（禁用）+ adj 900 | False | MEDIUM | 无门槛放行 → `reclaim_effective`（`blocked=reclaim_effective`） | `lmkd_kills=0`、`lmkd_reason_counts={"reclaim_effective": 1}` |
+| `LmkdConfig()` + adj 500 | True | MEDIUM | `min_adj=701`，没有 adj ≥ 701 的进程 → `no_victim`（`blocked=no_victim`） | `lmkd_kills=0`、`lmkd_reason_counts={"no_victim": 1}` |
+| `LmkdConfig()` + adj 900、**未启用 psi** | True | **NONE** | lowmem 兜底不看等级 → 杀 victim（`reason=lmkd_none`） | `lmkd_peak_level="none"`、`lmkd_kills=1` |
+
+（`test_lowmem_fallback_in_sim_when_reclaim_resources_exhausted` / `test_lowmem_disabled_keeps_reclaim_effective_in_sim` /
+`test_lowmem_no_victim_when_every_process_is_below_score` / `test_lowmem_without_psi_kills_even_when_level_is_none`）
+
+**策略模式运行时输入 what-if（`bench_sim` 新增两项压力基准也在覆盖这些路径）**
+
+| 改动 | 预期方向 | 真机对应 |
+| --- | --- | --- |
+| `direct_reclaim_step_ms` 调大（或阈值调小） | 连续 direct 步更早达到 `direct_reclaim_threshold_ms` → MEDIUM 下更早绕过 `reclaim_effective` 杀进程 | 系统卡在 direct reclaim 的容忍时长（`ro.lmk.direct_reclaim_threshold_ms`） |
+| `lowmem_min_oom_score` 调低（701 → 201） | 内存极低时能杀到 adj 更低的进程（可感知进程也会被杀）→ `no_victim` 变少 | `ro.lmk.lowmem_min_oom_score` |
+| `mem_total_kb` 调大 | 2% 阈值变大 → `lowmem` 更早触发（对同一 available） | 大内存机型上 2% 绝对值更大（`available ≤ 2% × total` 的模型口径） |
+| `use_minfree_levels=True` | 等级改由 `available/total` 比例 + PSI 定级，可到 LOW（需 `swap_low` / thrashing / stuck 之一放行），`low_adj` 决定 LOW 能杀谁 | `ro.lmk.use_minfree_levels` + `ro.lmk.low` |
+| `direct_reclaim_step_ms=0`（默认） | `direct_reclaim_stuck` 恒 False，行为退回 7.3 节 | 未接入 direct reclaim 时长观测的设备 |
+
+**本节与真实 lmkd 的差距（补充）**
+
+- `mem_available_kb` 只算 `free + cached/frozen 剩余文件页`，真实内核 `MemAvailable` 还会估算可换出的匿名页、
+  `SReclaimable` 等；仿真里 active 进程的文件页与可换出匿名页都不计入；
+- `direct_reclaim_ms` 是“连续 direct 步数 × `direct_reclaim_step_ms`”的近似，不是内核/PSI 的真实卡顿计时；
+- `lowmem` 兜底在仿真里与等级正交（未开 PSI 的 `NONE` 等级也会杀，`KillEvent.reason=lmkd_none`），
+  且 `min_adj` 取 `max(critical_adj, lowmem_min_oom_score)`（与 4.5 节、`LmkdStrategy` 一致）；
+- `use_minfree_levels` 仍复用 `lmkd.decide_kill_level` 的「比例 + PSI」口径（见 4.5 节差距），不是真的 minfree 数组。
+
 ## 8. 与真实内核 / LMKD 的差距
 
 1. **kswapd 是异步的**：模型里 kswapd 步把空闲补到 low 是"瞬时完成"，现实里回收速度跟不上
@@ -364,8 +498,10 @@ some 到 12 就额外换出 2000 把空闲垫到 3600，下一步分配后仍在
    模型只有 some/full 两个标量、每步固定增量 + 固定衰减系数，只能表达方向不能标定数值；
    真实 lmkd 的 `ro.lmk.upgrade_pressure / downgrade_pressure`、thrashing 限速、swap 余量、
    按等级 adj 阈值已由第 7.3 节策略模式（`LmkdStrategy`）覆盖，但策略模式的 vmstat 计数是教学
-   构造（direct 步 `scan = steal + alloc_kb`），尚未实现 `ro.lmk.pressure_after_kill_min_score`、
-   `workingset_refault` 单独建模、`ro.lmk.swap_compression_ratio`、`lowmem_min_oom_score`。
+   构造（direct 步 `scan = steal + alloc_kb`）；`ro.lmk.pressure_after_kill_min_score`、
+   `ro.lmk.swap_compression_ratio`、`ro.lmk.lowmem_min_oom_score`、`ro.lmk.use_minfree_levels`、
+   `ro.lmk.direct_reclaim_threshold_ms` 已在 `LmkdStrategy`（knowledge/02 4.5 节）与第 7.5 节的
+   仿真运行时输入里建模，`workingset_refault` 仍未单独建模。
 7. **PSI 反压回收也是简化**：模型只在 some/full 达固定阈值时按"low + 固定 margin"提前回收 cached/frozen 页，
    不算压缩 CPU 耗时、换出后的 refault（缺页读回）与写放大，也没有 per-cgroup PSI（`memory.pressure`）
    和 memcg 级回收；内核的 `watermark_boost` 是动态抬升水位，模型用固定 `target_margin_kb` 近似。
@@ -405,6 +541,19 @@ some 到 12 就额外换出 2000 把空闲垫到 3600，下一步分配后仍在
    把下一次分配挡在 low 以上，连续 direct 计数被打断、full 起不来。走查 B 里它不改变总换出量（7200），
    只把 some 峰值从 18 压到 4；走查 C 里它用多 2000 kB 换出换来 0 次杀进程。代价是 zram 占用、压缩 CPU
    与潜在 refault，所以阈值不能盲目调低。
+9. **为什么 `lowmem` / `direct_reclaim_stuck` 在策略模式仿真里曾经恒为 False？要怎么让它们可达？**
+   `MemorySample` 的 `mem_available_kb / mem_total_kb / direct_reclaim_ms` 默认 0，仿真只填了 PSI、swap、
+   pgscan/pgsteal → `available ≤ 2% total` 永远不成立、`direct_reclaim_ms ≥ 阈值` 也永远不成立。7.5 节接入后：
+   `mem_available_kb = min(mem_total_kb, free + cached/frozen 剩余 file_kb)`（回收之后算）→ 只有回收资源耗尽
+   （无文件页、zram 满/为 0）把可用内存打到 ≤ 2% 才触发 `lowmem`；`direct_reclaim_ms` 按
+   `SimConfig.direct_reclaim_step_ms` 在连续 direct 步累加、非 direct 步清零 → 可达 `direct_reclaim_stuck`。
+   默认 `direct_reclaim_step_ms=0` 时不模拟卡顿时长，保持旧基线数字不变。
+10. **为什么 `direct_reclaim_stuck` 的仿真走查要用 `alloc=0` 的 direct 步？**
+    模型里 direct 步的 vmstat 记 `scan = steal + alloc_kb`，只要 direct 步带了分配量，下一轮的
+    `thrashing_pct` 就会被抬高（如 50% 或 20000%），可能先被 thrashing 门槛放行，干扰“卡死”这一个变量的隔离；
+    `alloc=0` 时 `scan=steal`，thrashing 为 0，才能确认是 `direct_reclaim_stuck` 把 MEDIUM 的
+    `reclaim_effective` 绕过去的。真机上同理：区分“回收一直没效果（thrashing/refault 高）”与“回收卡住很久
+    （direct reclaim 卡顿）”，要看的是不同的指标。
 
 ## 10. 自查清单
 
@@ -421,3 +570,7 @@ some 到 12 就额外换出 2000 把空闲垫到 3600，下一步分配后仍在
 - [ ] 能说清 PSI 反压回收的触发条件（some/full 任一达阈值且 `free < low + target_margin_kb`）以及它为什么不杀进程
 - [ ] 能手算走查 B 的关键数字：无反压 `ok/kswapd = 1/9`、some 峰值 18；有反压 `ok/kswapd = 5/5`、some 峰值 4、`backpressure_steps=4`，而两者 `swapped_kb` 都是 7200
 - [ ] 能解释反压为什么能让 full 保持 0（打断连续 direct 计数）以及它的代价（更多换出 / zram 占用 / 压缩 CPU）
+- [ ] 能说清策略模式三个运行时输入的口径：`mem_available_kb = min(mem_total_kb, free + cached/frozen 剩余 file_kb)`（回收之后算、不含 active 文件页与可换出匿名页）、`mem_total_kb`、`direct_reclaim_ms` 连续 direct 步累加 / 非 direct 步清零
+- [ ] 能手算走查 A 的 `direct_reclaim_ms` 序列（30 → 60 → 0 → 30）并解释 NONE 等级下 stuck 不杀
+- [ ] 能手算走查 E：free 1500、alloc 1400 → available 100（1%）→ `lowmem=True` / `min_adj=701` 杀 adj 900；换成 `lowmem_min_oom_score=1001` 则退回 `reclaim_effective`
+- [ ] 能解释 `use_minfree_levels=True` 为什么在仿真里 7% 只能到 LOW、还需要 `swap_low`/thrashing/stuck 之一放行，以及 `low_adj=1001` 时为什么 `no_victim`
