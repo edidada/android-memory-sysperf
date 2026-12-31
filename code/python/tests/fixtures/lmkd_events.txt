@@ -1,0 +1,4 @@
+12-31 11:00:01.000  1234  1300 I am_kill : [0,1234,com.example.app,900,empty]
+12-31 11:00:02.000  1234  1300 I am_kill : [0,5678,950,empty]
+12-31 11:00:03.000   500   500 I lmkd    : Kill 'com.example.heavy' (3333), uid 10234, oom_adj 950 to free 51234kB
+12-31 11:00:04.000   500   500 I lmkd    : Kill 'com.example.new' (4444), uid 555, oom_score_adj 700 to free 2048kB

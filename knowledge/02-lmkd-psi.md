@@ -76,9 +76,9 @@ lmkd 还会写出：`sys.lmk.minfree_levels`、`sys.lmk.reportkills`。
 **日志格式**（不同版本略有差异，用真实日志校准）：
 
 - lmkd 主日志：`Kill 'com.example' (1234), uid 10123, oom_adj 950 to free 51234kB`
-- events 日志：`am_kill: [0,1234,950,empty]`（字段：user, pid, oom_score_adj, reason）
+- events 日志（现代 AOSP 为 5 元组）：`am_kill: [0,1234,com.example,950,empty]`（字段：user, pid, process name, oom_score_adj, reason）；旧版为 4 元组 `am_kill: [0,1234,950,empty]`（无进程名）
 
-本仓库 `scripts/parse_lmkd.py` 就是同时兼容这两种格式的解析脚本。
+本仓库 `scripts/parse_lmkd.py`（解析逻辑在 `code/python/sysperf/lmkd_log.py`）同时兼容以上格式，详见 `knowledge/11-dumpsys-meminfo-and-lmkd-log.md`。
 
 ## 5. PSI 读数的正确解读
 

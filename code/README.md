@@ -14,16 +14,18 @@
 | `python/sysperf/predictor.py` | Python | 滑动窗口应用预测（AI Runtime 预测最小原型） | `knowledge/08-ai-runtime-prediction.md` |
 | `python/sysperf/perfetto_config.py` | Python | 生成 perfetto 抓取配置草稿 | `knowledge/06-perfetto-trace.md` |
 | `python/sysperf/watermark.py` | Python | 解析 `/proc/zoneinfo`、计算 min/low/high 水位、判定 kswapd / direct reclaim | `knowledge/10-zone-watermark-and-reclaim.md` |
+| `python/sysperf/meminfo_diff.py` | Python | 解析 `dumpsys meminfo`（仅 `Total PSS by process` 段）并做两次快照增量对比 | `knowledge/11-dumpsys-meminfo-and-lmkd-log.md` |
+| `python/sysperf/lmkd_log.py` | Python | 解析 `am_kill`（4/5 元组）与 lmkd 主日志 kill 记录并聚合统计 | `knowledge/11-dumpsys-meminfo-and-lmkd-log.md` |
 | `c/psi_parse.c` + `c/psi_monitor.c` | C | 手写解析 `/proc/pressure/memory`（对齐 lmkd 用 C 实现的口味） | `knowledge/02-lmkd-psi.md` |
 | `java/OomAdjSimulator.java` | Java | AMS oom_adj 条件 → 分数 + LMKD victim 选择（教学模型） | `knowledge/01-ams-process-priority.md` |
 
 ## CI 怎么跑
 
 - Python：`cd code/python && python -m pytest -q tests`
-- Python 微基准（性能预算断言）：`cd code/python && python benchmarks/bench_watermark.py`（输出 `BENCH ...` 行，超预算即失败）
+- Python 微基准（性能预算断言）：`cd code/python && python benchmarks/bench_watermark.py && python benchmarks/bench_parsers.py`（输出 `BENCH ...` 行，超预算即失败）
 - C：`gcc -std=c11 -Wall -Wextra -Werror` 编译 `test_psi_parse.c` 与 `psi_monitor.c` 并运行
 - Java：`javac` 编译 `OomAdjSimulator.java`，`java OomAdjSimulator` 运行自测
-- Shell：`bash -n scripts/mem_snapshot.sh`
+- 采集脚本：`bash -n scripts/mem_snapshot.sh` + `python -m py_compile scripts/*.py` + 用 fixture 跑 `scripts/meminfo_diff.py`、`scripts/parse_lmkd.py`
 
 ## 提示
 

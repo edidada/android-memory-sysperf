@@ -26,7 +26,9 @@ jobs:
         run: python -m pytest -q tests
       - name: Run micro benchmarks (performance budgets)
         working-directory: code/python
-        run: python benchmarks/bench_watermark.py
+        run: |
+          python benchmarks/bench_watermark.py
+          python benchmarks/bench_parsers.py
 
   c-tests:
     name: C PSI 解析器 (gcc)
@@ -59,15 +61,25 @@ jobs:
           javac -encoding UTF-8 -Xlint:all -d /tmp/java-out code/java/OomAdjSimulator.java
           java -cp /tmp/java-out OomAdjSimulator
 
-  shell-check:
-    name: Shell 脚本语法检查
+  scripts-check:
+    name: 采集脚本检查 (bash -n + 解析脚本 CLI)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
       - name: bash -n
         run: |
           bash -n scripts/mem_snapshot.sh
           echo "scripts/mem_snapshot.sh 语法 OK"
+      - name: Byte-compile scripts
+        run: python -m py_compile scripts/meminfo_diff.py scripts/parse_lmkd.py
+      - name: Run meminfo_diff CLI on fixtures
+        run: python scripts/meminfo_diff.py code/python/tests/fixtures/dumpsys_meminfo_a.txt code/python/tests/fixtures/dumpsys_meminfo_b.txt --top 3
+      - name: Run parse_lmkd CLI on fixture
+        run: python scripts/parse_lmkd.py code/python/tests/fixtures/lmkd_events.txt
 
   docs-check:
     name: 文档结构检查
@@ -76,10 +88,16 @@ jobs:
       - uses: actions/checkout@v4
       - name: Check required files exist
         run: |
-          test -f README.md
-          test -f knowledge/00-from-app-to-system.md
-          test -f knowledge/09-interview-qa.md
-          test -f knowledge/10-zone-watermark-and-reclaim.md
-          test -f docs/01-jd-breakdown.md
-          test -f PROGRESS.md
+          for f in \
+            README.md PROGRESS.md \
+            docs/01-jd-breakdown.md docs/02-learning-roadmap.md docs/03-project-portfolio.md docs/04-tools-cheatsheet.md \
+            knowledge/00-from-app-to-system.md knowledge/01-ams-process-priority.md knowledge/02-lmkd-psi.md \
+            knowledge/03-kernel-mm-zram-swap.md knowledge/04-cgroup-v1-v2.md knowledge/05-freezer-cached-keepalive.md \
+            knowledge/06-perfetto-trace.md knowledge/07-android-14-16-memory-changes.md knowledge/08-ai-runtime-prediction.md \
+            knowledge/09-interview-qa.md knowledge/10-zone-watermark-and-reclaim.md knowledge/11-dumpsys-meminfo-and-lmkd-log.md \
+            labs/lab01-meminfo-lmkd/README.md labs/lab02-oom-adj-cgroup/README.md labs/lab03-psi-zram/README.md \
+            labs/lab04-frozen-cached-process/README.md labs/lab05-ai-runtime-predict/README.md \
+            tests-reports/report-20261231-1126.md; do
+            test -f "$f" || { echo "MISSING: $f"; exit 1; }
+          done
           echo "docs structure OK"

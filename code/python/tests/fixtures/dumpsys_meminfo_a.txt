@@ -1,0 +1,14 @@
+Applications Memory Usage (in Kilobytes):
+
+Total PSS by process:
+    120000 kB: com.example.app (pid 1234 / activities)
+     45000 kB: com.example.app:remote (pid 5678)
+     30000 kB: com.android.systemui (pid 901)
+
+Total PSS by OOM adjustment:
+    150000 kB: Foreground
+     75000 kB: Cached
+
+Total PSS by category:
+    180000 kB: Native
+     60000 kB: Dalvik
