@@ -45,7 +45,11 @@
   kill 之后的紧邻一轮 poll，不看那一轮实际释放了多少内存；
 - `swap_compression_ratio` 只折算“可换出的原始数据量 = 剩余逻辑 swap × 压缩比”（0 = 按 README
   语义假设配置的 swap 可全量利用），不模拟 zram 物理内存占用与压缩 CPU 开销；
-- 工作集 refault（`workingset_refault`）仍未单独建模。
+- 工作集 refault（`workingset_refault`）：`LmkdStrategy` 自身的 thrashing 仍用 `pgscan/pgsteal`
+  近似；真实 lmkd 的 workingset refault 窗口口径（`workingset_refault` 页数 / file cache 页数、
+  跨窗衰减、kill 后重设基线）由独立模块 `refault.py`（`WorkingsetThrashTracker`）建模，并已在
+  `reclaim_sim` 的 `SimConfig.refault` 里与仿真联跑（`summary()["refault_thrashing_pct"]`），
+  但尚未回接成 `LmkdStrategy` 的 thrashing 输入（见 knowledge/02 4.6 节、knowledge/12 7.6 节）。
 """
 from __future__ import annotations
 

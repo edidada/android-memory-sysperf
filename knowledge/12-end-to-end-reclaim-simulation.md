@@ -483,13 +483,91 @@ victim 保住（`test_minfree_mode_low_level_needs_swap_low_gate_and_uses_low_ad
   且 `min_adj` 取 `max(critical_adj, lowmem_min_oom_score)`（与 4.5 节、`LmkdStrategy` 一致）；
 - `use_minfree_levels` 仍复用 `lmkd.decide_kill_level` 的「比例 + PSI」口径（见 4.5 节差距），不是真的 minfree 数组。
 
+### 7.6 workingset refault 回读建模：被回收的文件页又被读回来
+
+第 7.4、7.5 节留下的差距里有一条：模型只把文件页"回收掉"（从 `file_kb` 扣掉），**不建模被回收的页又被工作集回读**
+（内核 `/proc/vmstat` 的 `workingset_refault`，lmkd 用它算 `ro.lmk.thrashing_limit` 对应的 thrashing）。
+本节把它补上：新增 `code/python/sysperf/refault.py`（`RefaultConfig` / `kb_to_pages` / `WorkingsetThrashTracker`），
+并在 `reclaim_sim` 里以 `SimConfig.refault` + `refault_kb_per_step` 接入（详细口径见 knowledge/02 第 4.6 节）。
+
+| 配置 / 字段 | 含义 |
+| --- | --- |
+| `SimConfig.refault: RefaultConfig \| None = None` | 启用 workingset refault 统计（创建 `MemorySimulator.refault_tracker`）；None = 不统计、与旧版一致 |
+| `SimConfig.refault_kb_per_step: int = 0` | 每步 alloc 之后、水位判定之前回读的已回收文件页上限（kB）；`> 0` 必须同时设置 `refault` |
+| `RefaultConfig(page_kb=4, window_ms=60_000)` | `page_kb`：kB→refault 页数；`window_ms`：lmkd thrashing 统计窗口（对应 `THRASHING_RESET_INTERVAL_MS`） |
+| `SimProcess.evicted_kb: int = 0` | 已被回收（丢弃）的 cached/frozen 文件页 kB，可被回读；`_reclaim_file` 累加、`_kill` 清零 |
+| `StepResult` 新增 | `refault_kb`（本步回读 kB）、`workingset_refault_pages`（累计页数）、`refault_thrashing`（本轮窗口口径整数百分比） |
+| `summary()` 新增 | `refault_kb`、`workingset_refault_pages`、`refault_thrashing_pct`（末值）、`refault_max_thrashing_pct`（峰值）、`refault_windows`（跨窗次数）、`evicted_file_kb`（存活进程剩余已回收文件页） |
+
+**每步顺序（`step`）**：`free -= alloc` → **refault**（从 `evicted_kb` 回读，`free -= x` 触底钳制 0，累计页数）→
+`watermark.reclaim_action` → 回收文件页（记入 `evicted_kb`）→ zram 换出 → `psi.observe` → PSI 反压 →
+vmstat 近似 → 连续 direct 计时段 → **`refault_tracker.observe(ts_ms, 累计页数, file_cache_pages, thrashing_limit)`** →
+策略模式 / 旧路径 kill → 若有 kill：**`reset_after_kill`** → `StepResult`。
+
+其中 `file_cache_pages = kb_to_pages(Σ存活进程 file_kb)`，`thrashing_limit` 取策略模式的
+`LmkdConfig.thrashing_limit`（未开策略时 100.0）；**`refault_thrashing` 只做诊断，不改变 `LmkdStrategy` 内部
+仍用 `pgscan/pgsteal` 的 thrashing 判定**（保持 7.3 节既有行为与用例不变）。
+
+**走查 A：同一分配序列，开/关 refault 的差别（`test_sim_refault_turns_kswapd_into_direct_reclaim`）**
+
+配置：总内存 10000 kB、low=500、min=300、zram 上限 0；`cached`（pid 200，adj 900，anon 0，file 1000），初始空闲 1000 kB；
+`RefaultConfig(page_kb=4, window_ms=1000)`、`refault_kb_per_step=400`；分配序列 `(0, 600) (100, 200) (200, 0)`：
+
+| 步 | ts | alloc | free（alloc → refault → 回收后） | 关 refault | 开 refault |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 0 | 600 | 400 → 400 → 500 | kswapd：回收 100（file 900 / evicted 100） | 同左；refault 在回收前执行 → 0 |
+| 2 | 100 | 200 | 300 → **200** → 500 | kswapd：再回收 200（file 700 / evicted 300） | 回读 100（evicted→0、file 1000、free 200 `< min` → **direct**），再回收 300（file 700 / evicted 300）；`thrashing = 25×100//(225+1) = 11` |
+| 3 | 200 | 0 | 500 → **200** → 500 | **ok** | 回读 300（file 1000、free 200 → **direct**），再回收 300；`thrashing = 100×100//226 = 44` |
+
+| 指标 | 关 refault | 开 refault |
+| --- | --- | --- |
+| `ok_steps / kswapd_steps / direct_reclaim_steps` | 1 / 2 / 0 | 0 / 1 / 2 |
+| `reclaimed_file_kb` | 300 | 700 |
+| `refault_kb` / `workingset_refault_pages` | 0 / 0 | 400 / 100 |
+| `refault_thrashing_pct` / `refault_max_thrashing_pct` | 0 / 0 | 44 / 44 |
+| `evicted_file_kb` | 300 | 300（回读把 evicted 又抬回 file，反复循环） |
+
+**要点**：refault 不改变总页数，但它把"已经回收掉的内存"重新变成常驻页，让 free 在每步开头掉得更低 →
+同一分配序列从 kswapd 滑进 direct reclaim；`reclaimed_file_kb` 从 300 涨到 700，就是 thrashing 的
+"回收—回读—再回收"放大效应。
+
+**走查 B：跨窗衰减与 kill 后重设基线（`test_sim_refault_window_crossing_decays_accumulated_growth` / `test_sim_refault_kill_resets_window_baseline`）**
+
+- 窗口 100 ms：`ts=0` 建基线（file 900 kB = 225 页）→ `ts=100` since=100 不跨窗 → 11 → `ts=200` since=200 > 100 跨窗：
+  `growth = 100×100//226 = 44`、`windows_passed = 200//100 = 2` → `44 >> 2 = 11`，`refault_windows=1`、`base_file_pages=175`、`init_refault_pages=100`、`prev_thrash_growth=11`。
+- kill 场景：`victim`（pid 200，adj 950，cached，anon 2000）+ `bg`（pid 100，adj 900，cached，file 200），初始空闲 1000 kB，
+  `window_ms=1000`、`refault_kb_per_step=400`，`run` 三步 `(0,600) (0,100) (350,200)`：
+  1. `alloc 600` → kswapd 回收 bg 100（file 100、evicted 100）→ free 500；基线 file 100 kB = 25 页；
+  2. `alloc 0` → refault 100（free 400）→ kswapd 再回收 100 → `thrashing = 25×100//(25+1) = 96`，free 500；
+  3. `alloc 350` → free 150 → refault 100（free 50 → direct）→ 回收 bg 剩余 200 文件页（free 250 `< min 300`）→ 杀 adj 最高的 victim（freed 2000 → free 2250，`reason=direct_reclaim`）；本步观测到 `thrashing = 50×100//26 = 192`，随后 `reset_after_kill` 把 `thrashing` 清零、`window_start_ms=200`、`base_file_pages=0`、`init_refault_pages=50`。
+  最终 `summary()`：`kills=1`、`refault_kb=200`、`workingset_refault_pages=50`、`refault_thrashing_pct=0`、`refault_max_thrashing_pct=192`、`refault_windows=0`、`evicted_file_kb=200`。
+
+**workingset refault 相关 what-if**
+
+| 改动 | 预期方向 | 真机对应 |
+| --- | --- | --- |
+| `refault_kb_per_step` 0 → 400 | 回收后的文件页被回读，free 每步开头更低 → kswapd 步变 direct reclaim、`reclaimed_file_kb` 放大、`refault_thrashing_pct` 上升 | 应用频繁访问被回收的缓存文件（相册/WebView/地图瓦片）导致 file cache thrashing |
+| `page_kb` 4 → 16 | 同一回读 kB 折成的 refault 页数变为原来的 1/4 → 同一 file cache 页数下 thrashing% 变小（仅统计口径变化） | 目标内核 `PAGE_SIZE`（4K / 16K 设备 vmstat 页数口径不同） |
+| `window_ms` 调小 | 更早跨窗结算：低增长率按 `windows_passed` 右移衰减更狠，`refault_windows` 变多 | `THRASHING_RESET_INTERVAL_MS` 窗口调短会让 thrashing 更滞后地反映持续回读 |
+| kill 后 `reset_after_kill` | `refault_thrashing_pct` 立即归零、`prev_thrash_growth` 清零 → 不会把 kill 前的抖动累积带进下一窗口 | lmkd 杀完进程后重设 `base_file_lru / init_ws_refault / thrashing_reset_tm` |
+| 回读 + PSI 反压 / zram | 反压提前换出会增加后续 refault 的"弹药"（evicted 文件页更多）→ 回读量更大；两者联合扫描是后续 what-if 方向 | `ro.lmk.thrashing_limit` × 反压阈值联合调参 |
+
+**本节与真实内核 / lmkd 的差距（补充）**
+
+- `workingset_refault` 只来自“回收的 cached/frozen 文件页被回读”，真机 vmstat 还计可执行页、共享库页等；`file_cache_pages` 用存活进程 `file_kb` 之和近似 `nr_active_file + nr_inactive_file`；
+- `window_ms` 默认 60000 ms 是教学默认，不同 Android 版本的 `THRASHING_RESET_INTERVAL_MS` 不同；
+- 未把 `WorkingsetThrashTracker.thrashing > thrashing_limit` 回接成 `LmkdStrategy` 的门槛（策略模式 thrashing 仍是 `pgscan/pgsteal` 近似），也未建模 zram 换入（swap-in）与压缩 CPU 耗时；
+- kill 后 lmkd 还会按 `thrashing_limit_decay` 下调阈值，本模块只做窗口重设与位移衰减。
+
 ## 8. 与真实内核 / LMKD 的差距
 
 1. **kswapd 是异步的**：模型里 kswapd 步把空闲补到 low 是"瞬时完成"，现实里回收速度跟不上
    分配速度时就会掉到 min 并触发 direct reclaim（PSI some/full 上升）；
 2. **PSI 才是 LMKD 的主触发**：真实 lmkd 看 `/proc/pressure/memory` 的 some/full stall 和
    `MemAvailable`，不是"空闲 < min"直接杀；`lmkd.py` 的 `decide_kill_level` 已单独建模这部分；
-3. **换出有代价**：模型只算"压缩后占用"，不算 CPU 压缩耗时、refault（换回缺页）、zram 写回；
+3. **换出有代价**：模型只算"压缩后占用"，不算 CPU 压缩耗时、zram 换入（swap-in）与 zram 写回；
+   文件页被回收后的**工作集回读**（`workingset_refault`）已由第 7.6 节（`SimConfig.refault` + `refault.py`）建模，
+   但只做窗口口径的 thrashing 诊断，不回接成 `LmkdStrategy` 的 thrashing 门槛；
 4. **文件页回收不挑进程**：内核回收 page cache 是全局 LRU，不按进程 adj 排序，
    但 Android 场景下 cached 进程的文件页占比最高，模型用 adj 排序近似；
 5. **kill 之后不一定恢复**：模型假设杀完立刻释放全部内存，现实里还有 munmap、释放延迟、
@@ -501,10 +579,12 @@ victim 保住（`test_minfree_mode_low_level_needs_swap_low_gate_and_uses_low_ad
    构造（direct 步 `scan = steal + alloc_kb`）；`ro.lmk.pressure_after_kill_min_score`、
    `ro.lmk.swap_compression_ratio`、`ro.lmk.lowmem_min_oom_score`、`ro.lmk.use_minfree_levels`、
    `ro.lmk.direct_reclaim_threshold_ms` 已在 `LmkdStrategy`（knowledge/02 4.5 节）与第 7.5 节的
-   仿真运行时输入里建模，`workingset_refault` 仍未单独建模。
+   仿真运行时输入里建模；`workingset_refault` 已在 `refault.py`（knowledge/02 4.6 节）与第 7.6 节的
+   `SimConfig.refault` 里按 lmkd 窗口口径建模（`pgscan/pgsteal` 口径仍保留在 `LmkdStrategy` 内）。
 7. **PSI 反压回收也是简化**：模型只在 some/full 达固定阈值时按"low + 固定 margin"提前回收 cached/frozen 页，
-   不算压缩 CPU 耗时、换出后的 refault（缺页读回）与写放大，也没有 per-cgroup PSI（`memory.pressure`）
-   和 memcg 级回收；内核的 `watermark_boost` 是动态抬升水位，模型用固定 `target_margin_kb` 近似。
+   不算压缩 CPU 耗时与 per-cgroup PSI（`memory.pressure`）和 memcg 级回收；内核的 `watermark_boost` 是
+   动态抬升水位，模型用固定 `target_margin_kb` 近似；反压多换出的缓存进程匿名页与被回读的文件页
+   （第 7.6 节）之间的交叉影响也尚未做联合 what-if。
 
 ## 9. 面试问答
 
@@ -554,6 +634,12 @@ victim 保住（`test_minfree_mode_low_level_needs_swap_low_gate_and_uses_low_ad
     `alloc=0` 时 `scan=steal`，thrashing 为 0，才能确认是 `direct_reclaim_stuck` 把 MEDIUM 的
     `reclaim_effective` 绕过去的。真机上同理：区分“回收一直没效果（thrashing/refault 高）”与“回收卡住很久
     （direct reclaim 卡顿）”，要看的是不同的指标。
+11. **`workingset_refault` 口径的 thrashing 和 `pgscan/pgsteal` 口径差在哪？为什么仿真里回读会让 kswapd 变 direct reclaim？**
+    lmkd 的 `ro.lmk.thrashing_limit` 语义是「被回收的 file cache 页又被回读的页数占 file cache 页数的百分比」
+    （`thrashing = (workingset_refault − init) × 100 // (base_file_lru + 1) + prev_thrash_growth`，窗口重置 + kill 后清零），
+    衡量的是工作集被反复踢出又拉回的“抖动”；`pgscan/pgsteal` 衡量的是扫描多少页才回收到一页，反映同步回收效率。
+    仿真里文件页被回收后进入 `evicted_kb`，下一步若被回读就重新变回常驻文件页并消耗 free：总页数没变，但每步开头
+    free 更低、回收量被放大（走查 A：`reclaimed_file_kb` 300 → 700，kswapd 2 → direct 2），这就是 thrashing 的放大效应。
 
 ## 10. 自查清单
 
@@ -574,3 +660,6 @@ victim 保住（`test_minfree_mode_low_level_needs_swap_low_gate_and_uses_low_ad
 - [ ] 能手算走查 A 的 `direct_reclaim_ms` 序列（30 → 60 → 0 → 30）并解释 NONE 等级下 stuck 不杀
 - [ ] 能手算走查 E：free 1500、alloc 1400 → available 100（1%）→ `lowmem=True` / `min_adj=701` 杀 adj 900；换成 `lowmem_min_oom_score=1001` 则退回 `reclaim_effective`
 - [ ] 能解释 `use_minfree_levels=True` 为什么在仿真里 7% 只能到 LOW、还需要 `swap_low`/thrashing/stuck 之一放行，以及 `low_adj=1001` 时为什么 `no_victim`
+- [ ] 能说清 refault 在 `step()` 里的位置（alloc 之后、水位判定之前）以及它和 `_reclaim_file` 的 `evicted_kb` 是什么关系
+- [ ] 能手算走查 A 开 refault 的关键数字：第 2 步 free 300 → 回读 100 → 200 触发 direct，`thrashing = 25×100//226 = 11`；第 3 步累计 100 页得 44；`reclaimed_file_kb` 300 → 700
+- [ ] 能手算 `WorkingsetThrashTracker` 跨窗衰减（`growth=44`、`windows_passed=2` → `44>>2=11`），并解释 kill 后 `reset_after_kill` 使 `refault_thrashing_pct` 归零、`refault_max_thrashing_pct` 保留峰值

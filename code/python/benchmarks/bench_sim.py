@@ -14,6 +14,10 @@
   alloc 1000 → 回收资源耗尽 → available=0 → `lowmem_min_oom_score` 兜底每步杀一个），
   150 轮 × 100 步（每轮 100 个进程全被杀光）；首版 300 轮在 CI 实测 2545.6 ms 超 2000 ms 预算，
   降到 150 轮（约 1.3 s）并把预算设为 2500 ms 留出约 2 倍余量
+- sim_refault_cycle：workingset refault 回读（`RefaultConfig(page_kb=4, window_ms=60000)` +
+  `refault_kb_per_step=60_000`）下同一 200 进程 × 200 步回放，重复 10 轮：回收掉的文件页
+  （`evicted_kb`）被每步回读 → 回读页数 / lmkd 窗口 thrashing 更新；覆盖 `_refault_file`、
+  `_file_cache_pages`、`WorkingsetThrashTracker.observe`
 
 用法（在 code/python 目录下）:
     python benchmarks/bench_sim.py
@@ -29,6 +33,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from sysperf.freezer_model import ACTIVE, CACHED, FROZEN  # noqa: E402
 from sysperf.lmkd_policy import LmkdConfig  # noqa: E402
 from sysperf.psi_dynamics import PsiDynamicsConfig  # noqa: E402
+from sysperf.refault import RefaultConfig  # noqa: E402
 from sysperf.reclaim_sim import MemorySimulator, SimConfig, SimProcess  # noqa: E402
 
 # 预算故意宽松，只用于拦住数量级退化（CI runner 性能有波动）
@@ -38,6 +43,7 @@ VICTIM_SCAN_BUDGET_MS = 1500.0   # 2000 进程 × 1000 步 no_victim 全量扫�
 STRATEGY_CYCLE_BUDGET_MS = 2000.0  # 200 进程 × 200 步 × 10 轮 LmkdStrategy 策略模式回放
 PRESSURE_CYCLE_BUDGET_MS = 2500.0  # 200 进程 × 200 步 × 10 轮策略模式高压力回放（CRITICAL kill 路径）
 LOWMEM_CYCLE_BUDGET_MS = 2500.0  # 100 进程 × 100 步 × 150 轮策略模式 lowmem 兜底回放
+REFAULT_CYCLE_BUDGET_MS = 2000.0  # 200 进程 × 200 步 × 10 轮 workingset refault 回读回放
 
 failures: list[str] = []
 
@@ -335,6 +341,53 @@ def bench_lmkd_lowmem_cycle() -> None:
     check_budget("sim_lmkd_lowmem_cycle", elapsed, LOWMEM_CYCLE_BUDGET_MS, detail)
 
 
+def bench_refault_cycle() -> None:
+    """workingset refault 回读：同一 200 进程 × 200 步回放，每步最多回读 60_000 kB 已回收文件页。"""
+    _, template = build_cycle_scenario()
+    cfg = SimConfig(
+        mem_total_kb=10_000_000,
+        low_watermark_kb=500_000,
+        min_watermark_kb=300_000,
+        zram_limit_kb=2_000_000,
+        compress_ratio=2.0,
+        kill_timeout_ms=1_000,
+        refault=RefaultConfig(page_kb=4, window_ms=60_000),
+        refault_kb_per_step=60_000,
+    )
+    rounds = 10
+    steps = [(i * 1_000, 12_000) for i in range(200)]
+
+    start = time.perf_counter()
+    first_summary = None
+    for r in range(rounds):
+        procs = [
+            SimProcess(p.name, p.pid, p.oom_score_adj, p.anon_kb, p.file_kb, p.state)
+            for p in template
+        ]
+        sim = MemorySimulator(cfg, procs)
+        summary = sim.run(steps)
+        assert summary["steps"] == len(steps), summary["steps"]
+        assert summary["refault_kb"] > 0, "回读基准应产生 workingset refault"
+        assert summary["refault_kb"] % 4 == 0, summary["refault_kb"]
+        assert summary["workingset_refault_pages"] == summary["refault_kb"] // 4, summary[
+            "workingset_refault_pages"
+        ]
+        assert summary["refault_max_thrashing_pct"] > 0, summary["refault_max_thrashing_pct"]
+        if first_summary is None:
+            first_summary = summary
+        else:
+            assert summary == first_summary, "refault replay is not deterministic"
+    elapsed = (time.perf_counter() - start) * 1000.0
+
+    detail = (
+        f"200 procs × 200 steps × {rounds} rounds, avg {elapsed / rounds:.3f} ms/round "
+        f"(refault_kb={first_summary['refault_kb']} pages={first_summary['workingset_refault_pages']} "
+        f"max_thrash={first_summary['refault_max_thrashing_pct']}% "
+        f"windows={first_summary['refault_windows']} kills={first_summary['kills']})"
+    )
+    check_budget("sim_refault_cycle", elapsed, REFAULT_CYCLE_BUDGET_MS, detail)
+
+
 def main() -> int:
     bench_ok_steps()
     bench_reclaim_cycle()
@@ -342,6 +395,7 @@ def main() -> int:
     bench_lmkd_strategy_cycle()
     bench_lmkd_pressure_cycle()
     bench_lmkd_lowmem_cycle()
+    bench_refault_cycle()
     if failures:
         print("BENCH SIM FAILED: " + "; ".join(failures))
         return 1

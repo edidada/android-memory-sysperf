@@ -243,6 +243,12 @@ def test_run_replays_allocation_sequence_and_summarises():
         "lmkd_lowmem_steps": 0,
         "lmkd_direct_reclaim_stuck_steps": 0,
         "lmkd_min_available_kb": 0,
+        "refault_kb": 0,
+        "workingset_refault_pages": 0,
+        "refault_thrashing_pct": 0,
+        "refault_max_thrashing_pct": 0,
+        "refault_windows": 0,
+        "evicted_file_kb": 1_000,
     }
     assert len(sim.history) == 3
     assert sim.history[2].action == DIRECT_RECLAIM

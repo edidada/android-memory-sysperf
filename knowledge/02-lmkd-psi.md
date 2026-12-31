@@ -340,6 +340,75 @@ lmkd 是 C 实现，面试官常追问"你的解析代码遇到脏输入会怎�
 - 问：`ro.lmk.low` 默认是 1001，`ro.lmk.lowmem_min_oom_score` 默认是 701、最小 201，这两个“最小 adj 门槛”为什么下限不同？答：1001 是“禁用”哨兵（adj 最大 1000，任何进程都不满足 `adj ≥ 1001`）；`lowmem` 兜底面对的是“系统已经没有可用内存”，门槛要低到能杀到 cached 甚至部分 perceptible 进程（201 ≈ `PERCEPTIBLE_APP_ADJ` 附近），但又要高于 `VISIBLE_APP_ADJ`/前台（< 200），避免把用户正在看的界面杀掉；调参时用 701 起步、压到 201 是最后手段。
 - 自查：能解释 `swap_compression_ratio=2` 时为什么“同样的剩余 swap 余量，`swap_low` 可能从 True 变 False”，以及 ratio=0 的“忽略余量”语义与默认值 1 的区别。
 
+### 4.6 workingset refault 与 lmkd 窗口 thrashing 口径（`code/python/sysperf/refault.py`）
+
+4.3 节反复强调：`LmkdStrategy` 的 thrashing 用的是 `pgscan/pgsteal` 增量比（`100 × (scan−steal) / max(steal,1)`），
+那是**方向性近似**。AOSP lmkd README 对 `ro.lmk.thrashing_limit` 的原话是：
+
+> number of workingset refaults as a percentage of the file-backed pagecache size used as a threshold to consider system thrashing its pagecache.
+
+`lmkd.cpp`（`mp_event_psi` 更新段）的实现口径是：
+
+```
+thrashing = (workingset_refault_file - init_ws_refault) * 100 / (base_file_lru + 1)
+thrashing += prev_thrash_growth
+```
+
+- `workingset_refault_file`：`/proc/vmstat` 累计计数（页）——文件页被回收后再次缺页回读、且 workingset 影子项判定它仍属活跃工作集时 +1；
+- `base_file_lru`：窗口起点采样的 `nr_inactive_file + nr_active_file`（页）；
+- `init_ws_refault`：窗口起点的 refault 累计值；分母 `+1` 防止除零；
+- 跨过 `THRASHING_RESET_INTERVAL_MS`（本模型 `RefaultConfig.window_ms`，教学默认 60000 ms，不同版本取值不同）时结算上一窗口：
+  `prev_thrash_growth = 上窗口 growth`，若 `windows_passed > 1` **或** `growth < 当前 thrashing_limit` 就 `prev_thrash_growth >>= windows_passed` 衰减；
+  然后 `base_file_lru` / `init_ws_refault` 重设到当前值，`thrashing_limit` 回到基线；
+- **击杀进程后** lmkd 会重设窗口基线并把 `prev_thrash_growth` 清零（`reset_after_kill()`）。
+
+#### 模块接口（`refault.py`）
+
+| 符号 | 说明 |
+| --- | --- |
+| `RefaultConfig(page_kb=4, window_ms=60_000)` | 页大小（kB，用于 kB→refault 页数）；thrashing 统计窗口（ms）；校验 `page_kb > 0`、`window_ms > 0` |
+| `kb_to_pages(kb, page_kb=4)` | kB→页数（向上取整，0→0；负数/`page_kb<=0` 抛 `ValueError`） |
+| `WorkingsetThrashTracker.observe(now_ms, refault_pages, file_cache_pages, thrashing_limit=100.0)` | 推进一轮，返回整数 thrashing%；首次调用建基线返回 0；`refault_pages` 低于窗口基线按无增量处理（计数器回绕）；`now_ms` 早于窗口起点抛 `ValueError` |
+| `WorkingsetThrashTracker.reset_after_kill(now_ms, refault_pages, file_cache_pages)` | 重设窗口基线并清零 `prev_thrash_growth` / `thrashing`（`max_thrashing` 保留） |
+| 状态字段 | `window_start_ms / base_file_pages / init_refault_pages / prev_thrash_growth / thrashing / max_thrashing / windows` |
+
+#### 走查（`tests/test_workingset_refault.py`，手算值）
+
+窗口 1000 ms、`thrashing_limit=100`、基线 file cache 999 页（分母 1000）：
+
+| 调用 | 计算 | 返回值 |
+| --- | --- | --- |
+| `observe(0, 0, 999)` | 首次建基线：`init=0`、`base=999` | 0 |
+| `observe(1500, 500, 1999)` | 跨窗：`growth = 500×100//1000 = 50 < 100` → `50 >> 1 = 25`；`base=1999`、`init=500`、`windows=1` | 25 |
+| `observe(1600, 700, 1999)` | 窗内：`200×100//2000 = 10`，`+ prev(25)` | 35 |
+| `observe(1700, 1300, 1999)` | 窗内：`800×100//2000 = 40`，`+25` | 65 |
+
+对照：`thrashing_limit=30`、一次跨窗 `growth=50 ≥ 30` 时不衰减，`prev_thrash_growth` 保留并在下一轮叠成 `10 + 50 = 60`；
+一次跨 2 个窗口时 `growth=100` 右移 2 位得 `25`。
+`reset_after_kill(500, 300, 1999)` 后（原 `thrash=30`）：`max_thrashing` 仍 30，`thrashing=0`、`prev_thrash_growth=0`，
+下一轮 `(500−300)×100//2000 = 10` 不再叠加旧增长率。
+
+#### 在 `reclaim_sim` 里的联跑（`SimConfig.refault` / `refault_kb_per_step`）
+
+- `_reclaim_file` 回收的文件页记入 `SimProcess.evicted_kb`（被回收但可被工作集回读的页）；
+- 每步 alloc 之后、水位判定之前，从 cached/frozen 存活进程的 `evicted_kb` 里按 `oom_score_adj` 降序、pid 升序回读最多
+  `refault_kb_per_step` kB（`evicted_kb -= x`、`file_kb += x`、`free_kb = max(0, free_kb − x)`）；
+- 累计 `workingset_refault_pages += kb_to_pages(x, page_kb)`；每步 observe 时 `file_cache_pages = kb_to_pages(Σ存活 file_kb)`、
+  `thrashing_limit` 取策略模式 `LmkdConfig.thrashing_limit`（无策略时 100.0）；
+- 本步有 kill → `reset_after_kill()`；
+- `StepResult` +`refault_kb / workingset_refault_pages / refault_thrashing`，`summary()` +`refault_kb / workingset_refault_pages /
+  refault_thrashing_pct / refault_max_thrashing_pct / refault_windows / evicted_file_kb`（未启用 refault 恒 0）。
+- **注意**：这是一条**并行诊断口径**——`LmkdStrategy.decide` 内部的 thrashing 仍用 `pgscan/pgsteal`，
+  不读取 `refault_thrashing`（保持 4.3 节 18 例行为不变）；两条口径的对比/切换留作后续（见 knowledge/12 第 8 节）。
+
+#### 与真实 lmkd 的差距（针对本节）
+
+- `workingset_refault_file` 在仿真里来自「回收的 cached/frozen 文件页被回读」，真机 vmstat 还包含可执行页、共享页等更复杂来源；
+- `file_cache_pages` 用「存活进程 `file_kb` 之和」近似 `nr_active_file + nr_inactive_file`；
+- `THRASHING_RESET_INTERVAL_MS` 默认取 60000 ms（不同 Android 版本可能不同），真机应按目标版本 `lmkd.cpp` 核对；
+- 真机上 `thrashing_limit` 还会在 kill 后按 `thrashing_limit_decay` 下调（4.3 节 `LmkdStrategy` 的衰减逻辑），本模块只复刻窗口与 `prev_thrash_growth` 的位移衰减；
+- 尚未把 `WorkingsetThrashTracker.thrashing > thrashing_limit` 回接为 `LmkdStrategy` 的门槛输入，也未建模 zram 换入（swap-in）与压缩 CPU 耗时。
+
 ## 5. PSI 读数的正确解读
 
 - `some` 高但 `full` 低：有部分任务在等内存，说明**有过回收压力但系统还能转**；
@@ -365,6 +434,7 @@ lmkd 是 C 实现，面试官常追问"你的解析代码遇到脏输入会怎�
 7. lmkd 越杀越卡（杀完 cached 进程马上又抖动）可能是什么原因？（答：kill 释放的 anon 页让活跃进程重新从 zram/闪存换入文件页，反复 refault/抖动；lmkd 用 thrashing 判定 + 阈值衰减抑制杀循环，`kill_timeout_ms` 限速，根因通常在 zram/swap 配置或缓存任务过碎）
 8. 真机上想改 `ro.lmk.thrashing_limit` 做 A/B，`adb shell setprop ro.lmk.thrashing_limit 60` 为什么改不动？怎么验证改了？（答：`ro.` 前缀是只读系统属性，init 阶段设定后运行期 `setprop` 被拒绝；要在 `device.mk` / `system.prop` / vendor `build.prop` 或 vendor init `.rc` 里改，重启后 `getprop | grep ro.lmk` 抓两份，用 `lmkd_props.diff_lmkd_props` 看原始差异和生效 `LmkdConfig` 字段变化，再用 `reclaim_sim` 策略模式在合成 trace 上做 what-if，最后真机 `dumpsys`/lmkd 日志确认 kill 数变化）
 9. `ro.lmk.use_minfree_levels`、`ro.lmk.swap_compression_ratio`、`ro.lmk.lowmem_min_oom_score` 各自解决什么问题？放在一起怎么判一次 kill？（答：`use_minfree_levels` 切回“可用内存比例 + PSI”的水位口径定级（可达 LOW，按 `ro.lmk.low` 门槛）；`swap_compression_ratio` 把剩余 swap 折算成可换出的原始数据量再和 `swap_free_low_percentage` 比，压缩比高时可换出更多、不急着杀；`lowmem_min_oom_score` 是 MemAvailable ≤ 2% 的兜底门槛，不看 PSI 等级直接杀 adj ≥ 该值的进程；完整顺序见 4.5 的规则表与走查）
+10. `ro.lmk.thrashing_limit` 在 AOSP lmkd 里到底怎么算？和 `pgscan/pgsteal` 口径有什么区别？（答：lmkd.cpp 用 `thrashing = (workingset_refault_file − init_ws_refault) × 100 / (base_file_lru + 1) + prev_thrash_growth`——`workingset_refault` 是“文件页被回收后又被回读”的累计页数，`base_file_lru = nr_inactive_file + nr_active_file` 是窗口起点的 file cache 页数；跨过 `THRASHING_RESET_INTERVAL_MS` 窗口时把本窗口增长率折算进 `prev_thrash_growth` 并按 `windows_passed` 右移衰减（增长率 ≥ `thrashing_limit` 时保留），kill 后重设基线并清零 `prev_thrash_growth`。`pgscan/pgsteal` 口径衡量的是“扫描了多少页才回收到一页”，适合表达同步回收效率；`workingset_refault` 口径直接衡量“被回收的页又被缺页读回来”，更贴近 `ro.lmk.thrashing_limit` 的 README 语义。`refault.py`（4.6 节）按 lmkd.cpp 口径建模，`LmkdStrategy` 仍保留 `pgscan/pgsteal` 近似）
 
 ## 8. 自查清单
 
@@ -377,3 +447,4 @@ lmkd 是 C 实现，面试官常追问"你的解析代码遇到脏输入会怎�
 - [ ] 能用 `lmkd_policy.LmkdStrategy` 复现一次「滞回降级」与「kill_timeout 冷却」
 - [ ] 能用 `lmkd_props.parse_lmkd_props` 把 `getprop` 的 `ro.lmk.*` 解析成 `LmkdConfig`（18 个属性全覆盖），识别非法/未知属性，并用 `diff_lmkd_props` 对比调参前后两套属性
 - [ ] 能解释 `swap_compression_ratio=2` 时 `swap_low` 可能从 True 变 False 的原因、ratio=0 的“忽略余量”语义，以及 `lowmem` 兜底为何在 level=NONE 也会杀按 701 门槛（4.5）
+- [ ] 能手算 `WorkingsetThrashTracker` 的窗口跨窗衰减：基线 file 999 页、`observe(1500, 500, 1999)` 得 `50 >> 1 = 25`，窗内再叠 `prev_thrash_growth` 得 35 / 65；并说清 kill 后 `reset_after_kill` 为什么要清零 `prev_thrash_growth`（4.6）

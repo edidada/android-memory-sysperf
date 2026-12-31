@@ -35,9 +35,18 @@
   - `MemorySample.direct_reclaim_ms` = 连续 direct_reclaim 步的累计卡顿时长：每步 action 为
     direct_reclaim 时加 `SimConfig.direct_reclaim_step_ms`（默认 0.0 = 不模拟），任一非 direct 步清零；
     供 `direct_reclaim_threshold_ms` 判定“卡死”使用。
+- 可选 workingset refault（`SimConfig.refault` 不为 None 时启用，见 knowledge/12 第 7.6 节）：
+  `_reclaim_file` 回收掉的文件页记入进程的 `evicted_kb`（可被回读的工作集）；每步 alloc 之后、
+  水位判定之前，从 cached/frozen 存活进程的 `evicted_kb` 里按 oom_score_adj 降序、pid 升序把最多
+  `SimConfig.refault_kb_per_step` kB 回读为常驻文件页（`file_kb += x`、消耗空闲内存，触底钳制为 0）；
+  回读 kB 按 `RefaultConfig.page_kb` 折成页数累计为 `workingset_refault_pages`；每步用
+  `refault.WorkingsetThrashTracker.observe()`（lmkd.cpp 窗口口径）算 `refault_thrashing`（整数百分比），
+  击杀进程后 `reset_after_kill()` 重设窗口基线。该统计只做诊断（不改变 `LmkdStrategy` 自身的
+  `pgscan/pgsteal` thrashing 口径）。
 
 模型假设（与现实的差距见 knowledge/12 第 8 节）：
-- 只模拟"内存分配导致空闲下降"这一条主线，不模拟释放、kswapd 异步延迟、swap 回读 refault；
+- 只模拟"内存分配导致空闲下降"这一条主线，不模拟释放、kswapd 异步延迟、swap 回读 refault
+  （refault 只建模文件页被回收后的缺页回读，不建模 zram 换入与压缩 CPU 耗时）；
 - 空闲内存钳制在 0：分配超过当前空闲时记 free=0，缺口靠随后的回收/kill 补（杀不掉时用
   blocked_reason 标记，真实系统此时是持续 direct reclaim 甚至内核 OOM）；
 - 文件页回收只针对 cached/frozen，不区分 page cache / 匿名页 LRU 细节；
@@ -74,6 +83,12 @@ from .lmkd_policy import (
     LmkdReclaimDecision,
     LmkdStrategy,
     MemorySample,
+)
+from .refault import (
+    RefaultConfig,
+    WorkingsetThrashTracker,
+    kb_to_pages,
+    validate_refault_config,
 )
 from .psi_dynamics import (
     PsiBackpressure,
@@ -114,7 +129,11 @@ class SimConfig:
       `low_watermark_kb + target_margin_kb`；None（默认）= 不启用，行为与旧版完全一致；
     - direct_reclaim_step_ms：策略模式下每个连续 direct_reclaim 步计入
       `MemorySample.direct_reclaim_ms` 的毫秒数（0.0 = 不模拟 direct reclaim 卡顿时长，
-      `direct_reclaim_stuck` 恒 False；> 0 时连续 direct 步累加、任一非 direct 步清零）。
+      `direct_reclaim_stuck` 恒 False；> 0 时连续 direct 步累加、任一非 direct 步清零）；
+    - refault：`RefaultConfig`（页大小 + lmkd thrashing 窗口）；设置后启用 workingset refault
+      统计（`WorkingsetThrashTracker`），None（默认）= 不统计、与旧版完全一致；
+    - refault_kb_per_step：每步 alloc 之后、水位判定之前，从 cached/frozen 存活进程的已回收
+      文件页（`evicted_kb`）里回读的 kB 上限（默认 0 = 不回读；> 0 需要同时设置 `refault`）。
     """
 
     mem_total_kb: int = 8 * 1024 * 1024
@@ -131,6 +150,8 @@ class SimConfig:
     swap_total_kb: int = 0
     psi_backpressure: PsiBackpressureConfig | None = None
     direct_reclaim_step_ms: float = 0.0
+    refault: RefaultConfig | None = None
+    refault_kb_per_step: int = 0
 
 
 @dataclass
@@ -146,6 +167,7 @@ class SimProcess:
     killed: bool = False
     swapped_kb: int = 0  # 累计换出到 zram 的原始匿名页 kB
     zram_kb: int = 0     # 当前在 zram 中占用的压缩后 kB
+    evicted_kb: int = 0  # 已被回收（丢弃）的 cached/frozen 文件页 kB，可被 workingset refault 回读
 
 
 @dataclass(frozen=True)
@@ -184,6 +206,9 @@ class StepResult:
     direct_reclaim_ms: float = 0.0  # 本步结束时连续 direct_reclaim 卡顿时长累计（按 direct_reclaim_step_ms）
     lowmem: bool = False  # 策略模式本轮是否命中 lowmem 兜底（非策略模式恒 False）
     direct_reclaim_stuck: bool = False  # 策略模式本轮是否判定卡在 direct reclaim（非策略模式恒 False）
+    refault_kb: int = 0  # 本步 workingset refault 回读的已回收文件页 kB（未启用 refault 恒 0）
+    workingset_refault_pages: int = 0  # 累计 workingset_refault 页数（vmstat 口径）
+    refault_thrashing: int = 0  # 本轮 lmkd 窗口口径 thrashing 百分比（未启用 refault 恒 0）
 
 
 def _validate_config(config: SimConfig) -> None:
@@ -207,6 +232,14 @@ def _validate_config(config: SimConfig) -> None:
         raise ValueError("swap_total_kb 不能为负")
     if config.direct_reclaim_step_ms < 0:
         raise ValueError("direct_reclaim_step_ms 不能为负")
+    if config.refault_kb_per_step < 0:
+        raise ValueError("refault_kb_per_step 不能为负")
+    if config.refault is not None:
+        validate_refault_config(config.refault)
+    if config.refault_kb_per_step > 0 and config.refault is None:
+        raise ValueError(
+            "refault_kb_per_step > 0 需要同时设置 SimConfig.refault（页大小与统计窗口来自 RefaultConfig）"
+        )
     if config.psi_backpressure is not None:
         if config.psi is None:
             raise ValueError("psi_backpressure 需要同时启用 psi（some/full 输入来自 PsiDynamics）")
@@ -236,6 +269,12 @@ class MemorySimulator:
             if self.config.psi_backpressure is not None
             else None
         )
+        self.refault_tracker: WorkingsetThrashTracker | None = (
+            WorkingsetThrashTracker(self.config.refault)
+            if self.config.refault is not None
+            else None
+        )
+        self.workingset_refault_pages = 0
         self.processes: list[SimProcess] = list(processes)
         if free_kb is None:
             resident = sum(p.anon_kb + p.file_kb for p in self.processes if not p.killed)
@@ -293,6 +332,7 @@ class MemorySimulator:
                 break
             take = min(p.file_kb, need)
             p.file_kb -= take
+            p.evicted_kb += take
             self.free_kb += take
             reclaimed += take
             need -= take
@@ -371,6 +411,7 @@ class MemorySimulator:
         victim.zram_kb = 0
         victim.anon_kb = 0
         victim.file_kb = 0
+        victim.evicted_kb = 0
         victim.killed = True
         self.last_kill_ts_ms = ts_ms
         self.kill_count += 1
@@ -380,6 +421,40 @@ class MemorySimulator:
     def _swap_used_kb(self) -> int:
         """当前被换出到 zram 的原始匿名页总量（被杀进程的换出页随进程释放）。"""
         return sum(p.swapped_kb for p in self.processes if not p.killed)
+
+    def _refault_file(self, limit_kb: int) -> int:
+        """把最多 limit_kb 的已回收文件页回读为常驻文件页（workingset refault），返回实际回读 kB。
+
+        候选为 `evicted_kb > 0` 的 cached/frozen 存活进程，按 oom_score_adj 降序、pid 升序取；
+        回读的页重新占用物理内存（`free_kb -= x`，触底钳制为 0，缺口留给随后的水位判定 / 回收处理）。
+        """
+        if limit_kb <= 0:
+            return 0
+        remaining = limit_kb
+        total = 0
+        candidates = [
+            p
+            for p in self.processes
+            if not p.killed and p.state in RECLAIMABLE_STATES and p.evicted_kb > 0
+        ]
+        candidates.sort(key=lambda p: (-p.oom_score_adj, p.pid))
+        for p in candidates:
+            if remaining <= 0:
+                break
+            x = min(p.evicted_kb, remaining)
+            p.evicted_kb -= x
+            p.file_kb += x
+            total += x
+            remaining -= x
+        if total > 0:
+            self.free_kb = max(0, self.free_kb - total)
+        return total
+
+    def _file_cache_pages(self) -> int:
+        """当前 file-backed pagecache 页数（近似：全部存活进程 file_kb 之和按页大小向上取整）。"""
+        page_kb = self.config.refault.page_kb if self.config.refault is not None else 4
+        total_file_kb = sum(p.file_kb for p in self.processes if not p.killed)
+        return kb_to_pages(total_file_kb, page_kb)
 
     def _mem_available_kb(self) -> int:
         """教学近似 MemAvailable = 空闲 + cached/frozen 存活进程剩余文件页（不含 active、不含可换出匿名页）。"""
@@ -428,6 +503,15 @@ class MemorySimulator:
         # 空闲不会为负：触底为 0 表示继续分配只能靠"回收出内存"来满足（真实系统此时是持续
         # direct reclaim / 触发内核 OOM，模型用 blocked_reason 标记）
         self.free_kb = max(0, self.free_kb - alloc_kb)
+
+        # workingset refault：已回收的 cached/frozen 文件页被再次访问，缺页回读为常驻文件页
+        refault_kb = 0
+        if cfg.refault_kb_per_step > 0:
+            refault_kb = self._refault_file(cfg.refault_kb_per_step)
+            if refault_kb > 0 and cfg.refault is not None:
+                page_kb = cfg.refault.page_kb
+                self.workingset_refault_pages += kb_to_pages(refault_kb, page_kb)
+
         action = reclaim_action(self.free_kb, self.watermarks)
 
         reclaimed_file_kb = 0
@@ -471,6 +555,21 @@ class MemorySimulator:
             )
         else:
             self.direct_reclaim_ms = 0.0
+
+        # workingset refault：lmkd 窗口口径的 thrashing 百分比（只在启用 SimConfig.refault 时统计）
+        refault_thrashing = 0
+        if self.refault_tracker is not None:
+            thrash_limit = (
+                self.strategy.config.thrashing_limit
+                if self.strategy is not None
+                else 100.0
+            )
+            refault_thrashing = self.refault_tracker.observe(
+                ts_ms,
+                self.workingset_refault_pages,
+                self._file_cache_pages(),
+                thrash_limit,
+            )
 
         kills: list[KillEvent] = []
         blocked_reason: str | None = None
@@ -571,6 +670,12 @@ class MemorySimulator:
                     # kill 腾出内存后 stall 消失、lmkd 重新布防
                     psi_some, psi_full = self.psi.relieve()
 
+        if kills and self.refault_tracker is not None:
+            # 与 lmkd 一致：击杀进程后重设 refault 窗口基线并清零上一窗口增长率
+            self.refault_tracker.reset_after_kill(
+                ts_ms, self.workingset_refault_pages, self._file_cache_pages()
+            )
+
         result = StepResult(
             ts_ms=ts_ms,
             alloc_kb=alloc_kb,
@@ -592,6 +697,9 @@ class MemorySimulator:
             direct_reclaim_ms=self.direct_reclaim_ms,
             lowmem=lowmem,
             direct_reclaim_stuck=direct_reclaim_stuck,
+            refault_kb=refault_kb,
+            workingset_refault_pages=self.workingset_refault_pages,
+            refault_thrashing=refault_thrashing,
         )
         self.history.append(result)
         return result
@@ -643,4 +751,16 @@ class MemorySimulator:
                 if self.strategy is not None
                 else 0
             ),
+            "refault_kb": sum(r.refault_kb for r in results),
+            "workingset_refault_pages": self.workingset_refault_pages,
+            "refault_thrashing_pct": (
+                self.refault_tracker.thrashing if self.refault_tracker is not None else 0
+            ),
+            "refault_max_thrashing_pct": (
+                self.refault_tracker.max_thrashing if self.refault_tracker is not None else 0
+            ),
+            "refault_windows": (
+                self.refault_tracker.windows if self.refault_tracker is not None else 0
+            ),
+            "evicted_file_kb": sum(p.evicted_kb for p in self.processes if not p.killed),
         }
