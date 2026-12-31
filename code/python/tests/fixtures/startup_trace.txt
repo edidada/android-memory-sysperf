@@ -1,0 +1,31 @@
+# tracer: nop
+#
+# entries-in-buffer/entries-written: 19/19   #P:8
+#
+#                              _-----=> irqs-off
+#                             / _----=> need-resched
+#                            | / _---=> hardirq/softirq
+#                            || / _--=> preempt-depth
+#                            ||| / _-=> migrate-disable
+#                            |||| /     delay
+#           TASK-PID     CPU#  |||||  TIMESTAMP  FUNCTION
+#              | |         |   |||||     |         |
+          <idle>-0       [000] d.h. 1000.000000: sched_switch: prev_comm=swapper/0 prev_pid=0 prev_prio=120 prev_state=R ==> next_comm=system_server next_pid=900 next_prio=118
+  system_server-900     [000] .... 1000.001000: tracing_mark_write: B|900|startProcess
+  system_server-900     [000] .... 1000.004500: tracing_mark_write: C|900|large_malloc|2048
+  system_server-900     [000] .... 1000.012000: tracing_mark_write: E|900
+  system_server-900     [000] .... 1000.020000: sched_wakeup: comm=app_process pid=1234 prio=100 success=1 target_cpu=001
+          <idle>-0       [001] d.h. 1000.028000: sched_switch: prev_comm=swapper/1 prev_pid=0 prev_prio=120 prev_state=R ==> next_comm=app_process next_pid=1234 next_prio=100
+   app_process-1234    [001] .... 1000.030000: tracing_mark_write: B|1234|bindApplication
+   app_process-1234    [001] d..2 1000.040000: sched_switch: prev_comm=app_process prev_pid=1234 prev_prio=100 prev_state=R ==> next_comm=surfaceflinger next_pid=500 next_prio=97
+  surfaceflinger-500    [001] d..2 1000.045000: sched_switch: prev_comm=surfaceflinger prev_pid=500 prev_prio=97 prev_state=S ==> next_comm=app_process next_pid=1234 next_prio=100
+   app_process-1234    [001] .... 1000.070000: tracing_mark_write: E|1234
+   app_process-1234    [001] .... 1000.075000: tracing_mark_write: B|1234|activityStart
+   app_process-1234    [001] .... 1000.080000: tracing_mark_write: B|1234|loadClass
+   app_process-1234    [001] .... 1000.085000: tracing_mark_write: E|1234
+   app_process-1234    [001] .... 1000.090000: tracing_mark_write: E|1234
+   app_process-1234    [001] .... 1000.092000: tracing_mark_write: B|1234|activityResume
+   app_process-1234    [001] .... 1000.100000: tracing_mark_write: E|1234
+   app_process-1234    [001] .... 1000.105000: tracing_mark_write: B|1234|Choreographer#doFrame 12
+   app_process-1234    [001] .... 1000.121000: tracing_mark_write: E|1234
+   app_process-1234    [001] .... 1000.130000: tracing_mark_write: B|1234|someUnclosedSlice

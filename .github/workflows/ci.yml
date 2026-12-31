@@ -31,6 +31,7 @@ jobs:
           python benchmarks/bench_parsers.py
           python benchmarks/bench_policy.py
           python benchmarks/bench_config.py
+          python benchmarks/bench_ftrace.py
 
   c-tests:
     name: C PSI 解析器 (gcc)
