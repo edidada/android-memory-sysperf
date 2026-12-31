@@ -15,6 +15,8 @@ def build_trace_config(
 
     参数非法（duration/buffer <= 0 或 data_sources 为空）时抛 ValueError。
     注意：这只是配置草稿，实际抓取前应按 perfetto 文档补充每个数据源的详细配置。
+    每个 data_sources 项都写入 target_buffer: 0，指向唯一的 buffer（缺省 target_buffer
+    时 perfetto 不会把该数据源写入 buffer，抓出来是空 trace）。
     """
     if duration_ms <= 0:
         raise ValueError("duration_ms 必须 > 0")
@@ -40,6 +42,7 @@ def build_trace_config(
                 "data_sources {",
                 "  config {",
                 f'    name: "{name}"',
+                "    target_buffer: 0",
                 "  }",
                 "}",
             ]

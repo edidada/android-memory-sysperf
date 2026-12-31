@@ -30,6 +30,7 @@ jobs:
           python benchmarks/bench_watermark.py
           python benchmarks/bench_parsers.py
           python benchmarks/bench_policy.py
+          python benchmarks/bench_config.py
 
   c-tests:
     name: C PSI 解析器 (gcc)
@@ -115,7 +116,7 @@ jobs:
             knowledge/09-interview-qa.md knowledge/10-zone-watermark-and-reclaim.md knowledge/11-dumpsys-meminfo-and-lmkd-log.md \
             labs/lab01-meminfo-lmkd/README.md labs/lab02-oom-adj-cgroup/README.md labs/lab03-psi-zram/README.md \
             labs/lab04-frozen-cached-process/README.md labs/lab05-ai-runtime-predict/README.md \
-            tests-reports/report-20261231-1126.md tests-reports/report-20261231-1143.md tests-reports/report-20261231-1208.md; do
+            tests-reports/report-20261231-1126.md tests-reports/report-20261231-1143.md tests-reports/report-20261231-1208.md tests-reports/report-20261231-1227.md; do
             test -f "$f" || { echo "MISSING: $f"; exit 1; }
           done
           echo "docs structure OK"

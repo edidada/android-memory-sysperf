@@ -18,7 +18,7 @@
 
 - `frameworks/base/services/core/java/com/android/server/am/ProcessList.java`：adj 常量定义
 - `frameworks/base/services/core/java/com/android/server/am/OomAdjuster.java`：核心 `computeOomAdjLocked()`、`applyOomAdjLocked()`
-- `frameworks/base/services/core/java/com/android/server/am/ProcessRecord.java`：`setAdj()`、`setOomAdj()`、状态字段
+- `frameworks/base/services/core/java/com/android/server/am/ProcessRecord.java`：进程记录本体；Android 10+ 之后 `setAdj()`、`setOomAdj()` 等状态字段与方法多已拆分到同包的 `ProcessStateRecord.java`（`ProcessRecord` 里持有 `mState` 引用），查旧版资料时注意类名差异
 - `frameworks/base/services/core/java/com/android/server/am/ActivityManagerService.java`：入口与触发
 - `frameworks/base/core/java/android/os/Process.java`：`setProcessOomAdj()`（native 调用）
 - `frameworks/base/core/jni/android_util_Process.cpp`：写入 `/proc/<pid>/oom_score_adj`
@@ -51,7 +51,7 @@ CACHED_APP_MAX_ADJ    = 999    // 缓存进程区间上限
 3. **可感知判断**：是否有前台服务（`ServiceRecord` 带 `isForeground`）、是否有媒体播放等。
 4. **服务/后台判断**：普通 Service、BroadcastReceiver 处理中、ContentProvider 被使用中。
 5. **缓存判断**：什么都没有 → 进入缓存进程，按 LRU 位置落 900~999 区间。
-6. **上限约束 `maxAdj`**：某些场景（如输入法、Wallpaper）有 adjs 上限，防止被算得太低。
+6. **上限约束 `maxAdj`**：某些场景（如输入法、Wallpaper）有 adj 上限（`maxAdj` 约束进程不会被算得比它更低），防止被算得太低；另外绑定的 `ConnectionRecord` 还会把 `bindFlags` 映射到 `maxAdj`（如 `BIND_NOT_PERCEPTIBLE`）。
 7. **UidRecord / 多进程 uid**：同 uid 多个进程会取最小值传播（uid 级别重要性）。
 
 ## 5. 谁触发重算 adj
@@ -84,8 +84,12 @@ adb shell dumpsys activity processes | grep -A2 "IMPORTANCE"
 | 有前台 Activity | 0 |
 | 可见 Activity，或被可见进程绑定 | 100 |
 | 前台服务 | 200 |
+| 正在备份（backup） | 300 |
+| 系统关键进程（`SYSTEM_ADJ`，如 system_server / persistent） | -900（负值，LMKD 不可杀） |
 | 缓存进程（LRU 第 i 位） | `min(900 + i, 999)` |
 | 其他 | 999 |
+
+> 判定顺序即优先级：从前往后，命中即返回（所以"前台 Activity + 前台服务"取 0，"备份 + 前台服务"取 200）。`pickVictim` 会跳过 adj < 0 的进程（与真实 LMKD 一致：`oom_score_adj < 0` 属于系统关键进程，不在可杀范围）。
 
 **这只是教学模型**，用于在 CI 里验证"条件 → 分数"的决策逻辑；真实 AMS 中还包含 maxAdj、procState、绑定关系、uid 传播等大量细节，读源码时注意对照。
 

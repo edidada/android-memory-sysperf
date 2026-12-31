@@ -9,20 +9,20 @@
 | `python/sysperf/psi.py` | Python | 解析 `/proc/pressure/memory`（PSI some/full） | `knowledge/02-lmkd-psi.md` |
 | `python/sysperf/lmkd.py` | Python | LMKD 压力等级判定 + victim 选择（教学模型） | `knowledge/02-lmkd-psi.md` |
 | `python/sysperf/cgroup.py` | Python | 解析 `/proc/<pid>/cgroup` 与 `memory.events` | `knowledge/04-cgroup-v1-v2.md` |
-| `python/sysperf/zram.py` | Python | 解析 zram `mm_stat`，估算压缩比与节省内存 | `knowledge/03-kernel-mm-zram-swap.md` |
+| `python/sysperf/zram.py` | Python | 解析 zram `mm_stat`，估算压缩比与节省内存（前 6 项 bytes、后 3 项 pages） | `knowledge/03-kernel-mm-zram-swap.md` |
 | `python/sysperf/freezer_model.py` | Python | 缓存进程 → 冻结 的状态机 | `knowledge/05-freezer-cached-keepalive.md` |
 | `python/sysperf/predictor.py` | Python | 滑动窗口应用预测（AI Runtime 预测最小原型） | `knowledge/08-ai-runtime-prediction.md` |
-| `python/sysperf/perfetto_config.py` | Python | 生成 perfetto 抓取配置草稿 | `knowledge/06-perfetto-trace.md` |
+| `python/sysperf/perfetto_config.py` | Python | 生成 perfetto 抓取配置草稿（每个数据源带 `target_buffer: 0`） | `knowledge/06-perfetto-trace.md` |
 | `python/sysperf/watermark.py` | Python | 解析 `/proc/zoneinfo`、计算 min/low/high 水位、判定 kswapd / direct reclaim | `knowledge/10-zone-watermark-and-reclaim.md` |
 | `python/sysperf/meminfo_diff.py` | Python | 解析 `dumpsys meminfo`（仅 `Total PSS by process` 段）并做两次快照增量对比 | `knowledge/11-dumpsys-meminfo-and-lmkd-log.md` |
 | `python/sysperf/lmkd_log.py` | Python | 解析 `am_kill`（4/5 元组）与 lmkd 主日志 kill 记录并聚合统计 | `knowledge/11-dumpsys-meminfo-and-lmkd-log.md` |
 | `c/psi_parse.c` + `c/psi_monitor.c` | C | 手写解析 `/proc/pressure/memory`（对齐 lmkd 用 C 实现的口味） | `knowledge/02-lmkd-psi.md` |
-| `java/OomAdjSimulator.java` | Java | AMS oom_adj 条件 → 分数 + LMKD victim 选择（教学模型） | `knowledge/01-ams-process-priority.md` |
+| `java/OomAdjSimulator.java` | Java | AMS oom_adj 条件 → 分数 + LMKD victim 选择（教学模型，含 backup 300 与系统进程负分跳过） | `knowledge/01-ams-process-priority.md` |
 
 ## CI 怎么跑
 
 - Python：`cd code/python && python -m pytest -q tests`
-- Python 微基准（性能预算断言）：`cd code/python && python benchmarks/bench_watermark.py && python benchmarks/bench_parsers.py && python benchmarks/bench_policy.py`（输出 `BENCH ...` 行，超预算即失败）
+- Python 微基准（性能预算断言）：`cd code/python && python benchmarks/bench_watermark.py && python benchmarks/bench_parsers.py && python benchmarks/bench_policy.py && python benchmarks/bench_config.py`（输出 `BENCH ...` 行，超预算即失败）
 - C：`gcc -std=c11 -Wall -Wextra -Werror` 编译 `test_psi_parse.c` 与 `psi_monitor.c` 并运行
 - Java：`javac` 编译 `OomAdjSimulator.java`，`java OomAdjSimulator` 运行自测
 - 采集脚本：`bash -n scripts/mem_snapshot.sh` + `python -m py_compile scripts/*.py` + 用 fixture 跑 `scripts/meminfo_diff.py`、`scripts/parse_lmkd.py`；`scripts/mem_snapshot.sh` 额外采集 `zram mm_stat`、`/proc/vmstat`、`/proc/cgroups`、`cached_apps_freezer`、`logcat -s lmkd`，支撑 lab01~lab04 数据闭环

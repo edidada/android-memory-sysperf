@@ -82,8 +82,9 @@ ZRAM 是一个**内存里的块设备**，充当压缩 swap：
 
 ### 2.3 Android 的 swap 演进
 
-- Android 11 前后开始用 ZRAM + swap 来提升多任务留存；
-- Android 13/14+ 引入 memory offloading / zram writeback 等方向（把冷页写到闪存），具体以 AOSP 与厂商实现为准；
+- ZRAM（内存内压缩 swap）并不是 Android 11 才引入：早期 Android（Android 4.x~5.x 起，Nexus 系列就用 zram 做 swap）已普遍使用 ZRAM，只是当时容量与策略较保守；
+- Android 11 前后的变化是**策略协同**：引入 PSI 驱动回收、`zram writeback`（把冷页写回闪存）、以及更积极的 swap 调参来提升多任务留存；
+- Android 13/14+ 引入 memory offloading 等方向（把冷页/冷进程内存卸载到闪存或远端），具体以 AOSP 与厂商实现为准；
 - Android 15 引入 16KB page size 设备，会改变页粒度相关的内存开销（见 `knowledge/07-android-14-16-memory-changes.md`）。
 
 ## 3. 从 App 视角理解 swap 与卡顿

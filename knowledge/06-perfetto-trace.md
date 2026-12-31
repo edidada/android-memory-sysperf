@@ -29,7 +29,9 @@ adb pull /data/misc/perfetto-traces/trace.pftrace .
 # 抓完上传 https://ui.perfetto.dev 或用 trace_processor 分析
 ```
 
-> 也可以用 config 文件（pbtxt），更精细地选择数据源与 buffer。`code/python/sysperf/perfetto_config.py` 会生成一个内存场景的配置草稿。
+> 也可以用 config 文件（pbtxt），更精细地选择数据源与 buffer。`code/python/sysperf/perfetto_config.py` 会生成一个内存场景的配置草稿：包含一个 `buffers { size_kb / fill_policy: RING_BUFFER }`、`duration_ms`，每个 `data_sources` 项都带 `target_buffer: 0`（指向第 0 个 buffer，`target_buffer` 缺省时 perfetto 不会把该数据源的数据写进任何 buffer，抓出来是空 trace）。
+>
+> 合法数据源名示例：`linux.ftrace`、`linux.sys_stats`、`linux.proc_stats`、`linux.psitop`（PSI）、`android.java_hprof`、`android.packages_list`；写错名字（如 `java_heap`）在 trace_processor 侧会直接报 unknown data source 或静默无数据。
 
 ### 2.2 数据源（datasource）怎么选
 
@@ -39,7 +41,7 @@ adb pull /data/misc/perfetto-traces/trace.pftrace .
 | 冷启动慢 | `am`、`dalvik`、`binder_driver`、`sched`、`mm_event` |
 | Binder 耗时 | `binder_driver` |
 | 内存压力/回收 | `mm_event`、`kmem`（部分事件）、`ps`（进程状态） |
-| Java 堆 / GC | `dalvik`（GC、锁、类加载）、`java_heap`? 视版本 |
+| Java 堆 / GC | `dalvik`（GC、锁、类加载）、`android.java_hprof`（Java 堆 dump 数据源，配合 heapprofd 配置使用；`java_heap` 不是合法数据源名） |
 | native 堆 | `heapprofd`（单独配置） |
 
 ### 2.3 分析三板斧

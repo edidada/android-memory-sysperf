@@ -49,8 +49,8 @@ lmkd 会通过 PSI monitor（`open("/proc/pressure/memory")` + `POLLPRI` 事件�
 | `ro.lmk.swap_free_low_percentage` | swap 余量低于此比例视为 swap 不足 | 10 |
 | `ro.lmk.thrashing_limit` | refault 比例阈值（抖动判断） | low-RAM 30 / 高端 100 |
 | `ro.lmk.thrashing_limit_decay` | 抖动阈值衰减 | low-RAM 50 / 高端 10 |
-| `ro.lmk.psi_partial_stall_ms` | 触发 low（MEDIUM）通知的 partial stall 阈值 | low-RAM 200 / 高端 70 |
-| `ro.lmk.psi_complete_stall_ms` | 触发 critical 通知的 complete stall 阈值 | 700 |
+| `ro.lmk.psi_partial_stall_ms` | 触发 low 通知的 **partial stall**（对应 `some`）阈值；在 lmkd 内部压力等级里对应 **MEDIUM** | low-RAM 200 / 高端 70 |
+| `ro.lmk.psi_complete_stall_ms` | 触发 critical 通知的 **complete stall**（对应 `full`）阈值，对应内部压力等级 **CRITICAL** | 700 |
 | `ro.lmk.pressure_after_kill_min_score` | kill 后仍不足时阻止继续杀关键进程的最小 score | 0 |
 | `ro.lmk.direct_reclaim_threshold_ms` | 判定卡在 direct reclaim 的时长阈值 | 0（禁用） |
 | `ro.lmk.swap_compression_ratio` | 估算可换出数据时的压缩比 | 1 |
