@@ -6,21 +6,24 @@
 “两个参数一起改会怎样”：例如把 `ro.lmk.thrashing_limit` 调低、同时把 PSI 反压阈值也调低，谁先让策略杀进程？
 反压提前回收把 direct 步摊平以后，thrashing 门槛还有没有机会触发？本模块把这类问题做成可单测的笛卡尔积扫描：
 
-- 轴（axis）是「参数名 → 取值序列」，支持四种写法：
+- 轴（axis）是「参数名 → 取值序列」，支持五种写法：
   - `ro.lmk.<属性>`（`lmkd_props.PROPERTY_SPECS` 的 18 个属性名，经 `FIELD_TO_PROPERTY` 归一成 `lmkd.<字段>`）；
   - `lmkd.<LmkdConfig 字段>`（如 `lmkd.thrashing_limit`、`lmkd.lowmem_min_oom_score`）；
   - `backpressure.<PsiBackpressureConfig 字段>`：`some_threshold / full_threshold / target_margin_kb` 以及反压换出代价系数 `swap_cost_some_per_mb / compress_ms_per_mb`；
-  - `swap_cost.<SwapCostConfig 字段>`：全部换出代价模型 `swap_cost_some_per_mb / compress_ms_per_mb / scope`（`scope ∈ {"all", "backpressure"}`，见 knowledge/12 7.10 节）。
+  - `swap_cost.<SwapCostConfig 字段>`：全部换出代价模型 `swap_cost_some_per_mb / compress_ms_per_mb / scope`（`scope ∈ {"all", "backpressure"}`，见 knowledge/12 7.10 节）；
+  - `sim.<SimConfig 标量数值字段>`：`zram_limit_kb / compress_ratio / low_watermark_kb / min_watermark_kb / mem_total_kb / swap_total_kb / kill_timeout_ms / reclaim_adj_threshold / psi_kill_level / direct_reclaim_step_ms / refault_kb_per_step`（见 knowledge/12 7.11 节；嵌套配置 `lmkd / psi / psi_backpressure / refault / swap_cost`、bool 与字符串字段不可作轴）。
 - `run_grid(base, processes_factory, steps, axes, *, free_kb=None, max_points=256)` 对每个组合：
   `make_config` → 新建 `MemorySimulator`（进程由 `processes_factory()` 每次重新构造）→ `run(steps)` →
   收集 `summary()` 与出现 kill 的步序号；
-- `WhatIfResult` 提供 `find` / `values` / `best` / `marginal`（单轴均值 = 主效应）/ `pivot`（两轴交叉表 = 交互）/ `rows`。
+- `WhatIfResult` 提供 `find` / `values` / `best` / `marginal`（单轴均值 = 主效应）/ `pivot`（两轴交叉表 = 交互）/
+  `pivot3`（三轴交叉表）/ `score`（多指标 min–max 归一化加权评分排名）/ `rows`。
 
 约束（都会抛 `ValueError`，信息里带出错的轴或组合）：
 - `axes` 不能为空；每个轴的取值不能为空；轴名归一后不能重复；总点数不能超过 `max_points`（默认 256）；
 - 用 `lmkd.*` / `ro.lmk.*` 轴要求 `base.lmkd` 已设置（扫描只在策略模式下有意义）；
 - 用 `backpressure.*` 轴要求 `base.psi_backpressure` 已设置（且 `base.psi` 非 None，由 `MemorySimulator` 校验）；
 - 用 `swap_cost.*` 轴要求 `base.swap_cost` 已设置（`SwapCostConfig`，同样要求 `base.psi` 非 None）；
+- `sim.*` 轴无前提条件（`SimConfig` 字段总有默认值），取值合法性由 `MemorySimulator` 构造时校验；
 - 某个组合本身非法（如 `lowmem_min_oom_score=150`、`some_threshold=150`）时，异常信息以
   `参数组合 {...} 非法:` 开头，保留原始 `ValueError` 说明作为 `__cause__`。
 
@@ -30,7 +33,7 @@ from __future__ import annotations
 
 import itertools
 from dataclasses import dataclass, fields, replace
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from .lmkd_policy import LmkdConfig
 from .lmkd_props import PROPERTY_SPECS
@@ -42,6 +45,12 @@ from .swap_cost import SwapCostConfig
 LMKD_FIELDS = frozenset(f.name for f in fields(LmkdConfig))
 BACKPRESSURE_FIELDS = frozenset(f.name for f in fields(PsiBackpressureConfig))
 SWAP_COST_FIELDS = frozenset(f.name for f in fields(SwapCostConfig))
+# SimConfig 自身可作为轴的标量数值字段（排除 bool、str 与嵌套配置对象）
+SIM_FIELDS = frozenset(
+    f.name
+    for f in fields(SimConfig)
+    if not isinstance(f.default, bool) and isinstance(f.default, (int, float))
+)
 
 # 派生指标（不在 summary 里）
 DERIVED_METRICS = ("first_kill_step", "kill_steps")
@@ -51,15 +60,17 @@ DEFAULT_MAX_POINTS = 256
 LMKD_AXIS_PREFIX = "lmkd."
 BACKPRESSURE_AXIS_PREFIX = "backpressure."
 SWAP_COST_AXIS_PREFIX = "swap_cost."
+SIM_AXIS_PREFIX = "sim."
 
 
 def normalize_axis(name: str) -> Tuple[str, str]:
-    """把轴名归一成 `(kind, field)`，kind ∈ {"lmkd", "backpressure", "swap_cost"}。
+    """把轴名归一成 `(kind, field)`，kind ∈ {"lmkd", "backpressure", "swap_cost", "sim"}。
 
     - `ro.lmk.<属性>`（`PROPERTY_SPECS` 内）→ `("lmkd", <LmkdConfig 字段>)`；
     - `lmkd.<字段>` → `("lmkd", <字段>)`（字段必须在 `LmkdConfig` 里）；
     - `backpressure.<字段>` → `("backpressure", <字段>)`（`PsiBackpressureConfig` 字段：some/full 阈值、目标余量、换出代价系数）；
     - `swap_cost.<字段>` → `("swap_cost", <字段>)`（`SwapCostConfig` 字段：两代价系数与 scope）；
+    - `sim.<字段>` → `("sim", <字段>)`（`SimConfig` 的标量数值字段，如 `zram_limit_kb` / `compress_ratio` / `low_watermark_kb`）；
     - 其他写法 → `ValueError`。
     """
     if not isinstance(name, str) or not name:
@@ -82,13 +93,18 @@ def normalize_axis(name: str) -> Tuple[str, str]:
         if field not in SWAP_COST_FIELDS:
             raise ValueError(f"未知的 SwapCostConfig 字段: {name}")
         return "swap_cost", field
+    if name.startswith(SIM_AXIS_PREFIX):
+        field = name[len(SIM_AXIS_PREFIX):]
+        if field not in SIM_FIELDS:
+            raise ValueError(f"未知的 SimConfig 轴字段: {name}")
+        return "sim", field
     raise ValueError(
-        f"无法识别的轴名 {name!r}（支持 ro.lmk.* 属性、lmkd.<LmkdConfig 字段>、backpressure.<字段>、swap_cost.<字段>）"
+        f"无法识别的轴名 {name!r}（支持 ro.lmk.* 属性、lmkd.<LmkdConfig 字段>、backpressure.<字段>、swap_cost.<字段>、sim.<字段>）"
     )
 
 
 def canonical_axis_name(name: str) -> str:
-    """轴名的规范写法：`lmkd.<字段>` / `backpressure.<字段>` / `swap_cost.<字段>`（`ro.lmk.*` 会被映射成 `lmkd.<字段>`）。"""
+    """轴名的规范写法：`lmkd.<字段>` / `backpressure.<字段>` / `swap_cost.<字段>` / `sim.<字段>`（`ro.lmk.*` 会被映射成 `lmkd.<字段>`）。"""
     kind, field = normalize_axis(name)
     return f"{kind}.{field}"
 
@@ -97,10 +113,12 @@ def make_config(base: SimConfig, params: Dict[str, Any]) -> SimConfig:
     """按 `params`（轴名 → 值）替换 `base` 得到新配置，`base`（frozen）不被修改。
 
     `lmkd.*` / `ro.lmk.*` 轴要求 `base.lmkd` 非 None，`backpressure.*` 轴要求 `base.psi_backpressure`
-    非 None，`swap_cost.*` 轴要求 `base.swap_cost` 非 None，否则 `ValueError`。`LmkdConfig` 的字段校验在
-    `replace` 时立即触发；`PsiBackpressureConfig` / `SwapCostConfig` 的取值校验在构造
-    `MemorySimulator` 时触发（`validate_backpressure_config` / `validate_swap_cost_config`）。
+    非 None，`swap_cost.*` 轴要求 `base.swap_cost` 非 None，否则 `ValueError`；`sim.*` 轴直接替换
+    `SimConfig` 自身字段、无前提条件。`LmkdConfig` 的字段校验在 `replace` 时立即触发；
+    `PsiBackpressureConfig` / `SwapCostConfig` 与 `SimConfig` 的取值校验在构造
+    `MemorySimulator` 时触发（`_validate_config` / `validate_backpressure_config` / `validate_swap_cost_config`）。
     """
+    sim_updates: Dict[str, Any] = {}
     lmkd_updates: Dict[str, Any] = {}
     bp_updates: Dict[str, Any] = {}
     swap_cost_updates: Dict[str, Any] = {}
@@ -110,9 +128,13 @@ def make_config(base: SimConfig, params: Dict[str, Any]) -> SimConfig:
             lmkd_updates[field] = value
         elif kind == "backpressure":
             bp_updates[field] = value
-        else:
+        elif kind == "swap_cost":
             swap_cost_updates[field] = value
+        else:
+            sim_updates[field] = value
     cfg = base
+    if sim_updates:
+        cfg = replace(cfg, **sim_updates)
     if lmkd_updates:
         if cfg.lmkd is None:
             raise ValueError("lmkd.* / ro.lmk.* 轴需要 base 配置已设置 lmkd（LmkdConfig）")
@@ -249,6 +271,86 @@ class WhatIfResult:
             for vb in self.axis_values[cb]:
                 vals = cells.get((va, vb), [])
                 out[(va, vb)] = sum(vals) / len(vals) if vals else 0.0
+        return out
+
+    def pivot3(
+        self, axis_a: str, axis_b: str, axis_c: str, metric: str
+    ) -> Dict[Tuple[Any, Any, Any], float]:
+        """三轴交叉表：`(a 取值, b 取值, c 取值) → 指标均值`（其余轴取均值；键按 `axis_values` 顺序展开）。"""
+        ca = self._require_axis(axis_a)
+        cb = self._require_axis(axis_b)
+        cc = self._require_axis(axis_c)
+        if len({ca, cb, cc}) != 3:
+            raise ValueError("pivot3 需要三个不同的轴")
+        cells: Dict[Tuple[Any, Any, Any], List[float]] = {}
+        for p in self.points:
+            key = (p.params[ca], p.params[cb], p.params[cc])
+            cells.setdefault(key, []).append(_numeric(metric_value(p, metric), metric))
+        out: Dict[Tuple[Any, Any, Any], float] = {}
+        for va in self.axis_values[ca]:
+            for vb in self.axis_values[cb]:
+                for vc in self.axis_values[cc]:
+                    vals = cells.get((va, vb, vc), [])
+                    out[(va, vb, vc)] = sum(vals) / len(vals) if vals else 0.0
+        return out
+
+    def score(
+        self,
+        weights: Mapping[str, float],
+        *,
+        maximize: Sequence[str] = (),
+    ) -> List[Tuple[WhatIfPoint, float]]:
+        """多指标加权评分：每个指标先在网格内做 min–max 归一化到 `[0, 1]`，再按 `weights` 加权求和。
+
+        - 默认所有指标「越小越好」：`norm = (x − min) / (max − min)`；列在 `maximize` 里的指标
+          「越大越好」：`norm = (max − x) / (max − min)`；某指标在所有点上取值相同（`max == min`）→ `norm = 0.0`；
+        - 得分越小越好：`score = round(Σ weight × norm, 6)`；返回 `[(point, score), ...]`，按 score 升序
+          （稳定排序，并列保持网格顺序）；
+        - 校验：`weights` 为空、权重非数值 / 为负、`maximize` 含不在 `weights` 里的指标、指标未知或指标在
+          某点为 `None`（如无 kill 时的 `first_kill_step`）→ `ValueError`。
+        """
+        if not weights:
+            raise ValueError("weights 不能为空")
+        names = list(weights.keys())
+        w: Dict[str, float] = {}
+        for name in names:
+            val = weights[name]
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
+                raise ValueError(f"权重 {name!r} 不是数值: {val!r}")
+            if val < 0:
+                raise ValueError(f"权重 {name!r} 不能为负: {val!r}")
+            w[name] = float(val)
+        max_set = set(maximize)
+        extra = sorted(max_set - set(names))
+        if extra:
+            raise ValueError(f"maximize 含有不在 weights 中的指标: {extra[0]!r}")
+        if not self.points:
+            return []
+        raw: Dict[str, List[float]] = {}
+        for name in names:
+            vals: List[float] = []
+            for p in self.points:
+                v = metric_value(p, name)
+                if v is None:
+                    raise ValueError(f"指标 {name!r} 在该点为 None，无法评分")
+                vals.append(_numeric(v, name))
+            raw[name] = vals
+        lo = {n: min(vs) for n, vs in raw.items()}
+        hi = {n: max(vs) for n, vs in raw.items()}
+        out: List[Tuple[WhatIfPoint, float]] = []
+        for i, p in enumerate(self.points):
+            total = 0.0
+            for name in names:
+                span = hi[name] - lo[name]
+                if span <= 0.0:
+                    norm = 0.0
+                elif name in max_set:
+                    norm = (hi[name] - raw[name][i]) / span
+                else:
+                    norm = (raw[name][i] - lo[name]) / span
+                total += w[name] * norm
+            out.append((p, round(total, 6)))
+        out.sort(key=lambda item: item[1])
         return out
 
     def rows(self, metrics: Sequence[str]) -> List[Dict[str, Any]]:

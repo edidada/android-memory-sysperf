@@ -7,6 +7,9 @@
 - whatif_joint_grid：2×2×2 = 8 点联合网格（`ro.lmk.lowmem_min_oom_score` × `ro.lmk.swap_compression_ratio`
   × `backpressure.some_threshold`），每点回放 100 进程 × 100 步（策略模式 + PSI + 反压 + 固定空闲 600_000 kB），
   含每点 `MemorySimulator.summary()` 聚合、kill 步序号提取与 `WhatIfResult` 构建
+- whatif_sim_axis_grid：`sim.*` 轴（`sim.compress_ratio` × `sim.zram_limit_kb` × `sim.low_watermark_kb`）
+  3 轴 8 点网格 × 200 轮，每轮 1 步回放（走查 H：swapped_kb [40,40,200,400,80,80,134,267]）
+- whatif_pivot3_score：同一 8 点网格上 5 000 轮 `pivot3()` + `score()`（三轴交叉表 + 多指标 min–max 加权评分）
 
 用法（在 code/python 目录下）:
     python benchmarks/bench_whatif.py
@@ -28,6 +31,8 @@ from sysperf.reclaim_sim import SimConfig, SimProcess  # noqa: E402
 # 预算故意宽松，只用于拦住数量级退化（CI runner 性能有波动）
 MAKE_CONFIG_BUDGET_MS = 1000.0  # 20 000 次 make_config
 JOINT_GRID_BUDGET_MS = 3000.0   # 8 点 × (100 进程 × 100 步) 回放 + summary 聚合
+SIM_AXIS_GRID_BUDGET_MS = 1500.0  # 200 轮 × 8 点 × 1 步（sim.* 三轴网格）
+PIVOT3_SCORE_BUDGET_MS = 1500.0   # 5 000 轮 pivot3 + score（8 点网格）
 
 failures: list[str] = []
 
@@ -147,9 +152,112 @@ def bench_joint_grid() -> None:
     check_budget("whatif_joint_grid", elapsed, JOINT_GRID_BUDGET_MS, detail)
 
 
+def _sim_axis_config() -> SimConfig:
+    """走查 H 基准配置：只靠水位触发 kswapd 换出，无 PSI / 无 lmkd 策略。"""
+    return SimConfig(
+        mem_total_kb=10_000,
+        low_watermark_kb=500,
+        min_watermark_kb=300,
+        zram_limit_kb=1024,
+        compress_ratio=2.0,
+        kill_timeout_ms=1_000,
+        reclaim_adj_threshold=900,
+    )
+
+
+def _sim_axis_processes() -> list[SimProcess]:
+    return [SimProcess("com.example.cached", 100, 900, anon_kb=2_400, file_kb=0, state=CACHED)]
+
+
+SIM_AXES = {
+    "sim.compress_ratio": (2.0, 4.0),
+    "sim.zram_limit_kb": (20, 1024),
+    "sim.low_watermark_kb": (500, 600),
+}
+SIM_STEPS = [(0, 600)]
+SIM_EXPECTED_SWAPPED = [40, 40, 200, 400, 80, 80, 134, 267]
+SIM_EXPECTED_ZRAM = [20, 20, 100, 200, 20, 20, 33, 66]
+
+
+def bench_sim_axis_grid() -> None:
+    """sim.* 三轴 8 点网格 × 200 轮（走查 H）。"""
+    iterations = 200
+    start = time.perf_counter()
+    total_swapped = 0
+    result = None
+    for _ in range(iterations):
+        result = run_grid(
+            _sim_axis_config(), _sim_axis_processes, SIM_STEPS, SIM_AXES, free_kb=1_000
+        )
+        total_swapped += sum(p.summary["swapped_kb"] for p in result.points)
+    elapsed = (time.perf_counter() - start) * 1000.0
+
+    assert result is not None
+    assert result.axis_names == (
+        "sim.compress_ratio",
+        "sim.zram_limit_kb",
+        "sim.low_watermark_kb",
+    )
+    assert len(result) == 8
+    assert [p.summary["swapped_kb"] for p in result.points] == SIM_EXPECTED_SWAPPED
+    assert [p.summary["zram_used_kb"] for p in result.points] == SIM_EXPECTED_ZRAM
+    assert [p.summary["kills"] for p in result.points] == [0] * 8
+    assert total_swapped == sum(SIM_EXPECTED_SWAPPED) * iterations
+    detail = (
+        f"{iterations} rounds × 8 points × 1 step (sim.compress_ratio × sim.zram_limit_kb × "
+        f"sim.low_watermark_kb), avg {elapsed / (iterations * 8):.3f} ms/point, "
+        f"swapped_kb={SIM_EXPECTED_SWAPPED}"
+    )
+    check_budget("whatif_sim_axis_grid", elapsed, SIM_AXIS_GRID_BUDGET_MS, detail)
+
+
+def bench_pivot3_score() -> None:
+    """8 点网格上 5 000 轮 pivot3() + score()（三轴交叉表 + 多指标归一化加权评分）。"""
+    result = run_grid(
+        _sim_axis_config(), _sim_axis_processes, SIM_STEPS, SIM_AXES, free_kb=1_000
+    )
+    iterations = 5_000
+    start = time.perf_counter()
+    total = 0.0
+    cells = {}
+    ranked = []
+    for _ in range(iterations):
+        cells = result.pivot3(
+            "sim.compress_ratio", "sim.zram_limit_kb", "sim.low_watermark_kb", "swapped_kb"
+        )
+        ranked = result.score({"swapped_kb": 1.0, "zram_used_kb": 1.0})
+        total += cells[(4.0, 1024, 600)] + ranked[0][1]
+    elapsed = (time.perf_counter() - start) * 1000.0
+
+    assert len(cells) == 8
+    assert cells[(4.0, 1024, 600)] == 267.0
+    assert cells[(2.0, 20, 500)] == 40.0
+    assert ranked[0][0].params == {
+        "sim.compress_ratio": 2.0,
+        "sim.zram_limit_kb": 20,
+        "sim.low_watermark_kb": 500,
+    }
+    assert ranked[0][1] == 0.0
+    assert ranked[-1][1] == 2.0
+    assert ranked[-1][0].params == {
+        "sim.compress_ratio": 2.0,
+        "sim.zram_limit_kb": 1024,
+        "sim.low_watermark_kb": 600,
+    }
+    assert total == 267.0 * iterations
+    detail = (
+        f"{iterations} × (pivot3 + score) on 8-point grid, "
+        f"avg {elapsed / iterations * 1000.0:.2f} us/call, "
+        f"top1={ranked[0][1]} worst={ranked[-1][1]} pivot3[(4.0,1024,600)]={cells[(4.0, 1024, 600)]}"
+    )
+    check_budget("whatif_pivot3_score", elapsed, PIVOT3_SCORE_BUDGET_MS, detail)
+
+
 def main() -> int:
     bench_make_config()
     bench_joint_grid()
+    bench_sim_axis_grid()
+    bench_pivot3_score()
     if failures:
         print("BENCH WHATIF FAILED: " + "; ".join(failures))
         return 1

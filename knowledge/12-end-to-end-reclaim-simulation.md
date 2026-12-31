@@ -8,13 +8,14 @@
 > `code/python/sysperf/psi_dynamics.py`（PSI some/full 动态教学模型与反压判定器 `PsiBackpressure`，
 > 第 7 节的 PSI 触发路径、第 7.4 节的反压回收、第 7.9 节的反压换出代价系数）、
 > `code/python/sysperf/swap_cost.py`（换出代价模型 `SwapCostConfig` / `SwapCostModel`，第 7.10 节）、
-> `code/python/sysperf/lmkd_whatif.py`（参数联合 what-if 扫描 `run_grid` / `WhatIfResult`，第 7.8 节）、
+> `code/python/sysperf/lmkd_whatif.py`（参数联合 what-if 扫描 `run_grid` / `WhatIfResult`：`lmkd.*` / `backpressure.*` / `swap_cost.*` / `sim.*` 轴 + `pivot` / `pivot3` / `score`，第 7.8、7.11 节）、
 > `code/python/sysperf/cost_benefit.py`（代价-收益联合扫描预设 `run_cost_benefit_scan` / `CostBenefitRow` / `pareto`，第 7.10 节）。
 > 微基准：`code/python/benchmarks/bench_sim.py`（含策略模式回放 `sim_lmkd_strategy_cycle`）、
 > `code/python/benchmarks/bench_psi.py`（`psi_observe / psi_sim_rounds /
 > psi_direct_full_rounds / psi_backpressure_rounds / psi_backpressure_cost_helpers /
 > psi_backpressure_cost_rounds`）、
-> `code/python/benchmarks/bench_whatif.py`（`whatif_make_config / whatif_joint_grid`）、
+> `code/python/benchmarks/bench_whatif.py`（`whatif_make_config / whatif_joint_grid /
+> whatif_sim_axis_grid / whatif_pivot3_score`）、
 > `code/python/benchmarks/bench_cost_benefit.py`（`swap_cost_all_rounds / cost_benefit_grid`），
 > GitHub Actions 运行，输出性能数据）。
 
@@ -643,12 +644,12 @@ thrashing 门槛还有没有机会触发？`code/python/sysperf/lmkd_whatif.py` 
 
 | 概念 | 说明 |
 | --- | --- |
-| 轴（axis） | `参数名 → 取值序列`。支持三种写法：`ro.lmk.<属性>`（`lmkd_props.PROPERTY_SPECS` 的 18 个属性，经 `FIELD_TO_PROPERTY` 归一成 `lmkd.<字段>`）、`lmkd.<LmkdConfig 字段>`、`backpressure.<PsiBackpressureConfig 字段>`（`some_threshold / full_threshold / target_margin_kb`） |
+| 轴（axis） | `参数名 → 取值序列`。支持五种写法：`ro.lmk.<属性>`（`lmkd_props.PROPERTY_SPECS` 的 18 个属性，经 `FIELD_TO_PROPERTY` 归一成 `lmkd.<字段>`）、`lmkd.<LmkdConfig 字段>`、`backpressure.<PsiBackpressureConfig 字段>`（`some_threshold / full_threshold / target_margin_kb` 及 7.9 节代价系数）、`swap_cost.<SwapCostConfig 字段>`（7.10 节）、`sim.<SimConfig 标量数值字段>`（7.11 节：`zram_limit_kb / compress_ratio / low_watermark_kb` 等 11 个字段） |
 | `normalize_axis(name)` / `canonical_axis_name(name)` | 轴名归一：`ro.lmk.thrashing_limit` → `("lmkd", "thrashing_limit")` / `"lmkd.thrashing_limit"`；未知轴名抛 `ValueError` |
-| `make_config(base, params)` | `dataclasses.replace` 生成新 `SimConfig`（`base` 是 frozen 不被改）；`lmkd.*` 轴要求 `base.lmkd` 非 None、`backpressure.*` 轴要求 `base.psi_backpressure` 非 None；`LmkdConfig` 校验在 `replace` 时立即触发 |
+| `make_config(base, params)` | `dataclasses.replace` 生成新 `SimConfig`（`base` 是 frozen 不被改）；`lmkd.*` 轴要求 `base.lmkd` 非 None、`backpressure.*` 轴要求 `base.psi_backpressure` 非 None、`swap_cost.*` 轴要求 `base.swap_cost` 非 None（`sim.*` 无前提）；`LmkdConfig` 校验在 `replace` 时立即触发 |
 | `run_grid(base, processes_factory, steps, axes, *, free_kb=None, max_points=256)` | 对 `axes` 的笛卡尔积逐点回放并返回 `WhatIfResult`。校验：`axes` 非空 / 取值非空 / 归一后不重复 / 总点数 ≤ `max_points`；某个组合非法时抛 `ValueError("参数组合 {...} 非法: ...")` 并保留原始异常为 `__cause__` |
 | `WhatIfPoint` | `params`（规范轴名 → 取值）、`summary`（`MemorySimulator.summary()` 原样）、`kill_steps`（出现任一 `KillEvent` 的步序号，1-based，tuple）；派生属性 `first_kill_step`（无 kill 为 `None`） |
-| `WhatIfResult` | `len()`、`find({...})`（可只给部分轴，必须唯一；未匹配 `KeyError`）、`values(metric)`、`best(metric, minimize=True)`、`marginal(axis, metric)`（单轴均值 = 主效应）、`pivot(axis_a, axis_b, metric)`（两轴交叉表）、`rows(metrics)`（表格行） |
+| `WhatIfResult` | `len()`、`find({...})`（可只给部分轴，必须唯一；未匹配 `KeyError`）、`values(metric)`、`best(metric, minimize=True)`、`marginal(axis, metric)`（单轴均值 = 主效应）、`pivot(axis_a, axis_b, metric)`（两轴交叉表）、`pivot3(a, b, c, metric)`（三轴交叉表，7.11 节）、`score(weights, maximize=())`（多指标 min–max 归一化加权评分排名，7.11 节）、`rows(metrics)`（表格行） |
 | 指标名（metric） | `summary()` 里的任意字段；派生指标 `first_kill_step`（首次 kill 的步序号，可能为 `None`）、`kill_steps`（出现 kill 的步数）。`marginal` / `pivot` / `best` 只接受数值（`None` 抛 `ValueError`） |
 
 **走查 D：2×2 联合网格（`tests/test_lmkd_whatif.py::test_joint_grid_hand_traced_4_points`）**
@@ -710,7 +711,7 @@ MEDIUM 下只有 `thrashing_pct > 有效 thrashing_limit` 才放行杀进程。
 
 - 扫描的是教学模型（`SimConfig` + `LmkdStrategy`），结论是方向性的：合成 trace 换成真机 `dumpsys` / PSI 回放才有标定意义；
 - `processes_factory` 每个点重新构造进程，进程状态不会跨点串联（真机调参是多轮独立采样，这一点一致）；
-- 只扫 `LmkdConfig` / `PsiBackpressureConfig` / `SwapCostConfig` 字段；`SimConfig` 自身的 `compress_ratio / zram_limit_kb / low_watermark_kb` 还没做成轴（可直接改 `base` 后重扫）；
+- 只扫 `LmkdConfig` / `PsiBackpressureConfig` / `SwapCostConfig` 字段（`SimConfig` 自身的 `zram_limit_kb / compress_ratio / low_watermark_kb` 等标量字段已由 7.11 节的 `sim.*` 轴纳入，可做 `zram_limit_kb × compress_ratio × low_watermark_kb` 三轴交叉表）；
 - 每个点的 `summary()` 只保留聚合值，逐 `StepResult` 不进入 `WhatIfPoint`（需要逐步对比时直接用 `MemorySimulator` 跑单点）。
 
 ### 7.9 PSI 反压换出代价建模：换出不是免费的（`swap_cost_some_per_mb` / `compress_ms_per_mb`）
@@ -854,6 +855,75 @@ zram 换入缺页（swap-in）、写回（writeback）、`watermark_boost` 与 p
 联合扫描仍限定 `some_threshold × swap_cost_some_per_mb` 两轴，`zram_limit_kb` / `compress_ratio` / `target_margin_kb` 可另行用 `run_grid` 组合；
 所有系数与阈值都是教学取值，不能当作真机标定结论。
 
+### 7.11 what-if 轴扩展到 `sim.*`（zram / 水位参数）+ 三轴交叉表 `pivot3` + 多指标加权评分 `score`
+
+7.8 节的联合扫描只能改 `LmkdConfig` / `PsiBackpressureConfig` / `SwapCostConfig` 三组参数，`SimConfig` 自己的
+`zram_limit_kb / compress_ratio / low_watermark_kb` 要改只能手改 `base` 重扫；`pivot` 只支持两轴，也没有把多个指标
+合成一个排名的工具（7.10 节的 `pareto` 只服务代价-收益预设）。本节在 `lmkd_whatif.py` 上补齐三件事：
+
+| 对象 | 口径 |
+| --- | --- |
+| `SIM_FIELDS` / `sim.<字段>` 轴 | 由 `dataclasses.fields(SimConfig)` 推导的 11 个标量数值字段：`mem_total_kb / low_watermark_kb / min_watermark_kb / zram_limit_kb / compress_ratio / kill_timeout_ms / reclaim_adj_threshold / psi_kill_level / swap_total_kb / direct_reclaim_step_ms / refault_kb_per_step`；排除 bool（`kill_heaviest`）、str（`lmkd_thrashing_source`）与嵌套配置（`lmkd / psi / psi_backpressure / refault / swap_cost`）；未知字段 `ValueError("未知的 SimConfig 轴字段: ...")` |
+| `normalize_axis("sim.<字段>")` / `canonical_axis_name` | 返回 `("sim", <字段>)` / `"sim.<字段>"`；`make_config` 直接 `replace(cfg, **sim_updates)`（无前提条件，`SimConfig()` 默认配置也能扫）；取值合法性由 `MemorySimulator` 构造时的 `_validate_config` 校验，非法组合由 `run_grid` 包成 `参数组合 {...} 非法: ...` |
+| `WhatIfResult.pivot3(axis_a, axis_b, axis_c, metric)` | 三轴交叉表：`(a 取值, b 取值, c 取值) → 指标均值`（其余轴取均值）；键按 `axis_values` 顺序展开（a 最慢、c 最快）；轴重复 `ValueError("pivot3 需要三个不同的轴")`，未知轴 / 未知指标同 `pivot` |
+| `WhatIfResult.score(weights, *, maximize=())` | 多指标加权评分：每个指标先在网格内 min–max 归一化到 `[0, 1]`——默认「越小越好」`norm = (x − min) / (max − min)`，列在 `maximize` 里的指标「越大越好」`norm = (max − x) / (max − min)`，`max == min` → `0.0`；`score = round(Σ weight × norm, 6)`，返回 `[(point, score), ...]` 按 score 升序（稳定排序，并列保持网格顺序）；空 `weights` / 权重非数值或为负 / `maximize` 含不在 `weights` 的指标 / 未知指标 / 指标为 `None`（如无 kill 时 `first_kill_step`）→ `ValueError` |
+
+**走查 H：zram 参数 3 轴 8 点网格（`tests/test_whatif_sim_axis.py`）**
+
+基准：`SimConfig(mem_total_kb=10_000, low_watermark_kb=500, min_watermark_kb=300, zram_limit_kb=1024,
+compress_ratio=2.0, kill_timeout_ms=1_000, reclaim_adj_threshold=900)`（无 PSI、无 lmkd 策略）；
+进程 `com.example.cached`（pid 100、adj 900、anon 2 400、file 0、cached）；`free_kb=1_000`；步 `(0, 600)`：
+alloc 后 free 400 ∈ [300, 500) → **kswapd**，目标 low，`need = low − 400`；
+`_swap_out`：`x_need = ceil(need × ratio / (ratio − 1))`、`x = min(anon, x_need, int(zram_free × ratio))`、`cost = int(x / ratio)`、`free += x − cost`。
+轴 `sim.compress_ratio ∈ {2.0, 4.0}` × `sim.zram_limit_kb ∈ {20, 1024}` × `sim.low_watermark_kb ∈ {500, 600}`：
+
+| (ratio, zram_limit, low) | `need` | `x_need` | zram 容量 `zram_free × ratio` | 实际换出 `x` | `cost` | `swapped_kb` | `zram_used_kb` | `min_free_kb` |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| (2.0, 20, 500) | 100 | 200 | 40 | 40 | 20 | 40 | 20 | 420 |
+| (2.0, 20, 600) | 200 | 400 | 40 | 40 | 20 | 40 | 20 | 420 |
+| (2.0, 1024, 500) | 100 | 200 | 2 048 | 200 | 100 | 200 | 100 | 500 |
+| (2.0, 1024, 600) | 200 | 400 | 2 048 | 400 | 200 | 400 | 200 | 600 |
+| (4.0, 20, 500) | 100 | 134 | 80 | 80 | 20 | 80 | 20 | 460 |
+| (4.0, 20, 600) | 200 | 267 | 80 | 80 | 20 | 80 | 20 | 460 |
+| (4.0, 1024, 500) | 100 | 134 | 4 096 | 134 | 33 | 134 | 33 | 501 |
+| (4.0, 1024, 600) | 200 | 267 | 4 096 | 267 | 66 | 267 | 66 | 601 |
+
+八点 `kswapd_steps=1`、`kills=0`、`alive=1`、`first_kill_step=None`。
+`pivot3("sim.compress_ratio", "sim.zram_limit_kb", "sim.low_watermark_kb", "swapped_kb")` 即上表 8 个 `swapped_kb`；
+（再加第 4 轴 `sim.kill_timeout_ms ∈ {1_000, 2_000}` 时 `pivot3` 对第 4 轴取均值，关键格 8 个值不变。）
+
+解读：
+- **zram 上限是硬瓶颈**：`zram_limit_kb=20` 时 `int(20 × ratio)` 决定最多只能换出 40 kB（ratio 2.0）/ 80 kB（ratio 4.0），
+  把 `low_watermark_kb` 从 500 提到 600 也没有用（第 1/2 行都是 40，第 5/6 行都是 80）——此时 `low_watermark_kb` 是无效杠杆，
+  调 `zram_limit_kb` / `compress_ratio` 才有效；
+- **压缩比越高，换出越省**：`zram_limit_kb=1024` 不受限时 ratio 4.0 比 2.0 少换出近一半原始页（134 vs 200、267 vs 400），
+  因为每换出 1 kB 原始页净释放 `1 − 1/ratio` kB（4.0 → 0.75，2.0 → 0.5），zram 占用也少（33 vs 100、66 vs 200）；
+- 这正是面试官要的「zram 参数（大小 / 压缩比）× 水位参数」联动直觉：**先判断谁是瓶颈，再谈调参**。
+
+**多指标加权评分 `score`（走查 H 同 8 点）**
+
+`score({"swapped_kb": 1.0, "zram_used_kb": 1.0})`（`swapped_kb` span 360 = 40..400，`zram_used_kb` span 180 = 20..200）：
+
+| 排名 | 点 (ratio, zram_limit, low) | `swapped_kb` | `zram_used_kb` | score |
+| --- | --- | --- | --- | --- |
+| 1 | (2.0, 20, 500) / (2.0, 20, 600) | 40 | 20 | 0.0（并列，保持网格顺序） |
+| 3 | (4.0, 20, 500) / (4.0, 20, 600) | 80 | 20 | 0.111111（并列） |
+| 5 | (4.0, 1024, 500) | 134 | 33 | 0.333333 |
+| 6 | (4.0, 1024, 600) | 267 | 66 | 0.886111 |
+| 7 | (2.0, 1024, 500) | 200 | 100 | 0.888889 |
+| 8 | (2.0, 1024, 600) | 400 | 200 | 2.0 |
+
+- 加权评分只看「数量」：`(2.0, 20, 500)` 排第一是因为 zram 满（只换出 40 kB、free 420 未回到 low，换出能力受限），
+  并不代表它更优——所以 `score` 必须和 `pivot3` / `marginal` 一起看（`marginal("sim.compress_ratio", "swapped_kb") = {2.0: 170.0, 4.0: 140.25}`，
+  只能看出「4.0 换出更少」，看不出是容量瓶颈还是压缩比收益）；
+- `maximize=("swapped_kb",)` 反向归一化后 `(2.0, 1024, 600)`（400 kB）得 0.0 排第一——方向不同排名就反转，权重与方向要写清楚；
+- 权重 0 的指标不贡献得分（`{"swapped_kb": 0.0, "zram_used_kb": 1.0}` 只剩 zram 排序）；所有点取值相同的指标（`kills` 恒 0）归一化为 0.0；
+  `first_kill_step` 在无 kill 网格全为 `None`，进 `score` 会 `ValueError`。
+
+**与真实调参的差距（针对本节）**：`score` 的 min–max 归一化对离群点敏感（0/1 由网格极值决定），权重与 `maximize`
+完全由人给，不是真机 ROI/功耗折中；`sim.*` 只覆盖 `SimConfig` 标量数值字段，嵌套配置仍走各自前缀轴；
+所有结论基于教学模型，方向性可信、数值不可当标定。
+
 ## 8. 与真实内核 / LMKD 的差距
 
 1. **kswapd 是异步的**：模型里 kswapd 步把空闲补到 low 是"瞬时完成"，现实里回收速度跟不上
@@ -888,7 +958,7 @@ zram 换入缺页（swap-in）、写回（writeback）、`watermark_boost` 与 p
    默认 0.0）建模，且第 7.10 节通过 `SimConfig.swap_cost`（`SwapCostConfig`，`scope="all"` / `"backpressure"`）把代价推广到全部换出，
    并给出 `some_threshold × swap_cost_some_per_mb` 的代价-收益联合扫描预设（`cost_benefit.run_cost_benefit_scan` + 帕累托前沿），
    但代价仍只是线性近似、未建模 zram 换入与 per-cgroup PSI，`swap_cost.scope` 也只改计费不改回收节奏；
-   `SimConfig` 自身的字段（`compress_ratio` / `zram_limit_kb` / `low_watermark_kb`）尚未做成扫描轴。
+   `SimConfig` 自身的标量数值字段（`compress_ratio` / `zram_limit_kb` / `low_watermark_kb` 等 11 个）已由第 7.11 节的 `sim.*` 轴纳入联合扫描（`pivot3` 三轴交叉表 + `score` 多指标 min–max 加权评分）。
 
 ## 9. 面试问答
 
@@ -977,6 +1047,17 @@ zram 换入缺页（swap-in）、写回（writeback）、`watermark_boost` 与 p
     代价系数把峰值均值整体抬 +3.0（= 1 200 kB × 2.56/1024）；默认帕累托前沿只剩 `(6.0, 0.0)` 与 `(20.0, 0.0)`——
     同阈值下计代价点被无代价点支配，真正的权衡只在「低阈值高压缩耗时」和「高阈值低压缩耗时」之间。
     这和面试官想听的「调参要有代价-收益账本、不能只看 some 被压到多低」是同一件事。
+16. **为什么要把 zram / 水位参数也做成 what-if 轴？`pivot3` 和 `score` 各解决什么问题？**
+    只扫 lmkd / 反压 / 代价系数时 `zram_limit_kb`、`compress_ratio`、`low_watermark_kb` 只能手改 `base` 重跑；
+    7.11 节的 `sim.*` 轴（由 `dataclasses.fields(SimConfig)` 推导的 11 个标量数值字段）把它们纳入同一个 `run_grid`。
+    走查 H（`mem_total_kb=10_000`、anon 2 400、free 1 000、alloc 600 → kswapd）的 8 点网格说明要先判断瓶颈：
+    `zram_limit_kb=20` 时 `int(20 × ratio)` 把换出量卡死在 40 kB（ratio 2）/ 80 kB（ratio 4），提高 `low_watermark_kb` 完全无效；
+    `zram_limit_kb=1024` 时 ratio 4.0 比 2.0 少换出近一半原始页（134 vs 200、267 vs 400），因为净释放是 `1 − 1/ratio`。
+    `pivot3` 就是在三轴网格里看这种「谁和谁的交互决定结果」的交叉表（两轴 `pivot` 只能容纳两维）；
+    `score(weights, maximize=())` 则把多指标做 min–max 归一化后加权排名（越小越好，`maximize` 里的指标越大越好，返回按分数升序的
+    `(point, score)`）——它适合粗筛候选点，但会丢掉「为什么」：`(2.0, 20, 500)` 在 `swapped_kb + zram_used_kb` 等权下排名第一，
+    只是因为 zram 满导致只换出 40 kB（free 420 没回到 low），不代表配置更优；所以评分要配合 `pivot3` / `marginal` 解读，
+    还要注意 `first_kill_step` 在无 kill 网格里是 `None`、不能进 `score`。
 
 ## 10. 自查清单
 
@@ -1002,7 +1083,7 @@ zram 换入缺页（swap-in）、写回（writeback）、`watermark_boost` 与 p
 - [ ] 能手算 `WorkingsetThrashTracker` 跨窗衰减（`growth=44`、`windows_passed=2` → `44>>2=11`），并解释 kill 后 `reset_after_kill` 使 `refault_thrashing_pct` 归零、`refault_max_thrashing_pct` 保留峰值
 - [ ] 能说清 `SimConfig.lmkd_thrashing_source` 的两种取值与配置校验（`"refault"` 必须同时有 `lmkd` 与 `refault`），以及策略与诊断为什么共享同一个 tracker
 - [ ] 能手算走查 C 的 `refault_thrashing` 序列 `0 → 11 → 33 → 55 → 77 → 99 → 121`，并解释为什么 pgscan 口径 7 步全 `reclaim_effective` 而 refault 口径第 7 步杀进程（7.7 节）
-- [ ] 能说清 `lmkd_whatif.run_grid` 的四种轴写法（`ro.lmk.*` / `lmkd.<字段>` / `backpressure.<字段>` / `swap_cost.<字段>`）与校验（空 axes、空取值、归一重复、`max_points`、组合非法抛 `参数组合 {...} 非法`）
+- [ ] 能说清 `lmkd_whatif.run_grid` 的五种轴写法（`ro.lmk.*` / `lmkd.<字段>` / `backpressure.<字段>` / `swap_cost.<字段>` / `sim.<字段>`）与校验（空 axes、空取值、归一重复、`max_points`、组合非法抛 `参数组合 {...} 非法`）
 - [ ] 能手算走查 D 的 `(40.0, 50.0)`：第 2 步 pgscan 增量 700 / pgsteal 增量 350 → `thrashing_pct = 100.0 > 50` → kill；并解释为什么 `(6.0, 50.0)` 不杀（反压把 direct 变 kswapd）
 - [ ] 能解释 `marginal`（主效应）与 `pivot`（交叉表）在走查 D 里结论为什么不同，以及 `first_kill_step` 为 `None` 时为什么不能直接进 `marginal`（7.8 节）
 - [ ] 能说出 hit/未命中阈值时 `_apply_limit_decay` 对 refault 口径有效阈值的影响（NONE 衰减 → 更早判抖动；抖动命中 → 回升基线）
@@ -1012,3 +1093,6 @@ zram 换入缺页（swap-in）、写回（writeback）、`watermark_boost` 与 p
 - [ ] 能说清 `SimConfig.swap_cost` 的两种 scope 口径（`all` = 常规 + 反压一起计费；`backpressure` = 等价旧 `PsiBackpressureConfig` 两系数）、设了 `swap_cost` 后旧系数不再生效、以及缺 `psi` 为什么报错（7.10 节）
 - [ ] 能手算走查 F：`scope="all"` + 2.56 / 5.12 时 some 16.25 → 26.0、`swap_compress_ms=6.0`（常规 2.0 + 反压 4.0）、`backpressure_compress_ms=4.0`、`swap_cost_some=3.0`，且账本与走查 E 一致（7.10 节）
 - [ ] 能手算走查 G 的 2×2 网格四行（`peak_some` 23 / 26 / 30 / 33、`bp_compress_ms` 4 / 4 / 2 / 2、`compress_ms` 恒 6.0），并解释默认帕累托前沿为什么只剩 `(6.0, 0.0)` 与 `(20.0, 0.0)`（7.10 节）
+- [ ] 能说清 `sim.*` 轴只接受 `SimConfig` 的 11 个标量数值字段（嵌套配置 / bool / str 被拒），且无前提条件、非法取值由 `MemorySimulator` 校验后被包成 `参数组合 {...} 非法`（7.11 节）
+- [ ] 能手算走查 H：`swapped_kb` [40, 40, 200, 400, 80, 80, 134, 267]、`zram_used_kb` [20, 20, 100, 200, 20, 20, 33, 66]、`min_free_kb` [420, 420, 500, 600, 460, 460, 501, 601]，并解释 `zram_limit_kb=20` 时提高 `low_watermark_kb` 为什么无效（7.11 节）
+- [ ] 能手算走查 H 的 `score({"swapped_kb": 1.0, "zram_used_kb": 1.0})` 排名（0.0 / 0.111111 / 0.333333 / 0.886111 / 0.888889 / 2.0），并解释为什么评分第一的 `(2.0, 20, 500)` 不能直接当选（zram 满导致换出能力受限），以及 `maximize` 反向归一化与 `first_kill_step=None` 不能评分
