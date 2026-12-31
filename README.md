@@ -1,0 +1,50 @@
+# android-memory-sysperf
+
+面向「Android 系统内存 / 性能调优专家」岗位的能力积累仓库。
+
+对应目标 JD：江波龙（Longsys）· 上海临港 · Android 系统内存性能调优专家 · 30-45K · 5~10 年
+核心方向：**Android Framework（AMS）+ Linux 内核（mm）联合调优**
+
+## 仓库用途
+
+把招聘要求拆成可逐项验证的能力点，再用「文档 + 可运行实验脚本 + 复盘记录」把每项能力落到产出物上，方便后续：
+
+1. 按路线推进学习，不跑偏（不浪费时间去写纯 App 业务）；
+2. 每个能力点都有能写进简历、经得起面试深挖的产出（脚本、数据、量化指标）；
+3. 记录每次实验的结论，形成个人知识资产。
+
+## 仓库内容
+
+| 路径 | 内容 |
+| --- | --- |
+| `docs/01-jd-breakdown.md` | JD 逐条拆解：要求 → 能力点 → 验收标准 → 自测题 |
+| `docs/02-learning-roadmap.md` | 0→专家阶段路线（AOSP 构建 / Framework / 内核 mm / 内存策略 / 性能剖析 / AI 调度） |
+| `docs/03-project-portfolio.md` | 简历与面试用的项目包装模板、量化指标模板、高频追问清单 |
+| `docs/04-tools-cheatsheet.md` | adb / dumpsys meminfo / lmkd / procrank / PSI / ZRAM / Cgroup / perfetto 命令速查 |
+| `labs/` | 5 个递进实验（内存基线采集 → oom_adj 与 Cgroup → PSI 与 ZRAM → 冻结/保活 → AI 负载预测） |
+| `scripts/mem_snapshot.sh` | 通过 adb 一键抓取内存基线快照（meminfo、procrank、lmkd 日志、PSI、ZRAM） |
+| `scripts/parse_lmkd.py` | 解析 lmkd kill 日志，统计被杀进程、oom_adj、reason、压力水位 |
+| `scripts/meminfo_diff.py` | 对比两次 `dumpsys meminfo` 快照，输出增量 Top 列表 |
+
+## 能力雷达（与 JD 一一对应）
+
+| 能力域 | JD 关键词 | 目标产出 |
+| --- | --- | --- |
+| Framework 内存治理 | AMS、进程优先级、后台策略、Memory API | 能读/改 AMS、ProcessList 源码，说清优先级计算 |
+| LMKD 策略 | LMKD、oom_adj、杀进程阈值 | 能解析 lmkd 日志，能改阈值并做 A/B |
+| 内核内存子系统 | Linux mm、PSI、ZRAM、Swap、Cgroup (v1/v2) | 能调 ZRAM/PSI 参数，能看 `/proc/pressure/memory` |
+| 后台保活/冻结 | Frozen、Cached、App Freezer、前台服务策略 | 能定位误杀/过度驻留，能出策略方案 |
+| 性能剖析 | perfetto、systrace、simpleperf | 能抓冷启动、卡顿、内存增长 trace 并定位 |
+| 新平台适配 | Android 14/15/16 Memory API、AI Runtime 预测 | 能跟版本变更，能设计轻量负载预测方案 |
+
+## 阶段里程碑
+
+- **M0 打基础**：本机/云机搭好 AOSP 编译与真机/模拟器调试环境，跑通 `scripts/mem_snapshot.sh`
+- **M1 看懂现状**：完成 lab01、lab02，能完整解释一台设备的内存分布与 lmkd 行为
+- **M2 能调能测**：完成 lab03、lab04，产出 ZRAM/PSI/冻结策略的 A/B 数据
+- **M3 能剖析能定因**：用 perfetto 完成冷启动与内存增长 trace 分析
+- **M4 能设计**：完成 lab05，产出 AI Runtime 负载预测/预分配的可行性方案
+
+## 说明
+
+- 本仓库以文档与实验脚手架为主，不包含任何公司内部资料；所有结论均来自 AOSP 开源代码、Linux 内核文档与公开技术分享。
