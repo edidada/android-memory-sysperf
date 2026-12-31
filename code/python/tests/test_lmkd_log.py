@@ -68,7 +68,7 @@ def test_parse_kill_log_and_summarize():
     assert s["by_reason"]["lmkd"] == 2
     assert s["by_reason"]["low memory"] == 1
     assert s["by_adj"][900] == 2
-    assert s["by_adj"][950] == 1
+    assert s["by_adj"][950] == 2  # 4 元组旧格式的 950 + lmkd 主日志的 950
     assert s["by_name"]["com.example.app"] == 2
     assert s["by_name"]["5678"] == 1  # 4 元组无进程名，回退为 pid
 
