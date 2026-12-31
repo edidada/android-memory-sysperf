@@ -14,4 +14,5 @@
 - watermark.py      解析 /proc/zoneinfo、计算水位并判定 kswapd / direct reclaim
 - meminfo_diff.py   解析 dumpsys meminfo（仅 Total PSS by process 段）并做增量对比
 - lmkd_log.py       解析 am_kill（4/5 元组）与 lmkd 主日志的 kill 记录并聚合
+- reclaim_sim.py    端到端内存回收仿真：水位判定 → 文件页回收 → zram 换出 → LMKD 杀进程
 """

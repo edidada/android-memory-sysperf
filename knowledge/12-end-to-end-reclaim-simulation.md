@@ -1,0 +1,141 @@
+# 12 端到端内存回收仿真：从水位线到 LMKD 杀进程
+
+> JD 能力点：把内核回收机制（水位线 / kswapd / direct reclaim）、zram 压缩换出、LMKD 杀进程、
+> 冻结进程策略**串成一条时间线**做 what-if 分析——系统内存调优的日常工作就是"改一个参数，
+> 看整条链路怎么变"。
+> 对应代码：`code/python/sysperf/reclaim_sim.py`（组合 `watermark.py`、`lmkd.py`、`freezer_model.py`）
+> 微基准：`code/python/benchmarks/bench_sim.py`（GitHub Actions 运行，输出性能数据）。
+
+## 1. 为什么单点模型不够，要做端到端仿真
+
+前面各章分别讲了单个机制：
+
+- `knowledge/10` 水位线：`free < low` 唤醒 kswapd，`free < min` 走 direct reclaim；
+- `knowledge/03` zram：换出匿名页，压缩比越高、同样 zram 容量能装下越多原始页；
+- `knowledge/02` LMKD：按 `oom_score_adj` 选 victim 杀进程；
+- `knowledge/05` 冻结：cached 进程冻结后内存仍驻留，仍可被回收。
+
+但真机调参的难点在于**联动**：
+
+- 把 `min_free_kbytes` 抬高 → 更早开始回收（direct reclaim 变少），但可用内存变少，LMKD 杀进程 / 换出更频繁；
+- 调大 zram 上限或换更高压缩比算法 → 能少杀进程，但 CPU 花在压缩/解压上，换出太多会 refault 抖动；
+- 把 LMKD 的 `kill_timeout` 调大 → 杀进程没那么激进，但压力持续时可能长时间卡在低水位以下。
+
+`reclaim_sim.py` 就是把这些参数放进一个**确定性、可回放**的记账模型里，用固定场景验证
+"参数改动 → 回收次数 / 换出量 / 杀进程数"的变化方向，再拿到真机上用 lab03/lab04 的 A/B 方法验证。
+
+## 2. 模型范围与假设
+
+| 现实机制 | 本模型的做法 | 简化点 |
+| --- | --- | --- |
+| 水位判定（min/low/high） | 复用 `watermark.reclaim_action`：`< min` direct reclaim，`[min, low)` kswapd | 只有 min/low，无 high 停回收阈值 |
+| 文件页回收 | 只回收 cached/frozen 进程的 `file_kb`，按 `oom_score_adj` 从高到低 | 不区分 page cache / 匿名 LRU，active 进程文件页不回收 |
+| 匿名页换出 | cached/frozen 进程 `anon_kb` 换出到 zram，压缩后占 `int(x / ratio)` kB | 不模拟 swap cache、refault、kswapd 异步延迟 |
+| 杀进程 | 回收后仍 `< min` → 用 `lmkd.select_victim` 选 victim 杀，释放 `anon + file + zram 占用` | 只按水位触发，真实 LMKD 主要由 PSI stall 触发 |
+| 防连杀 | `kill_timeout_ms` 冷却：两次 kill 间隔不足则 `blocked_reason="kill_timeout"` | 无 `max_allocs_killed` 等配额 |
+| 进程状态 | 复用 `freezer_model` 的 `active / cached / frozen` | 不模拟 adj 变化、保活传播（见 `keepalive_policy.py`） |
+
+> 面试时要说清：这是一个**教学记账模型**，用来说明联动方向与数量级；真机结论必须靠
+> `/proc/zoneinfo`、`/proc/pressure/memory`、`zram mm_stat`、`am_kill` 日志实测。
+
+## 3. 回收阶梯（`MemorySimulator.step`）
+
+```
+step(alloc_kb, ts_ms):
+  free -= alloc_kb
+  action = reclaim_action(free, {min, low})          # watermark.py
+  if action != OK:                                   # kswapd 或 direct_reclaim
+      1) 回收 cached/frozen 文件页，补到 low 水位
+      2) 文件页不够 → 换出 cached/frozen 匿名页到 zram，补到 low 水位
+  while free < min:                                  # 回收完仍低于 min
+      if 冷却中（ts - last_kill < kill_timeout_ms）: blocked="kill_timeout"; break
+      victim = select_victim(adj >= reclaim_adj_threshold, 同分看 rss/pid)
+      if 无 victim: blocked="no_victim"; break
+      kill(victim): free += anon + file + zram占用；记 KillEvent
+```
+
+每条 `StepResult` 记录：`action`、回收文件页量、换出原始页量、当前 zram 占用、空闲内存、
+本次 kill 列表、以及"仍低于 min 但没能继续杀"的 `blocked_reason`。`run()` 按
+`(ts_ms, alloc_kb)` 顺序回放，`summary()` 聚合出：各类步数、总回收文件页、总换出、
+zram 峰值、kill 次数与名单、最低空闲、阻塞步数、存活进程数。
+
+## 4. 关键公式
+
+设压缩比 `ratio = 原始匿名页 kB / 压缩后 kB`（`compress_ratio > 1`）：
+
+- 换出 `x` kB 原始匿名页：压缩后占用 `cost = floor(x / ratio)` kB，**空闲净增** `x - cost`；
+- 要净补 `need` kB，估算需换出 `x_need = ceil(need × ratio / (ratio - 1))`；
+- zram 剩余压缩容量 `zram_free_kb = zram_limit_kb - zram_used_kb` 时，本轮最多换出原始页
+  `x ≤ floor(zram_free_kb × ratio)`，且受进程 `anon_kb` 限制；
+- 杀进程释放：`anon_kb + file_kb + zram_kb`（该进程在 zram 里的压缩后占用），同时
+  `zram_used_kb -= zram_kb`。
+
+例：`ratio=2.0`，需要净补 100 kB → `x_need = ceil(100×2/1) = 200` kB，`cost = 100` kB，净增 100 kB。
+
+## 5. 走查：一次 direct reclaim → zram 满 → 杀进程
+
+配置：总内存 10000 kB，low=2500、min=2000，zram 上限 500 kB（压缩后），压缩比 2.0；
+两个 cached 进程 `big`（pid 200，adj 950，anon 5000）与 `small`（pid 100，adj 900，anon 4000），
+初始空闲 1500 kB。
+
+1. 分配 300 kB → 空闲 1200 kB `< min(2000)` → `action = direct_reclaim`；
+2. 文件页回收：两者 `file_kb = 0` → 回收 0；
+3. zram 换出：zram 可容纳原始页 `500 × 2 = 1000` kB → 换出 `big` 的 1000 kB，
+   压缩后占 500 kB，空闲净增 500 → 空闲 1700 kB；zram 已满，`small` 不动；
+4. 1700 kB 仍 `< min(2000)` → LMKD：adj 更高的 `big` 被选中；
+   释放 `4000(剩余 anon) + 500(zram 占用) = 4500` kB → 空闲 6200 kB；
+5. 结果：`swapped_kb=1000`、`kills` 1 条（`freed_kb=4500`）、`zram_used_kb=0`、`blocked_reason=None`。
+
+对照：若把 `kill_timeout_ms` 设为 1000，而一个场景需要连杀两个进程（空闲 2100 → 分配 1500 →
+空闲 600，杀第一个后 1600 仍 `< 2000`），第二步会被 `kill_timeout` 阻塞，直到
+`ts - last_kill_ts >= 1000` 才能杀第二个——这就是"冷却期内容忍低水位"的代价。
+
+## 6. 怎么用它做 what-if 调参
+
+用 `MemorySimulator(cfg, procs).run([(ts, alloc), ...])` 固定场景，只改一个参数对比 `summary`：
+
+| 改动 | 预期方向 | 代价 |
+| --- | --- | --- |
+| 抬高 `low_watermark_kb` | 更早触发 kswapd，`kswapd_steps` 变多、direct reclaim 变少 | 可用内存变少，换出/杀进程更早到来 |
+| `zram_limit_kb` 调大 | 同样压力下 `swapped_kb` 增加、`kills` 减少 | 内存被 zram 占用、CPU 压缩开销 |
+| `compress_ratio` 调低（接近 1） | 同样换出量净释放更少，更快走到 kill | 需要更大 zram 才能兜住 |
+| `kill_timeout_ms` 调大 | 同窗口内 `kills` 变少，但 `blocked_steps` 变多（低水位持续时间变长） | 卡顿风险 / 触发内核 OOM 风险 |
+| `reclaim_adj_threshold` 调低 | 更多进程可被杀（含 perceptible 级别） | 更容易误杀用户可感知进程 |
+
+> 与 lab03/lab04 的关系：模型负责给出假设与方向，真机实验负责验证（`scripts/mem_snapshot.sh`
+> 采集 `zoneinfo` / `vmstat` / `zram mm_stat` / `PSI` / `am_kill` 日志，见 labs/）。
+
+## 7. 与真实内核 / LMKD 的差距
+
+1. **kswapd 是异步的**：模型里 kswapd 步把空闲补到 low 是"瞬时完成"，现实里回收速度跟不上
+   分配速度时就会掉到 min 并触发 direct reclaim（PSI some/full 上升）；
+2. **PSI 才是 LMKD 的主触发**：真实 lmkd 看 `/proc/pressure/memory` 的 some/full stall 和
+   `MemAvailable`，不是"空闲 < min"直接杀；`lmkd.py` 的 `decide_kill_level` 已单独建模这部分；
+3. **换出有代价**：模型只算"压缩后占用"，不算 CPU 压缩耗时、refault（换回缺页）、zram 写回；
+4. **文件页回收不挑进程**：内核回收 page cache 是全局 LRU，不按进程 adj 排序，
+   但 Android 场景下 cached 进程的文件页占比最高，模型用 adj 排序近似；
+5. **kill 之后不一定恢复**：模型假设杀完立刻释放全部内存，现实里还有 munmap、释放延迟、
+   socket / shared memory 等复杂账本。
+
+## 8. 面试问答
+
+1. **为什么最后要同时看水位和 PSI？**
+   水位驱动内核回收（kswapd/direct reclaim），PSI 把回收造成的 stall 暴露出来；
+   direct reclaim 是同步发生在分配线程上的，哪怕 free 很高，只要 PSI 高就说明有线程在等内存。
+2. **zram 压缩比从 2.0 提到 3.0，同场景下 LMKD 杀进程会怎么变？**
+   同样 zram 上限能装下的原始页从 `limit×2` 变 `limit×3`，换出能兜住更多压力，
+   杀进程更晚/更少；但压缩 CPU 开销和 refault 风险上升，需要用 lab03 的 A/B 验证。
+3. **`kill_timeout` 调大有什么风险？**
+   压力持续时两次 kill 之间空闲一直在 min 以下，分配线程持续 direct reclaim → 卡顿/ANR，
+   极端情况触发内核 OOM killer（按 `oom_score_adj` 杀，可能连带杀到不想杀的进程）。
+4. **为什么 `select_victim` 要先杀 adj 最大，再看 rss？**
+   先保住用户可感知进程；同 adj 下杀 rss 最大的回收收益最高，能一次让空闲回到水位之上，
+   减少连续 kill 次数（也减少 kill 抖动）。
+
+## 9. 自查清单
+
+- [ ] 能说清 `step()` 里的回收顺序：文件页 → zram 换出 → 仍低于 min 才杀进程
+- [ ] 能手算 `ratio=2.0`、`need=100 kB` 时应换出多少原始页（200 kB，压缩后 100 kB）
+- [ ] 能解释 `blocked_reason` 的 `kill_timeout` / `no_victim` 分别对应什么真实现象
+- [ ] 能用 `reclaim_sim.py` 做一组 what-if 对比并解释方向
+- [ ] 能说出本模型与真实内核/LMKD 的至少 4 个差距
