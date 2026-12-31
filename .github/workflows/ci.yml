@@ -123,7 +123,7 @@ jobs:
             knowledge/09-interview-qa.md knowledge/10-zone-watermark-and-reclaim.md knowledge/11-dumpsys-meminfo-and-lmkd-log.md knowledge/12-end-to-end-reclaim-simulation.md \
             labs/lab01-meminfo-lmkd/README.md labs/lab02-oom-adj-cgroup/README.md labs/lab03-psi-zram/README.md \
             labs/lab04-frozen-cached-process/README.md labs/lab05-ai-runtime-predict/README.md \
-            tests-reports/report-20261231-1126.md tests-reports/report-20261231-1143.md tests-reports/report-20261231-1208.md tests-reports/report-20261231-1227.md tests-reports/report-20261231-1247.md tests-reports/report-20261231-1307.md tests-reports/report-20261231-1327.md tests-reports/report-20261231-1348.md tests-reports/report-20261231-1406.md tests-reports/report-20261231-1423.md tests-reports/report-20261231-1443.md tests-reports/report-20261231-1524.md; do
+            tests-reports/report-20261231-1126.md tests-reports/report-20261231-1143.md tests-reports/report-20261231-1208.md tests-reports/report-20261231-1227.md tests-reports/report-20261231-1247.md tests-reports/report-20261231-1307.md tests-reports/report-20261231-1327.md tests-reports/report-20261231-1348.md tests-reports/report-20261231-1406.md tests-reports/report-20261231-1423.md tests-reports/report-20261231-1443.md tests-reports/report-20261231-1524.md tests-reports/report-20261231-1537.md; do
             test -f "$f" || { echo "MISSING: $f"; exit 1; }
           done
           echo "docs structure OK"
