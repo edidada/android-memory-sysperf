@@ -5,9 +5,11 @@
 > 看整条链路怎么变"。
 > 对应代码：`code/python/sysperf/reclaim_sim.py`（组合 `watermark.py`、`lmkd.py`、`freezer_model.py`，
 > 以及策略模式下的 `lmkd_policy.py`）、
-> `code/python/sysperf/psi_dynamics.py`（PSI some/full 动态教学模型，第 7 节的 PSI 触发路径）
+> `code/python/sysperf/psi_dynamics.py`（PSI some/full 动态教学模型与反压判定器 `PsiBackpressure`，
+> 第 7 节的 PSI 触发路径、第 7.4 节的反压回收）
 > 微基准：`code/python/benchmarks/bench_sim.py`（含策略模式回放 `sim_lmkd_strategy_cycle`）、
-> `code/python/benchmarks/bench_psi.py`（GitHub Actions 运行，输出性能数据）。
+> `code/python/benchmarks/bench_psi.py`（`psi_observe / psi_decide_level / psi_sim_rounds /
+> psi_direct_full_rounds / psi_backpressure_rounds`，GitHub Actions 运行，输出性能数据）。
 
 ## 1. 为什么单点模型不够，要做端到端仿真
 
@@ -34,6 +36,7 @@
 | 水位判定（min/low/high） | 复用 `watermark.reclaim_action`：`< min` direct reclaim，`[min, low)` kswapd | 只有 min/low，无 high 停回收阈值 |
 | 文件页回收 | 只回收 cached/frozen 进程的 `file_kb`，按 `oom_score_adj` 从高到低 | 不区分 page cache / 匿名 LRU，active 进程文件页不回收 |
 | 匿名页换出 | cached/frozen 进程 `anon_kb` 换出到 zram，压缩后占 `int(x / ratio)` kB | 不模拟 swap cache、refault、kswapd 异步延迟 |
+| PSI 反压回收 | `SimConfig.psi_backpressure`：some/full 达阈值且 free < low + margin 时提前按同一阶梯回收（第 7.4 节） | 不模拟压缩 CPU 耗时、refault、per-cgroup PSI、`watermark_boost` |
 | 杀进程 | 回收后仍 `< min` → 用 `lmkd.select_victim` 选 victim 杀，释放 `anon + file + zram 占用` | 默认只按水位触发；启用 `SimConfig.psi` 后叠加 PSI 触发路径（`decide_kill_level`，见第 7 节）；设置 `SimConfig.lmkd` 后用 `LmkdStrategy.decide` 做策略决策（第 7.3 节） |
 | 防连杀 | `kill_timeout_ms` 冷却：两次 kill 间隔不足则 `blocked_reason="kill_timeout"` | 无 `max_allocs_killed` 等配额 |
 | 空闲为负 | 钳制在 0：分配超过空闲时记 `free_kb=0`，杀不掉用 `blocked_reason` 标记 | 真实系统此时持续 direct reclaim，极端触发内核 OOM |
@@ -61,7 +64,8 @@ step(alloc_kb, ts_ms):
 每条 `StepResult` 记录：`action`、回收文件页量、换出原始页量、当前 zram 占用、空闲内存、
 本次 kill 列表、以及"仍低于 min 但没能继续杀"的 `blocked_reason`。`run()` 按
 `(ts_ms, alloc_kb)` 顺序回放，`summary()` 聚合出：各类步数、总回收文件页、总换出、
-zram 峰值、kill 次数与名单、最低空闲、阻塞步数、存活进程数（启用 PSI 时还有 `psi_*` 字段，见第 7 节）。
+zram 峰值、kill 次数与名单、最低空闲、阻塞步数、存活进程数（启用 PSI 时还有 `psi_*` 字段，见第 7 节；
+启用反压时还有 `backpressure_steps / backpressure_file_kb / backpressure_swapped_kb`，见第 7.4 节）。
 
 > 以上是默认（`SimConfig.psi=None`）的"只按水位"路径；真实 LMKD 主要由 PSI stall 触发，
 > 对应开关与动态模型见第 7 节；把 `LmkdStrategy` 接进仿真（等级滞回 / thrashing / swap 余量 /
@@ -249,6 +253,102 @@ PSI 连续两步 CRITICAL，第一次在 ts=100 杀 `v1` 后压力打折到 32/1
 | `kill_timeout_ms` 调大 | 同窗口 kill 变少、`kill_timeout` 阻塞步变多 | `ro.lmk.kill_timeout_ms` |
 | `swap_total_kb` 调小 / 已换出页多 | `swap_low` 放行 MEDIUM 的机会变多 | `ro.lmk.swap_free_low_percentage` 对应 swap 余量 |
 
+### 7.4 PSI 反压回收：`SimConfig.psi_backpressure` 提前换出把压力摊平
+
+第 7 / 7.3 节的 PSI 都只用在**杀进程**判定。但真机上 stall 升高时，内核/框架能先做的第一件事是**更早回收**
+（把 cached 进程的文件页与匿名页提前换出到 zram，把空闲垫高），而不是等空闲跌破 min 触发 direct reclaim
+（同步回收 → some/full 继续涨 → lmkd 才杀进程）。`SimConfig.psi_backpressure`（`PsiBackpressureConfig` /
+`PsiBackpressure`，定义在 `psi_dynamics.py`）把这个"提前回收"做成开关：
+
+| 配置 | 默认 | 作用 |
+| --- | --- | --- |
+| `some_threshold` | 40.0 | `some avg10 >=` 该值即触发反压 |
+| `full_threshold` | 10.0 | `full avg10 >=` 该值也触发反压（任一满足即触发） |
+| `target_margin_kb` | 0 | 反压回收目标空闲 = `low_watermark_kb + target_margin_kb` |
+
+规则：
+
+1. 必须同时启用 `SimConfig.psi`（some/full 来自 `PsiDynamics`）；只设 `psi_backpressure` 不设 `psi`
+   在构造 `MemorySimulator` 时直接 `ValueError`；配置校验 `0 <= 阈值 <= 100`、`target_margin_kb >= 0`；
+2. 每步顺序：分配 → `reclaim_action` → 常规回收（action != OK 时补到 low）→ `psi.observe(action)` →
+   **反压判定**：`triggered(some, full)` 为真且 `free < low + target_margin_kb` 时，按同一回收阶梯
+   （先 cached/frozen 文件页，再 zram 换出）把空闲补齐到目标水位；
+3. 反压**只做回收**：不杀进程、不改 `blocked_reason`、不额外折扣 PSI；收益体现在后续步——空闲被垫高后
+   下一步落在 `ok`（`>= low`），PSI 按 `decay_factor` 衰减、连续 direct 计数清零；
+4. `StepResult` 新增 `backpressure / backpressure_file_kb / backpressure_swapped_kb`；`summary()` 新增
+   `backpressure_steps / backpressure_file_kb / backpressure_swapped_kb`（未启用时全为 0，与旧版兼容）；
+5. 策略模式（`SimConfig.lmkd`）下反压照样在 `psi.observe` 之后执行，`LmkdStrategy.decide` 的输入与门槛不变
+   （反压回收计入 `pgscan/pgsteal`：kswapd 步 `scan = steal`，不产生抖动）。
+
+**走查 A：kswapd 步先补到 low，反压再换出垫到 low+margin，下一步回到 ok 并衰减**
+
+配置：总内存 10000 kB、low=2600、min=2000、zram 上限 10000 kB（压缩后）、ratio 2.0；
+`victim`（pid 300，adj 950，cached，file 100）与 `swapper`（pid 100，adj 500，cached，anon 10000）；
+`psi`：`some_gain_kswapd=20`；反压：`some_threshold=20、full_threshold=100、target_margin_kb=400`
+（目标 3000）；初始空闲 2900 kB。
+
+| 步 | ts | alloc | free | action | 常规回收 | observe | 反压 | 结果 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | 0 | 400 | 2500 `< low` | kswapd | victim 文件页 100 → free 2600 | some 20 / full 0 | 20 ≥ 20 且 2600 < 3000 → 换出 800（成本 400） | free 3000、`swapped_kb=800`、zram 400、`psi_level=low`、无 kill |
+| 2 | 1000 | 0 | 3000 `>= low` | ok | 无 | some 10 / full 0 | 10 < 20 → 不触发 | free 3000、压力减半到 10 |
+
+同一配置把 `target_margin_kb` 设 0：第 1 步常规回收已把 free 补到 2600 == 目标 → `backpressure=False`、
+不额外换出（`test_zero_target_margin_does_not_trigger_extra_reclaim`）。
+
+**走查 B：有/无反压对比——总换出量不变，PSI 峰值 18 → 4**
+
+单进程（adj 500，anon 30000，cached），初始空闲 3000 kB，连续 10 步每步分配 400 kB；`psi` 默认；
+反压 `some_threshold=4、full_threshold=100、target_margin_kb=400`：
+
+| 指标 | 无反压 | 有反压 |
+| --- | --- | --- |
+| `ok_steps / kswapd_steps / direct_reclaim_steps` | 1 / 9 / 0 | 5 / 5 / 0 |
+| `psi_peak_some_avg10` / 最终 `psi_some_avg10` | 18.0 / 18.0 | **4.0 / 2.0** |
+| `psi_peak_full_avg10` | 0.0 | 0.0 |
+| `swapped_kb / zram_used_kb` | 7200 / 3600 | 7200 / 3600 |
+| `backpressure_steps / backpressure_swapped_kb` | 0 / 0 | 4 / 3200 |
+| `kills` | 0 | 0 |
+
+无反压是"每步掉到 2200 再 kswapd 换 800 补回 2600"的锯齿（some 每步 +2）；有反压是"some 到 4 就多换 800
+垫到 3000，下一步 ok 衰减到 2"。换出的原始页总量完全一样（7200），差别只在压力曲线。
+
+**走查 C：反压打断连续 direct，full 起不来 → 避免 CRITICAL kill**
+
+`swapper`（pid 100，adj 500，anon 30000）+ `victim`（pid 300，adj 950，占 zram 1000 kB、不被换出），
+初始空闲 2600 kB，连续 5 步每步分配 1000 kB，zram 上限 20000 kB；反压 `some_threshold=12、full_threshold=100、
+target_margin_kb=1000`（目标 3600）：
+
+| 指标 | 无反压 | 有反压 |
+| --- | --- | --- |
+| `direct_reclaim_steps / ok_steps` | 5 / 0 | 3 / 2 |
+| `psi_peak_some_avg10 / psi_peak_full_avg10` | 75.0 / 48.0 | 26.25 / **0.0** |
+| 最终 `psi_some_avg10 / psi_full_avg10` | 30.0 / 19.2 | 26.25 / 0.0 |
+| `kills / psi_kills / psi_triggered_steps` | 1 / 1 / 1（`psi_critical` 杀 victim） | **0 / 0 / 0** |
+| `swapped_kb / zram_used_kb` | 10000 / 5000 | 12000 / 7000 |
+| `backpressure_steps / backpressure_swapped_kb` | 0 / 0 | 3 / 6000 |
+
+因果链：无反压时连续 5 个 direct（每步 some +15、full 从第 2 个 direct 起每步 +12）把 some/full 推到 75/48
+→ `decide_kill_level` 判 CRITICAL → `psi_critical` 杀掉 victim 释放 1000 kB zram；有反压时第 1、3、5 步
+some 到 12 就额外换出 2000 把空闲垫到 3600，下一步分配后仍在 low（2600）之上 → `ok` → 连续 direct 计数清零
+→ full 永远到不了累积门槛 → 不触发 kill。代价是多换出 2000 kB（zram 多占 2000 kB）和压缩 CPU。
+
+**走查 D：full 单独触发 / 没有可回收内存**
+
+- 只看 full：`some_threshold=50`、`full_threshold=10`，两个连续 direct 步后 some=30（< 50）但 full=12（≥ 10）
+  → 第 2 步仅靠 full 阈值触发反压，追加换出 800 把 free 从 2600 垫到 3000（`test_backpressure_triggered_by_full_threshold_alone`）；
+- 无可回收内存：只有 active 进程且 zram 上限 0 时，`backpressure=True`（条件满足且 `free < 目标`）但
+  `backpressure_file_kb = backpressure_swapped_kb = 0`，free 不变、`blocked_reason` 仍为 None
+  （`test_backpressure_without_reclaimable_memory_sets_flag_but_reclaims_nothing`）。
+
+**反压 what-if**：
+
+| 改动 | 预期方向 | 真机对应 |
+| --- | --- | --- |
+| `some_threshold` / `full_threshold` 调低 | 更早反压、`backpressure_steps` 变多、PSI 峰值更低 | 提前回收/预换出的阈值更激进（如低内存机型） |
+| `target_margin_kb` 调大 | 每次垫得更高、更不容易回落 direct，但换出量与 zram 占用更大 | 给分配预留的缓冲（等价于抬高 low 水位 / watermark_boost） |
+| zram 上限调小或压缩比调低 | 反压补不到目标（`backpressure=True` 但 `backpressure_*_kb` 很小）→ 压力继续累积到杀进程 | zram 不足时提前回收兜不住 |
+| 全是 active 进程 | 反压只置标志、回收 0 kB，压力照旧 | 没有 cached 可回收时只能靠 lmkd |
+
 ## 8. 与真实内核 / LMKD 的差距
 
 1. **kswapd 是异步的**：模型里 kswapd 步把空闲补到 low 是"瞬时完成"，现实里回收速度跟不上
@@ -266,6 +366,9 @@ PSI 连续两步 CRITICAL，第一次在 ts=100 杀 `v1` 后压力打折到 32/1
    按等级 adj 阈值已由第 7.3 节策略模式（`LmkdStrategy`）覆盖，但策略模式的 vmstat 计数是教学
    构造（direct 步 `scan = steal + alloc_kb`），尚未实现 `ro.lmk.pressure_after_kill_min_score`、
    `workingset_refault` 单独建模、`ro.lmk.swap_compression_ratio`、`lowmem_min_oom_score`。
+7. **PSI 反压回收也是简化**：模型只在 some/full 达固定阈值时按"low + 固定 margin"提前回收 cached/frozen 页，
+   不算压缩 CPU 耗时、换出后的 refault（缺页读回）与写放大，也没有 per-cgroup PSI（`memory.pressure`）
+   和 memcg 级回收；内核的 `watermark_boost` 是动态抬升水位，模型用固定 `target_margin_kb` 近似。
 
 ## 9. 面试问答
 
@@ -295,6 +398,13 @@ PSI 连续两步 CRITICAL，第一次在 ts=100 杀 `v1` 后压力打折到 32/1
    取 `medium_adj / critical_adj`、`kill_timeout` 冷却、CRITICAL 跳过门槛），适合回答"调
    `thrashing_limit` / `medium_adj` / `kill_timeout` 后谁会被杀、早几轮被杀"这类参数敏感性问题。
    注意策略模式的等级只由 PSI stall 决定（不再看空闲比例），且不开 `psi` 时恒为 `no_pressure`。
+8. **PSI 反压回收和基于水位的 kswapd 是什么关系？为什么要把空闲垫到 low 之上？**
+   kswapd 只看空闲是否跌破 low：掉下去才回收、补回 low 就停，于是"分配 → 跌破 → 补回 → 再跌破"在 low
+   附近锯齿，压力高时很容易连成 direct reclaim（同步回收 → some/full 继续累积 → lmkd 杀进程）。
+   反压回收用 PSI 当提前量：压力已经起来但空闲还在 low 之上时就多换出一段（`low + target_margin_kb`），
+   把下一次分配挡在 low 以上，连续 direct 计数被打断、full 起不来。走查 B 里它不改变总换出量（7200），
+   只把 some 峰值从 18 压到 4；走查 C 里它用多 2000 kB 换出换来 0 次杀进程。代价是 zram 占用、压缩 CPU
+   与潜在 refault，所以阈值不能盲目调低。
 
 ## 10. 自查清单
 
@@ -308,3 +418,6 @@ PSI 连续两步 CRITICAL，第一次在 ts=100 杀 `v1` 后压力打折到 32/1
 - [ ] 能解释 `psi_triggered` 为真但 `kills` 为空的原因（kill_timeout 冷却 / no_victim，且压力不折扣）
 - [ ] 能说清策略模式（`SimConfig.lmkd`）与旧路径的区别：谁定阈值、PSI 从哪来、每步最多杀几个、`blocked_reason` 取什么
 - [ ] 能手算策略模式走查 B：CRITICAL + `kill_timeout=1000` 时 ts=500 被拦、ts=1000 才杀第二个（且 pressure 不折扣）
+- [ ] 能说清 PSI 反压回收的触发条件（some/full 任一达阈值且 `free < low + target_margin_kb`）以及它为什么不杀进程
+- [ ] 能手算走查 B 的关键数字：无反压 `ok/kswapd = 1/9`、some 峰值 18；有反压 `ok/kswapd = 5/5`、some 峰值 4、`backpressure_steps=4`，而两者 `swapped_kb` 都是 7200
+- [ ] 能解释反压为什么能让 full 保持 0（打断连续 direct 计数）以及它的代价（更多换出 / zram 占用 / 压缩 CPU）

@@ -15,6 +15,12 @@
   按回收动作更新 some/full avg10，再用 `lmkd.decide_kill_level` 求压力等级；等级 >=
   `SimConfig.psi_kill_level` 时**即使空闲 >= min 也允许杀一个进程**（KillEvent.reason=
   `psi_critical`，每步最多一次），杀完后 PSI 按 relief_factor 折扣释放。
+- 可选 PSI 反压回收（`SimConfig.psi_backpressure` 不为 None 且已启用 `psi` 时启用，见
+  knowledge/12 第 7.4 节）：每步 `psi.observe(action)` 之后，若 some/full 任一达到
+  `PsiBackpressureConfig.some_threshold / full_threshold`，且空闲仍低于
+  `low_watermark_kb + target_margin_kb`，就**提前**按同一回收阶梯（文件页 → zram 换出）
+  把空闲垫到目标水位——压力还没把空闲压到 low 以下就先回收，避免下一步落入 direct reclaim
+  让 full 连续累积。反压只做回收，不杀进程、不改 `blocked_reason`。
 - 可选 LMKD 策略模式（`SimConfig.lmkd` 不为 None 时启用，见 knowledge/12 第 7.3 节）：把杀进程
   决策从"水位 + kill_timeout + reclaim_adj_threshold"换成 `lmkd_policy.LmkdStrategy.decide()`：
   每步构造 `MemorySample`（PSI avg10 来自 `self.psi`；swap 余量来自 `swap_total_kb` 与存活
@@ -58,7 +64,13 @@ from .lmkd_policy import (
     LmkdStrategy,
     MemorySample,
 )
-from .psi_dynamics import PsiDynamics, PsiDynamicsConfig
+from .psi_dynamics import (
+    PsiBackpressure,
+    PsiBackpressureConfig,
+    PsiDynamics,
+    PsiDynamicsConfig,
+    validate_backpressure_config,
+)
 from .watermark import DIRECT_RECLAIM, KSWAPD, OK, reclaim_action
 
 # 本模型里可被回收（文件页 / 换出匿名页 / 被杀）的进程状态
@@ -85,7 +97,10 @@ class SimConfig:
       按等级控制阈值）。策略模式的压力等级输入来自 `psi`（未开 `psi` 时 PSI 恒为 0，
       等级永远 NONE → `blocked_reason="no_pressure"`），与 `decide_kill_level` 无关；
     - swap_total_kb：设备 swap 总量（kB，0 = 无 swap）；`swap_free_kb` 由
-      `swap_total_kb - Σ存活进程 swapped_kb` 计算，只用于策略模式的 swap 余量门槛。
+      `swap_total_kb - Σ存活进程 swapped_kb` 计算，只用于策略模式的 swap 余量门槛；
+    - psi_backpressure：`PsiBackpressureConfig`；设置后启用 **PSI 反压回收**（要求同时启用
+      `psi`，否则构造时报 ValueError）：每步 observe 后 some/full 达到阈值即提前把空闲垫高到
+      `low_watermark_kb + target_margin_kb`；None（默认）= 不启用，行为与旧版完全一致。
     """
 
     mem_total_kb: int = 8 * 1024 * 1024
@@ -100,6 +115,7 @@ class SimConfig:
     psi_kill_level: int = CRITICAL
     lmkd: LmkdConfig | None = None
     swap_total_kb: int = 0
+    psi_backpressure: PsiBackpressureConfig | None = None
 
 
 @dataclass
@@ -146,6 +162,9 @@ class StepResult:
     psi_full_avg10: float = 0.0  # 本步结束时的 full avg10（PSI 未启用时恒为 0.0）
     psi_level: str = "none"  # 本步压力等级名：老路径用 decide_kill_level，策略模式用 LmkdStrategy.level
     psi_triggered: bool = False  # 本步 PSI 等级是否 >= psi_kill_level
+    backpressure: bool = False  # 本步是否触发 PSI 反压提前回收（some/full 达阈值且免费 < 目标水位）
+    backpressure_file_kb: int = 0  # 反压额外回收的 cached/frozen 文件页 kB
+    backpressure_swapped_kb: int = 0  # 反压额外换出的原始匿名页 kB
 
 
 def _validate_config(config: SimConfig) -> None:
@@ -167,6 +186,10 @@ def _validate_config(config: SimConfig) -> None:
         raise ValueError("psi_kill_level 必须是 LOW / MEDIUM / CRITICAL 之一")
     if config.swap_total_kb < 0:
         raise ValueError("swap_total_kb 不能为负")
+    if config.psi_backpressure is not None:
+        if config.psi is None:
+            raise ValueError("psi_backpressure 需要同时启用 psi（some/full 输入来自 PsiDynamics）")
+        validate_backpressure_config(config.psi_backpressure)
 
 
 class MemorySimulator:
@@ -186,6 +209,11 @@ class MemorySimulator:
         )
         self.strategy: LmkdStrategy | None = (
             LmkdStrategy(self.config.lmkd) if self.config.lmkd is not None else None
+        )
+        self.backpressure: PsiBackpressure | None = (
+            PsiBackpressure(self.config.psi_backpressure)
+            if self.config.psi_backpressure is not None
+            else None
         )
         self.processes: list[SimProcess] = list(processes)
         if free_kb is None:
@@ -387,6 +415,23 @@ class MemorySimulator:
         if self.psi is not None:
             psi_some, psi_full = self.psi.observe(action)
 
+        # PSI 反压回收：压力达阈值且空闲低于目标水位 → 提前按同一阶梯（文件页 → zram 换出）回收
+        backpressure = False
+        bp_file_kb = 0
+        bp_swapped_kb = 0
+        if (
+            self.backpressure is not None
+            and self.psi is not None
+            and self.backpressure.triggered(psi_some, psi_full)
+        ):
+            bp_target = self.backpressure.target_free_kb(cfg.low_watermark_kb)
+            if self.free_kb < bp_target:
+                backpressure = True
+                bp_file_kb = self._reclaim_file(bp_target)
+                bp_swapped_kb = self._swap_out(bp_target)
+                reclaimed_file_kb += bp_file_kb
+                swapped_kb += bp_swapped_kb
+
         # vmstat 近似累计（策略模式读，非策略模式只记账不影响行为）
         self._update_vmstat(action, reclaimed_file_kb, swapped_kb, alloc_kb)
 
@@ -494,6 +539,9 @@ class MemorySimulator:
             psi_full_avg10=psi_full,
             psi_level=LEVEL_NAMES[psi_level],
             psi_triggered=psi_triggered,
+            backpressure=backpressure,
+            backpressure_file_kb=bp_file_kb,
+            backpressure_swapped_kb=bp_swapped_kb,
         )
         self.history.append(result)
         return result
@@ -531,6 +579,9 @@ class MemorySimulator:
             "psi_full_avg10": self.psi_full_avg10,
             "psi_peak_some_avg10": self.psi.peak_some_avg10 if self.psi is not None else 0.0,
             "psi_peak_full_avg10": self.psi.peak_full_avg10 if self.psi is not None else 0.0,
+            "backpressure_steps": sum(1 for r in results if r.backpressure),
+            "backpressure_file_kb": sum(r.backpressure_file_kb for r in results),
+            "backpressure_swapped_kb": sum(r.backpressure_swapped_kb for r in results),
             "lmkd_mode": self.strategy is not None,
             "lmkd_kills": self.lmkd_kills,
             "lmkd_reason_counts": dict(self.lmkd_reason_counts),

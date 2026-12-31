@@ -14,8 +14,8 @@
 - watermark.py      解析 /proc/zoneinfo、计算水位并判定 kswapd / direct reclaim
 - meminfo_diff.py   解析 dumpsys meminfo（仅 Total PSS by process 段）并做增量对比
 - lmkd_log.py       解析 am_kill（4/5 元组）与 lmkd 主日志的 kill 记录并聚合
-- reclaim_sim.py    端到端内存回收仿真：水位判定 → 文件页回收 → zram 换出 → LMKD 杀进程（可选 PSI 触发路径 / LmkdStrategy 策略模式）
-- psi_dynamics.py   PSI some/full avg10 动态教学模型（direct/kswapd/ok 步的累积与衰减、kill 后折扣释放）
+- reclaim_sim.py    端到端内存回收仿真：水位判定 → 文件页回收 → zram 换出 → LMKD 杀进程（可选 PSI 触发路径 / LmkdStrategy 策略模式 / PSI 反压回收）
+- psi_dynamics.py   PSI some/full avg10 动态教学模型（direct/kswapd/ok 步的累积与衰减、kill 后折扣释放）+ PSI 反压判定器
 - lmkd_policy.py    LMKD 高级策略状态机（PSI 等级滞回、thrashing/swap 余量门槛、kill_timeout 冷却、按等级 adj 阈值）
 - lmkd_props.py     ro.lmk.* 系统属性解析/校验 → LmkdConfig 映射、getprop 反向渲染、两套属性的 A/B diff
 - dumpsys_state.py  解析 dumpsys activity processes / dumpsys jobscheduler，回放进 keepalive_policy 做冻结状态与配额核对

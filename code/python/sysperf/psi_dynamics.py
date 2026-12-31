@@ -6,12 +6,14 @@
 `some avg10`（至少一个任务被 stall 的时间占比）与 `full avg10`（所有非 idle 任务都被 stall
 的时间占比），lmkd 靠监听 `/proc/pressure/memory` 的 POLLPRI 事件做 kill 决策。
 
-本模块不复刻内核追踪算法，只保留调优/面试最关心的三条性质：
+本模块不复刻内核追踪算法，只保留调优/面试最关心的四条性质：
 1. 分配掉到 min 水位以下（direct reclaim 步）推高 some；**连续** direct reclaim 才推高 full
    （单次同步回收只 stall 了分配线程自己，持续回收才会拖住整个系统）；
 2. kswapd 步只轻微推高 some（后台回收也有少量 stall），full 按衰减系数回落；
 3. 压力解除（ok 步）指数衰减，低于 `min_reported` 归零；kill 一次进程后按 `relief_factor`
-   折扣释放（模拟杀掉进程腾出内存后 stall 消失、lmkd 重新布防），并重置连续 direct 计数。
+   折扣释放（模拟杀掉进程腾出内存后 stall 消失、lmkd 重新布防），并重置连续 direct 计数；
+4. PSI 反压（`PsiBackpressureConfig` / `PsiBackpressure`，供 `reclaim_sim` 使用）：some/full
+   达到阈值就判定"该提前回收了"，与 `PsiDynamics` 的状态无关，只做阈值比较与目标水位换算。
 
 所有默认值都是教学取值，不是任何真机标定结果。
 """
@@ -134,3 +136,46 @@ class PsiDynamics:
         self.full_avg10 = self._scale(self.full_avg10, cfg.relief_factor)
         self.consecutive_direct_steps = 0
         return self.some_avg10, self.full_avg10
+
+
+@dataclass(frozen=True)
+class PsiBackpressureConfig:
+    """PSI 反压回收配置：some/full avg10 达到阈值时，在空闲尚未跌破 low 水位前提前回收。
+
+    - some_threshold：some avg10 >= 该值（百分比 0~100）触发反压；
+    - full_threshold：full avg10 >= 该值同样触发反压（任一满足即触发）；
+    - target_margin_kb：反压回收目标 = `low_watermark_kb + target_margin_kb`——把空闲垫高到
+      low 水位之上，给下一次分配留缓冲（0 表示只补到 low 水位，此时 normal 回收已完成，反压不额外动作）。
+    """
+
+    some_threshold: float = 40.0
+    full_threshold: float = 10.0
+    target_margin_kb: int = 0
+
+
+def validate_backpressure_config(config: PsiBackpressureConfig) -> None:
+    if not (0.0 <= config.some_threshold <= 100.0):
+        raise ValueError("some_threshold 必须在 [0, 100] 之间")
+    if not (0.0 <= config.full_threshold <= 100.0):
+        raise ValueError("full_threshold 必须在 [0, 100] 之间")
+    if config.target_margin_kb < 0:
+        raise ValueError("target_margin_kb 不能为负")
+
+
+class PsiBackpressure:
+    """PSI 反压判定器：只做阈值比较与目标水位换算，不持有任何状态。"""
+
+    def __init__(self, config: PsiBackpressureConfig | None = None) -> None:
+        self.config = config or PsiBackpressureConfig()
+        validate_backpressure_config(self.config)
+
+    def triggered(self, some_avg10: float, full_avg10: float) -> bool:
+        """some 或 full 任一达到阈值即认为需要提前回收。"""
+        return (
+            some_avg10 >= self.config.some_threshold
+            or full_avg10 >= self.config.full_threshold
+        )
+
+    def target_free_kb(self, low_watermark_kb: int) -> int:
+        """反压回收的目标空闲内存（kB）。"""
+        return low_watermark_kb + self.config.target_margin_kb

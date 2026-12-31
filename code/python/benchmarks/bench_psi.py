@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
 """PSI 动态模型与 PSI 触发路径微基准：由 GitHub Actions 运行并输出性能数据。
 
-覆盖本轮新增 `sysperf/psi_dynamics.py` 及 `reclaim_sim.py` 的 PSI 触发路径：
+覆盖 `sysperf/psi_dynamics.py` 及 `reclaim_sim.py` 的 PSI 触发路径 / PSI 反压回收（knowledge/12 7.4）：
 - psi_observe：PsiDynamics.observe 的纯循环开销（20 万次，每 64 次 relieve 一次）
 - psi_decide_level：lmkd.decide_kill_level 的纯函数调用开销（10 万次）
 - psi_sim_rounds：启用 PSI 的 MemorySimulator 300 进程 × 300 步回放，重复 10 轮
   （kswapd 累积 some → CRITICAL → PSI 触发 kill，验证确定性与压力峰值）
+- psi_direct_full_rounds：连续 direct_reclaim → full 累积 → `psi_critical` kill 的高压力场景，
+  重复 200 轮（5 步 × 每步分配 1000 kB：连续 5 个 direct 让 some/full 到 75/48，杀占 1000 kB zram 的 victim）
+- psi_backpressure_rounds：PSI 反压回收（`SimConfig.psi_backpressure`）有/无反压各 1000 轮 × 10 步，
+  验证反压把 some 峰值从 18 摊平到 4、backpressure_steps=4 且换出总量不变，并给反压路径计时
 
 用法（在 code/python 目录下）:
     python benchmarks/bench_psi.py
@@ -20,7 +24,11 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from sysperf.freezer_model import ACTIVE, CACHED  # noqa: E402
 from sysperf.lmkd import CRITICAL, decide_kill_level  # noqa: E402
-from sysperf.psi_dynamics import PsiDynamics, PsiDynamicsConfig  # noqa: E402
+from sysperf.psi_dynamics import (  # noqa: E402
+    PsiBackpressureConfig,
+    PsiDynamics,
+    PsiDynamicsConfig,
+)
 from sysperf.reclaim_sim import MemorySimulator, SimConfig, SimProcess  # noqa: E402
 from sysperf.watermark import DIRECT_RECLAIM, KSWAPD, OK  # noqa: E402
 
@@ -28,6 +36,8 @@ from sysperf.watermark import DIRECT_RECLAIM, KSWAPD, OK  # noqa: E402
 OBSERVE_BUDGET_MS = 800.0        # 200000 次 observe
 DECIDE_LEVEL_BUDGET_MS = 400.0   # 100000 次 decide_kill_level
 PSI_SIM_BUDGET_MS = 1500.0       # 300 进程 × 300 步 × 10 轮（PSI 开启）
+DIRECT_FULL_BUDGET_MS = 800.0    # 200 轮 × 5 步 direct → full 累积 → psi_critical kill
+BACKPRESSURE_BUDGET_MS = 1500.0  # 1000 轮 × 2 配置（有/无反压）× 10 步
 
 failures: list[str] = []
 
@@ -159,10 +169,137 @@ def bench_psi_sim_rounds() -> None:
     check_budget("psi_sim_rounds", elapsed, PSI_SIM_BUDGET_MS, detail)
 
 
+def bench_psi_direct_full_rounds() -> None:
+    """连续 direct_reclaim → full 累积 → CRITICAL `psi_critical` kill（无反压的基线场景）。
+
+    5 步、每步分配 1000 kB，初始空闲 2600 kB，zram 上限 20000 kB（压缩后）：
+    swapper（adj 500，anon 30000）负责换出，victim（adj 950）初始占 zram 1000 kB、不被换出；
+    连续 5 个 direct_reclaim 让 some/full 累积到 75/48 → CRITICAL → 在第 5 步杀掉 victim（relieve 30.0/19.2）。
+    """
+    cfg = SimConfig(
+        mem_total_kb=10_000,
+        low_watermark_kb=2_600,
+        min_watermark_kb=2_000,
+        zram_limit_kb=20_000,
+        compress_ratio=2.0,
+        kill_timeout_ms=1_000,
+        reclaim_adj_threshold=900,
+        psi=PsiDynamicsConfig(),
+    )
+    rounds = 200
+    steps = [(i * 1_000, 1_000) for i in range(5)]
+
+    start = time.perf_counter()
+    first_summary = None
+    for r in range(rounds):
+        swapper = SimProcess(
+            "com.example.swapper", 100, 500, anon_kb=30_000, file_kb=0, state=CACHED
+        )
+        victim = SimProcess(
+            "com.example.victim", 300, 950, anon_kb=0, file_kb=0, state=CACHED, zram_kb=1_000
+        )
+        sim = MemorySimulator(cfg, [swapper, victim], free_kb=2_600)
+        summary = sim.run(steps)
+        assert summary["direct_reclaim_steps"] == 5, summary["direct_reclaim_steps"]
+        assert summary["ok_steps"] == 0 and summary["kswapd_steps"] == 0
+        assert summary["psi_peak_some_avg10"] == 75.0, summary["psi_peak_some_avg10"]
+        assert summary["psi_peak_full_avg10"] == 48.0, summary["psi_peak_full_avg10"]
+        assert summary["psi_triggered_steps"] == 1, summary["psi_triggered_steps"]
+        assert summary["kills"] == 1 and summary["psi_kills"] == 1, (
+            summary["kills"],
+            summary["psi_kills"],
+        )
+        assert summary["killed_names"] == ["com.example.victim"]
+        assert summary["psi_some_avg10"] == 30.0 and summary["psi_full_avg10"] == 19.2
+        assert summary["swapped_kb"] == 10_000 and summary["zram_used_kb"] == 5_000
+        assert summary["backpressure_steps"] == 0
+        if first_summary is None:
+            first_summary = summary
+        else:
+            assert summary == first_summary, "direct->full replay is not deterministic"
+    elapsed = (time.perf_counter() - start) * 1000.0
+
+    detail = (
+        f"{rounds} rounds × 5 steps (direct streak → full accumulation), "
+        f"avg {elapsed / rounds:.4f} ms/round "
+        f"(direct={first_summary['direct_reclaim_steps']} kills={first_summary['kills']} "
+        f"psi_kills={first_summary['psi_kills']} psi_triggered_steps={first_summary['psi_triggered_steps']} "
+        f"peak_some={first_summary['psi_peak_some_avg10']} peak_full={first_summary['psi_peak_full_avg10']} "
+        f"final_some={first_summary['psi_some_avg10']} final_full={first_summary['psi_full_avg10']})"
+    )
+    check_budget("psi_direct_full_rounds", elapsed, DIRECT_FULL_BUDGET_MS, detail)
+
+
+def _run_backpressure_series(with_backpressure: bool) -> dict:
+    """单进程 10 步分配序列（每步 400 kB，初始空闲 3000 kB）：有/无反压对比用。"""
+    app = SimProcess("com.example.app", 100, 500, anon_kb=30_000, file_kb=0, state=CACHED)
+    kwargs = dict(
+        mem_total_kb=10_000,
+        low_watermark_kb=2_600,
+        min_watermark_kb=2_000,
+        zram_limit_kb=10_000,
+        compress_ratio=2.0,
+        kill_timeout_ms=1_000,
+        reclaim_adj_threshold=900,
+        psi=PsiDynamicsConfig(),
+    )
+    if with_backpressure:
+        kwargs["psi_backpressure"] = PsiBackpressureConfig(
+            some_threshold=4.0, full_threshold=100.0, target_margin_kb=400
+        )
+    sim = MemorySimulator(SimConfig(**kwargs), [app], free_kb=3_000)
+    return sim.run([(i * 1_000, 400) for i in range(10)])
+
+
+def bench_psi_backpressure_rounds() -> None:
+    """PSI 反压回收路径：同一分配序列有/无反压各跑 rounds 轮，核对汇总并计时。"""
+    rounds = 1_000
+    start = time.perf_counter()
+    first_off = None
+    first_on = None
+    for r in range(rounds):
+        off = _run_backpressure_series(False)
+        on = _run_backpressure_series(True)
+        # 无反压：some 每步 +2 一路涨到 18
+        assert off["ok_steps"] == 1 and off["kswapd_steps"] == 9, (
+            off["ok_steps"],
+            off["kswapd_steps"],
+        )
+        assert off["psi_peak_some_avg10"] == 18.0 and off["psi_some_avg10"] == 18.0
+        assert off["psi_triggered_steps"] == 0 and off["kills"] == 0
+        assert off["backpressure_steps"] == 0 and off["backpressure_swapped_kb"] == 0
+        # 有反压：some 到 4 就额外换出 800 垫到 3000，下一步回到 OK 衰减到 2
+        assert on["ok_steps"] == 5 and on["kswapd_steps"] == 5, (
+            on["ok_steps"],
+            on["kswapd_steps"],
+        )
+        assert on["psi_peak_some_avg10"] == 4.0 and on["psi_some_avg10"] == 2.0
+        assert on["backpressure_steps"] == 4 and on["backpressure_swapped_kb"] == 3_200
+        assert on["backpressure_file_kb"] == 0
+        assert on["swapped_kb"] == 7_200 and off["swapped_kb"] == 7_200
+        assert on["zram_used_kb"] == 3_600 and on["kills"] == 0
+        if first_off is None:
+            first_off, first_on = off, on
+        else:
+            assert off == first_off and on == first_on, "backpressure replay is not deterministic"
+    elapsed = (time.perf_counter() - start) * 1000.0
+
+    detail = (
+        f"{rounds} rounds × 2 configs × 10 steps, avg {elapsed / (2 * rounds):.4f} ms per 10-step run "
+        f"(with_bp: ok={first_on['ok_steps']} kswapd={first_on['kswapd_steps']} "
+        f"bp_steps={first_on['backpressure_steps']} bp_swapped={first_on['backpressure_swapped_kb']} "
+        f"peak_some={first_on['psi_peak_some_avg10']}; without_bp: ok={first_off['ok_steps']} "
+        f"kswapd={first_off['kswapd_steps']} peak_some={first_off['psi_peak_some_avg10']})"
+    )
+    check_budget("psi_backpressure_rounds", elapsed, BACKPRESSURE_BUDGET_MS, detail)
+
+
 def main() -> int:
     bench_observe()
     bench_decide_level()
     bench_psi_sim_rounds()
+    bench_psi_direct_full_rounds()
+    bench_psi_backpressure_rounds()
     if failures:
         print("BENCH PSI FAILED: " + "; ".join(failures))
         return 1
