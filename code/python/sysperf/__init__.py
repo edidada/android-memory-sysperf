@@ -7,6 +7,7 @@
 - cgroup.py         解析 /proc/<pid>/cgroup 与 memory.events
 - zram.py           解析 zram mm_stat 并估算压缩收益
 - freezer_model.py  缓存进程 -> 冻结 的状态机模型
+- keepalive_policy.py 前台服务/绑定/运行中作业保活下的冻结资格 + JobScheduler 配额与冻结唤醒约束模型
 - predictor.py      滑动窗口应用预测（AI Runtime 负载预测的最小原型）
 - perfetto_config.py 生成内存场景 perfetto 抓取配置（最小草稿 + 详细 ftrace/sys_stats 配置）
 - ftrace_startup.py  解析 ftrace 文本：atrace 标记→切片、冷启动阶段拆解、等 CPU（runnable）时长

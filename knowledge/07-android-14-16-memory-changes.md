@@ -36,6 +36,15 @@
 
 > 注：上表是会随官方文档更新的摘要，写本仓库时不保证覆盖全部变更；**面试时讲"我关注哪些方向、在哪里查证"比背清单更重要**。
 
+### 4.1 后台配额收紧的可验证建模（`keepalive_policy.py`）
+
+`code/python/sysperf/keepalive_policy.py` 把上述"待机分桶 / 前台启动 / 与 FGS 并发 → Job 配额收紧"和"深度 Doze 延后"落成可测试的规则（数值是教学默认值，方向取自官方描述，具体倍率以行为变更文档为准）：
+
+- `JobQuotaPolicy`：常规作业 600s/窗口，非 active 分桶 ×0.5，后台启动或与 FGS 并发 ×0.5，加急作业 120s/窗口（非 active 桶 ×0.5），下限 60s；
+- `JobQuotaTracker.reserve`：按包按窗口记账，放不下返回 `quota_exhausted` 且不扣配额；`next_reset_ms` 给出窗口重置时刻；
+- `JobWakeScheduler.request`：Doze 中非加急作业延后到下一个维护窗口（不解冻、不扣配额）→ 配额不足延后到窗口重置（不解冻）→ 否则接受并把冻结进程解冻（`thawed=True`、`thaw_count+1`、`run_at = now + thaw_latency_ms`）；
+- 与 Android 14 FGS 限制的衔接：FGS 类型/超时收紧后，App 更倾向用 Job 保活，`KeepAliveProcess` 中"作业执行中不冻结 + 结束后缓冲 `reenter_defer_ms` 才回 cached"正好刻画了这条保活链路的代价（解冻/冻结抖动用 `thaw_count` 量化）。
+
 ## 5. 记忆框架（面试答题模板）
 
 | 维度 | 关注点 |
