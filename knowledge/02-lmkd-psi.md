@@ -121,23 +121,35 @@ lmkd 是 C 实现，面试官常追问"你的解析代码遇到脏输入会怎�
 | `critical_upgrade` | `ro.lmk.critical_upgrade` | False | 为 True 时 MEDIUM 可凭 some 压力升级到 CRITICAL |
 | `upgrade_pressure` | `ro.lmk.upgrade_pressure` | 100 | 升级阈值 = complete × 该百分比（100 = 要求 some 自身达到 complete 阈值） |
 | `downgrade_pressure` | `ro.lmk.downgrade_pressure` | 100 | 降级滞回比例（100 = 无滞回）；跌破“入口阈值 × 比例”才降级 |
-| `swap_free_low_percentage` | `ro.lmk.swap_free_low_percentage` | 10 | swap 余量百分比 < 该值 → `swap_low` |
+| `swap_free_low_percentage` | `ro.lmk.swap_free_low_percentage` | 10 | 可换出量 `swappable_kb` 低于 `swap_total_kb × 该值%` → `swap_low`（见 4.5） |
 | `thrashing_limit` | `ro.lmk.thrashing_limit` | 100（低内存 30） | 抖动阈值基线：`100 × (scan - steal) / max(steal, 1)` 超过它才算抖动 |
 | `thrashing_limit_decay` | `ro.lmk.thrashing_limit_decay` | 10（低内存 50） | 每轮调整步长（占基线 %），同时就是衰减地板 |
 | `kill_timeout_ms` | `ro.lmk.kill_timeout_ms` | 100 | 两次 kill 的最小间隔 |
 | `medium_adj` / `critical_adj` | `ro.lmk.medium` / `ro.lmk.critical` | 800 / 0 | 各等级允许被杀的最小 `oom_score_adj` |
+| `low_adj` | `ro.lmk.low` | 1001 | LOW 等级（仅 `use_minfree_levels=True` 时可达）允许被杀的最小 `oom_score_adj`；1001 = 禁用 |
+| `use_minfree_levels` | `ro.lmk.use_minfree_levels` | False | True 时改用 `lmkd.decide_kill_level` 的「可用内存比例 + PSI」门槛定级（可得 LOW，无滞回）；要求 `MemorySample.mem_total_kb > 0` |
+| `direct_reclaim_threshold_ms` | `ro.lmk.direct_reclaim_threshold_ms` | 0（禁用） | `direct_reclaim_ms ≥ 该值` → `direct_reclaim_stuck`：跳过 `reclaim_effective` 门槛（不改等级） |
+| `pressure_after_kill_min_score` | `ro.lmk.pressure_after_kill_min_score` | 0（禁用） | 上一轮刚杀过时，本轮候选门槛至少抬到该值；只作用于紧邻一轮 poll |
+| `swap_compression_ratio` | `ro.lmk.swap_compression_ratio` | 1.0 | 可换出原始数据量 `swappable_kb = int(swap_free_kb × ratio)`；0 = 忽略余量、按 `swap_total_kb` 全量可用 |
+| `lowmem_min_oom_score` | `ro.lmk.lowmem_min_oom_score` | 701 | 内存极低（MemAvailable ≤ 总内存 2%，常量 `LOWMEM_AVAILABLE_MAX_PCT`）时兜底门槛，不看 PSI 等级；≤ 1000 才启用（1001 = 禁用），合法范围 [201, 1001] |
 | `kill_heaviest_task` | `ro.lmk.kill_heaviest_task` | False | 同分时是否优先杀 RSS 最大的（复用 `lmkd.select_victim`） |
 
-`LmkdConfig.for_low_ram()` 给出低内存预设（partial 200 / thrashing_limit 30 / decay 50），对应第 3 节属性表的 low-RAM 列。默认值下 `downgrade_pressure=100`、`upgrade_pressure=100`、`critical_upgrade=False`，即“无滞回、some 不能单独升 critical”。
+`LmkdConfig.for_low_ram()` 给出低内存预设（partial 200 / thrashing_limit 30 / decay 50），对应第 3 节属性表的 low-RAM 列；其余 15 个字段沿用默认值（包括 4.5 的 6 个新字段，fixture A 里的取值就是默认值）。默认值下 `downgrade_pressure=100`、`upgrade_pressure=100`、`critical_upgrade=False`，即“无滞回、some 不能单独升 critical”；`low_adj=1001`、`use_minfree_levels=False`、`direct_reclaim_threshold_ms=0`、`pressure_after_kill_min_score=0`、`swap_compression_ratio=1.0`、`lowmem_min_oom_score=701`，即新 6 个属性在默认配置下不改变 4.3 原有行为（`ratio=1` 时 `swappable_kb == swap_free_kb`，门槛与旧版 `swap_free_pct < swap_free_low_percentage` 等价）。
 
 #### 每轮 `decide()` 的顺序
 
-1. **校验样本**：PSI 在 [0, 100]、swap 不为负且 `free ≤ total`、`pgscan/pgsteal` 不为负；非法抛 `ValueError`。
+1. **校验样本**：PSI 在 [0, 100]、swap 不为负且 `free ≤ total`、`pgscan/pgsteal` 不为负、`mem_total_kb / mem_available_kb` 不为负且 `mem_available_kb ≤ mem_total_kb`、`direct_reclaim_ms` 不为负；非法抛 `ValueError`。
 2. **抖动**：用本轮 `pgscan/pgsteal` 累计值减上一轮得到增量 `scan_d / steal_d`，`thrashing_pct = 100 × (scan_d - steal_d) / max(steal_d, 1)`（未回收页相对已回收页的比例，越大越差；阈值 100 表示“未回收 : 已回收 = 1 : 1 即回收率 50%”）。首次采样、计数器变小（重启/回绕）、`scan_d ≤ 0` 时记 0；`thrashing = thrashing_pct > 当前有效阈值`。
-3. **swap**：`swap_free_pct = 100 × free / total`；`swap_low = swap_free_pct < swap_free_low_percentage`；设备没有 swap（`total == 0`）时记 `swap_free_pct = 100.0`、`swap_low = False`。
-4. **等级**：先按入口阈值算 enter（full ≥ complete 或升级条件满足 → CRITICAL；some ≥ partial → MEDIUM；否则 NONE）；`enter ≥ 上一轮等级` 立即升级；否则看降级滞回——上一轮 CRITICAL 时 `full ≥ complete × g`（或 `critical_upgrade` 且 `some ≥ t_up × g`）则保持，上一轮 MEDIUM 时 `some ≥ partial × g` 则保持，否则退回 enter。
-5. **门槛（按顺序判定 reason）**：NONE → `no_pressure`；等级低于 CRITICAL 且“既不抖动、swap 也不紧张” → `reclaim_effective`（内核回收/换出仍有效，不抢着杀）；距上次 kill 不足 `kill_timeout_ms` → `kill_timeout`；否则在 `oom_score_adj ≥ min_adj`（MEDIUM 用 `medium_adj`，CRITICAL 用 `critical_adj`）的进程里复用 `lmkd.select_victim` 选 victim：没有候选 → `no_victim`（`kill_allowed=True`），有 → `killed` 并记录 `last_kill_ms`、`kill_count += 1`。CRITICAL 跳过抖动/swap 门槛：complete stall 说明系统已经卡死，等内核回收来不及。
-6. **调整抖动阈值（供下一轮用）**：等级 NONE（压力解除）→ 减一个步长，不低于地板（地板 = 步长 = 基线 × decay%）；本轮抖动命中 → 加一个步长，不超过基线。`LmkdReclaimDecision.thrashing_limit` 返回的是**本轮判定时使用的**阈值，`strategy.thrashing_limit` 才是调整后的下一轮阈值。
+3. **swap**：`swap_free_pct = 100 × free / total`（原始余量，仅作展示）；门槛看**可换出原始数据量** `swappable_kb`：`swap_compression_ratio == 0` → `swappable_kb = swap_total_kb`（按 README 语义忽略余量、假设配置的 swap 全量可用），否则 `swappable_kb = int(swap_free_kb × swap_compression_ratio)`（向下取整；`ratio=1` 时与旧 `swap_free_pct` 判定等价）；`swap_low = swappable_kb < swap_total_kb × swap_free_low_percentage / 100`；设备没有 swap（`total == 0`）时记 `swap_free_pct = 100.0`、`swappable_kb = 0`、`swap_low = False`。
+4. **等级**：`use_minfree_levels=True` 时不用滞回状态机，直接 `lmkd.decide_kill_level(mem_available_kb, mem_total_kb, psi_some_avg10, psi_full_avg10=psi_full_avg10)`：可用比例 ≤ 10% → LOW、≤ 5% → MEDIUM、≤ 2% → CRITICAL，PSI 门槛同时生效（`mem_total_kb ≤ 0` 抛 `ValueError`）。默认 `use_minfree_levels=False` 走原滞回：先按入口阈值算 enter（full ≥ complete 或升级条件满足 → CRITICAL；some ≥ partial → MEDIUM；否则 NONE）；`enter ≥ 上一轮等级` 立即升级；否则看降级滞回——上一轮 CRITICAL 时 `full ≥ complete × g`（或 `critical_upgrade` 且 `some ≥ t_up × g`）则保持，上一轮 MEDIUM 时 `some ≥ partial × g` 则保持，否则退回 enter。
+5. **三个额外门槛开关**：`direct_reclaim_stuck = direct_reclaim_threshold_ms > 0 且 direct_reclaim_ms ≥ direct_reclaim_threshold_ms`（系统卡在 direct reclaim）；`lowmem = lowmem_min_oom_score ≤ 1000 且 mem_total_kb > 0 且 mem_available_kb × 100 ≤ mem_total_kb × 2.0`（内存极低，与 `decide_kill_level` 的 `critical_ratio` 同口径）；`pressure_after_kill = 上一轮 killed 且 pressure_after_kill_min_score > 0`（保护周期只作用于紧邻一轮 poll：无论这一轮是杀、冷却还是 `no_victim`，都会被消耗掉）。
+6. **门槛（按顺序判定 reason）**：先算本轮门槛 `min_adj`：普通按等级 `min_adj_for_level`（LOW → `low_adj`、MEDIUM → `medium_adj`、CRITICAL → `critical_adj`、NONE 占位 `medium_adj`）；`lowmem` 时 `min_adj = max(critical_adj, lowmem_min_oom_score)`；`pressure_after_kill` 时再 `min_adj = max(min_adj, pressure_after_kill_min_score)`。判定：
+   1. `lowmem` → 冷却中 `kill_timeout`；否则直接进入杀进程分支（不看 PSI 等级，level=NONE 也杀）；
+   2. 否则等级 NONE → `no_pressure`；
+   3. 否则等级低于 CRITICAL 且“不抖动、`swap_low` 为假、未 `direct_reclaim_stuck`” → `reclaim_effective`（内核回收/换出仍有效，不抢着杀）；
+   4. 否则距上次 kill 不足 `kill_timeout_ms` → `kill_timeout`；
+   5. 否则在 `oom_score_adj ≥ min_adj` 的进程里复用 `lmkd.select_victim` 选 victim：没有候选 → `no_victim`（`kill_allowed=True`），有 → `killed` 并记录 `last_kill_ms`、`kill_count += 1`、冷却归零。`killed` 后 `_after_kill_cycle=True`（下一轮 poll 处于保护周期）。CRITICAL 跳过抖动/swap/direct 门槛：complete stall 说明系统已经卡死，等内核回收来不及。
+7. **调整抖动阈值（供下一轮用）**：等级 NONE（压力解除）→ 减一个步长，不低于地板（地板 = 步长 = 基线 × decay%）；本轮抖动命中 → 加一个步长，不超过基线。`LmkdReclaimDecision.thrashing_limit` 返回的是**本轮判定时使用的**阈值，`strategy.thrashing_limit` 才是调整后的下一轮阈值。`LmkdReclaimDecision` 另带 `swappable_kb / direct_reclaim_stuck / lowmem / pressure_after_kill` 四个诊断字段，方便看某一轮为什么被杀 / 没被杀。
 
 #### 走查：默认配置下从 MEDIUM 到 kill 与冷却
 
@@ -157,23 +169,27 @@ lmkd 是 C 实现，面试官常追问"你的解析代码遇到脏输入会怎�
 
 - avg10 → ms 是线性换算（×10），真实内核的 PSI 是按窗口衰减的指数统计；
 - thrashing 公式是方向性近似（`(scan - steal) / steal`），真实 lmkd 的 `thrashing_limit_decay` 衰减细节不完全相同；
-- 未实现 `ro.lmk.direct_reclaim_threshold_ms`（判定卡在 direct reclaim）、`ro.lmk.pressure_after_kill_min_score`（kill 后仍不足时提高门槛）、`ro.lmk.swap_compression_ratio`、`ro.lmk.lowmem_min_oom_score`；
 - 工作集 refault（`workingset_refault`）未单独建模，仅用 pgscan/pgsteal 近似“抖了又回收不动”；
-- LOW 等级与 `ro.lmk.use_minfree_levels` 水位模式不在本模型内（旧 `decide_kill_level` 仍保留水位比例判定）。
-- 上面这些未建模属性在 4.4 的属性解析里归入 `unmapped`（保留原值、不报错）：拿到真机 `getprop` 时能一眼看清哪些 `ro.lmk.*` 参数模型还没覆盖。
+- `use_minfree_levels` 用 `decide_kill_level` 的「MemAvailable/总内存比例 + PSI」门槛近似（可到 LOW、无滞回），不是真的 minfree 水位数组（`/sys/module/lowmemorykiller/parameters/minfree` 那套 6 档阈值）；
+- `lowmem` 的「内存极低」用固定常量 `LOWMEM_AVAILABLE_MAX_PCT = 2.0`（MemAvailable ≤ 总内存 2%），真实 lmkd 用内核水位 + `lowmem_min_oom_score` 兜底；
+- `pressure_after_kill_min_score` 的保护周期只作用于紧邻一轮 poll（教学简化）；真实 lmkd 在 kill 后按 PSI monitor 重新评估、并结合 swap/thrashing 条件决定是否保持；
+- `swap_compression_ratio` 只折算“可换出原始数据量 = 剩余 swap × 压缩比”，不模拟 zram 实际占用 / 压缩后物理内存；
+- `direct_reclaim_threshold_ms` 只用于绕过 `reclaim_effective` 门槛，不会单独抬升等级或单独触发 kill；
+- `reclaim_sim.py` 的策略模式暂未传入 `mem_available_kb / mem_total_kb / direct_reclaim_ms` 三个新样本字段（保持既有仿真基线数字不变，见 `knowledge/12` 第 7.3 节）；
+- lmkd README 的 18 个 `ro.lmk.*` 属性现已全部建模，4.4 的 `UNMAPPED_PROPERTIES` 为空表（结构保留，供将来登记新属性）。
 
 ### 4.4 `ro.lmk.*` 属性解析、校验与 A/B diff（`code/python/sysperf/lmkd_props.py`）
 
-真机调参最先拿到的是一份 `adb shell getprop`（或 `adb shell getprop | grep ro.lmk`）。4.3 的模型参数是 `LmkdConfig` 的 Python 字段，而设备上是 12 个字符串属性；`lmkd_props.py` 把「抓属性 → 喂模型 → 对比调参前后」做成可单测的流水线：
+真机调参最先拿到的是一份 `adb shell getprop`（或 `adb shell getprop | grep ro.lmk`）。4.3 的模型参数是 `LmkdConfig` 的 Python 字段，而设备上是 18 个字符串属性；`lmkd_props.py` 把「抓属性 → 喂模型 → 对比调参前后」做成可单测的流水线：
 
 1. **解析**：`parse_getprop(text)` 读 `adb shell getprop` 全量格式 `[key]: [value]`，也接受手写的 `key=value` / `key: value`；忽略空行、`#` 注释与无法识别的行，重复 key 后者覆盖；`parse_lmkd_props` 只保留 `ro.lmk.` 前缀（全量 getprop 通常上千行，非 `ro.lmk.` 属性全部丢弃）。
 2. **值解析**：`int` 只认十进制整数（`1.5`、`1_000`、`0x10`、`abc` 都判非法）；`float` 拒绝 `nan`/`inf` 与下划线写法；`bool` 接受 `true/false/1/0`（忽略大小写），`yes/no` 判非法。
-3. **校验与诊断**：先整体 `LmkdConfig` 校验（`replace(base, **overrides)`）。整体失败再**逐字段相对 base 试探**——所以「`psi_partial_stall_ms` 70→800 与 `psi_complete_stall_ms` 700→900 同时上调」不会因为单独看越过 base 的 complete=700 而误报；只丢弃真正非法的字段（`invalid_value`），其余照常生效。若两个字段各自合法但合并后跨字段冲突（如 `medium=500` 与 `critical=600`，违反 `medium_adj > critical_adj`），记 `invalid_config` 并把 `config` 置为 `None`，`overrides` 保留两个值方便排查。
-4. **归类不报错**：真实 lmkd 有、模型未建模的 6 个属性（`ro.lmk.low`、`ro.lmk.use_minfree_levels`、`ro.lmk.direct_reclaim_threshold_ms`、`ro.lmk.pressure_after_kill_min_score`、`ro.lmk.swap_compression_ratio`、`ro.lmk.lowmem_min_oom_score`）进 `unmapped`；不认识的 `ro.lmk.*` 进 `unknown`；二者都不影响 `ok`（`ok == 无诊断且 config 非 None`）。
-5. **反向渲染**：`render_getprop(LmkdConfig)` 输出 12 行 `getprop` 文本（bool → `true/false`，整数值 float 去掉 `.0`，如 `[ro.lmk.psi_partial_stall_ms]: [200]`），`parse_lmkd_props(render_getprop(cfg)).config == cfg` 往返一致，可直接贴进 `device.mk` / `system.prop` 或作为期望配置基线。
+3. **校验与诊断**：先整体 `LmkdConfig` 校验（`replace(base, **overrides)`）。整体失败再**逐字段相对 base 试探**——所以「`psi_partial_stall_ms` 70→800 与 `psi_complete_stall_ms` 700→900 同时上调」不会因为单独看越过 base 的 complete=700 而误报；只丢弃真正非法的字段（`invalid_value`），其余照常生效。若两个字段各自合法但合并后跨字段冲突（如 `medium=500` 与 `critical=600`，违反 `medium_adj > critical_adj`，或 `low=700` 与 `medium=800`，违反 `low_adj ≥ medium_adj`），记 `invalid_config` 并把 `config` 置为 `None`，`overrides` 保留这些值方便排查。
+4. **归类不报错**：lmkd README 的 18 个 `ro.lmk.*` 属性已全部建模（`UNMAPPED_PROPERTIES` 为空表，不再有 `unmapped` 分类）；不认识的 `ro.lmk.*`（如真机上的 `ro.lmk.use_psi`、`ro.lmk.debug`、`ro.lmk.use_new_strategy`、`ro.lmk.swap_util_max`、`ro.lmk.filecache_min_kb`、`ro.lmk.force_low_ram`）进 `unknown`，不影响 `ok`（`ok == 无诊断且 config 非 None`）。
+5. **反向渲染**：`render_getprop(LmkdConfig)` 输出 18 行 `getprop` 文本（bool → `true/false`，整数值 float 去掉 `.0`，如 `[ro.lmk.psi_partial_stall_ms]: [200]`），`parse_lmkd_props(render_getprop(cfg)).config == cfg` 往返一致，可直接贴进 `device.mk` / `system.prop` 或作为期望配置基线。
 6. **A/B diff**：`diff_lmkd_props(a_text, b_text, base=...)` 输出原始属性 `added / removed / changed`，并在两侧 config 都构建成功时输出**生效字段** `config_changes`（字段名 → (a 值, b 值)）；非法属性被丢弃，不会出现在 `config_changes` 里。
 
-属性 → `LmkdConfig` 映射（字段名与类型见 `PROPERTY_SPECS`）：
+属性 → `LmkdConfig` 映射（18 项，字段名与类型见 `PROPERTY_SPECS`）：
 
 | 属性 | 字段 | 类型 |
 | --- | --- | --- |
@@ -183,6 +199,12 @@ lmkd 是 C 实现，面试官常追问"你的解析代码遇到脏输入会怎�
 | `ro.lmk.thrashing_limit` / `ro.lmk.thrashing_limit_decay` | 同名字段 | float |
 | `ro.lmk.kill_timeout_ms` | `kill_timeout_ms` | int |
 | `ro.lmk.medium` / `ro.lmk.critical` | `medium_adj` / `critical_adj` | int |
+| `ro.lmk.low` | `low_adj` | int |
+| `ro.lmk.use_minfree_levels` | `use_minfree_levels` | bool |
+| `ro.lmk.direct_reclaim_threshold_ms` | `direct_reclaim_threshold_ms` | int |
+| `ro.lmk.pressure_after_kill_min_score` | `pressure_after_kill_min_score` | int |
+| `ro.lmk.swap_compression_ratio` | `swap_compression_ratio` | float |
+| `ro.lmk.lowmem_min_oom_score` | `lowmem_min_oom_score` | int |
 
 **走查（fixtures：`getprop_lmkd_a.txt` 低内存默认 → `getprop_lmkd_b.txt` 调参后）**
 
@@ -198,11 +220,125 @@ lmkd 是 C 实现，面试官常追问"你的解析代码遇到脏输入会怎�
 | `ro.lmk.kill_heaviest_task` | false | true | False → True |
 | `ro.lmk.experimental_psi_window` | — | 500（未知） | 无（`unknown`，不影响 `ok`） |
 
-- A 的 12 个合法属性解析后恰好等于 `LmkdConfig.for_low_ram()`；6 个未建模属性进 `unmapped`，无诊断（`ok=True`）。
-- B 有一条 `invalid_value` 诊断（`ro.lmk.downgrade_pressure=150`），其余 11 个字段照常生效（`ok=False`、`config` 非 None）；`diff_lmkd_props` 的 `changed` 有 8 项、`config_changes` 只有 7 项——差额就是被丢弃的 `downgrade_pressure`。
+- A 的 18 个合法属性解析后恰好等于 `LmkdConfig.for_low_ram()`（新 6 个属性在 A 里的取值就是 `LmkdConfig` 默认值），`unmapped` 为空，无诊断（`ok=True`）。
+- B 有一条 `invalid_value` 诊断（`ro.lmk.downgrade_pressure=150`），其余 17 个属性照常生效（`ok=False`、`config` 非 None）；`diff_lmkd_props` 的 `changed` 有 8 项、`config_changes` 只有 7 项——差额就是被丢弃的 `downgrade_pressure`。新增 6 个属性在 A/B 两份 fixture 里取值相同（均为合法值），不产生 diff。
 - 联动效果（同一输入 `MemorySample(now_ms=0, psi_some_avg10=60)` → 600ms stall）：A 配置（partial=200ms、不允许升级）→ **MEDIUM**，不抖动且 swap 不紧张 → `reclaim_effective` 不杀；B 配置（`critical_upgrade=true`、`upgrade_pressure=80` → some 门槛 700×0.8=560ms ≤ 600ms）→ 直接 **CRITICAL**，跳过抖动/swap 门槛进入杀进程分支（空进程表 → `no_victim`）。这就是工业上调 `ro.lmk.*` 做 A/B 时「同一段 trace 在模型里跑出不同等级/不同 kill 时机」的最小验证。
 
 > 真机调参提示：`ro.` 前缀是只读属性，init 早期设定后运行期 `setprop` 会被拒绝；要改得在 `device.mk` / `system.prop` / vendor `build.prop` 或 vendor init `.rc` 里改，重启后 `adb shell getprop | grep ro.lmk` 抓两份对比（配合 `diff_lmkd_props` 与 `reclaim_sim` 策略模式做 what-if）。
+
+### 4.5 剩余 6 个 `ro.lmk.*` 属性建模（`LmkdConfig` 18 字段全覆盖）
+
+4.3 第一版把这 6 个属性归入 4.4 的 `unmapped`（只解析不建模）；本节把它们按 AOSP lmkd README 语义补进 `LmkdConfig` / `LmkdStrategy`（`lmkd_policy.py`），至此 `getprop` 里的 18 个 `ro.lmk.*` 与 `LmkdConfig` 18 个字段一一对应。
+
+#### 属性语义与默认值（对照 AOSP lmkd README）
+
+| 属性 | README 语义 | 默认 | 模型字段 | 默认行为 |
+| --- | --- | --- | --- | --- |
+| `ro.lmk.use_minfree_levels` | 用可用内存 + 文件缓存阈值（类似内核 lowmemorykiller 的 minfree 水位）决策，而不是 PSI 等级 | false | `use_minfree_levels: bool` | False：走 4.3 的 PSI 滞回状态机 |
+| `ro.lmk.low` | 低 vmpressure/压力等级下允许被杀的最小 `oom_score_adj` | 1001（禁用） | `low_adj: int` | 1001：LOW 等级无人可杀（adj 上限 1000） |
+| `ro.lmk.pressure_after_kill_min_score` | kill 后一轮的压力评估里，候选进程的最小 `oom_score_adj` 阈值，防止释放不足时立刻继续杀更关键的进程 | 0（禁用） | `pressure_after_kill_min_score: int` | 0：不启用保护 |
+| `ro.lmk.direct_reclaim_threshold_ms` | direct reclaim 持续超过该时长判定系统卡在 direct reclaim | 0（禁用） | `direct_reclaim_threshold_ms: int` | 0：不判定卡死 |
+| `ro.lmk.swap_compression_ratio` | 估算可换出数据量时的压缩比；0 表示忽略剩余余量、假设配置的 swap 可全量利用 | 1（无压缩） | `swap_compression_ratio: float` | 1.0：`swappable_kb = swap_free_kb`，与旧判定等价 |
+| `ro.lmk.lowmem_min_oom_score` | 内存极低时选 victim 的最小 `oom_score_adj`；1001 禁止此类杀，最小可接受 201 | 701 | `lowmem_min_oom_score: int` | 701：可用内存 ≤ 总内存 2% 时只看 adj ≥ 701 的进程 |
+
+`MemorySample` 新增 3 个输入字段（默认 0，不传即不触发）：`mem_available_kb`、`mem_total_kb`、`direct_reclaim_ms`。`LmkdReclaimDecision` 新增 4 个诊断字段：`swappable_kb`、`direct_reclaim_stuck`、`lowmem`、`pressure_after_kill`。模块常量：`MAX_OOM_SCORE_ADJ = 1000`、`LOWMEM_AVAILABLE_MAX_PCT = 2.0`。
+
+#### 配置校验（`LmkdConfig.__post_init__`）
+
+| 字段 | 约束 | 违反时 |
+| --- | --- | --- |
+| `low_adj` | `medium_adj ≤ low_adj ≤ 1001` | `ValueError` |
+| `direct_reclaim_threshold_ms` | `≥ 0` | `ValueError` |
+| `pressure_after_kill_min_score` | `[0, 1001]` | `ValueError` |
+| `swap_compression_ratio` | `≥ 0`（0 = 忽略余量、全量可用） | `ValueError` |
+| `lowmem_min_oom_score` | `[201, 1001]`（1001 = 禁用；小于 201 会把可感知进程也纳入兜底） | `ValueError` |
+| `MemorySample.mem_total_kb / mem_available_kb` | 非负且 `available ≤ total` | `ValueError` |
+| `MemorySample.direct_reclaim_ms` | `≥ 0` | `ValueError` |
+| `use_minfree_levels=True` 但 `mem_total_kb ≤ 0` | `decide()` 抛 `ValueError` | `ValueError` |
+
+#### 模型规则表（每条对应一个可单测分支）
+
+| 规则 | 行为 |
+| --- | --- |
+| 水位定级（`use_minfree_levels=True`） | `level = lmkd.decide_kill_level(mem_available_kb, mem_total_kb, psi_some_avg10, psi_full_avg10=psi_full_avg10)`：可用比例 ≤ 10% → LOW、≤ 5% → MEDIUM、≤ 2% → CRITICAL，且 PSI 门槛同时生效；无滞回（每轮直接取 `decide_kill_level` 的结果） |
+| 等级门槛 | `min_adj_for_level(level)`：LOW → `low_adj`，MEDIUM → `medium_adj`，CRITICAL → `critical_adj`，NONE → `medium_adj`（占位，不会杀） |
+| 可换出量与 swap 门槛 | `swappable_kb = swap_total_kb`（ratio==0）否则 `int(swap_free_kb × ratio)`；`swap_low = swappable_kb < swap_total_kb × swap_free_low_percentage / 100`；`swap_free_pct` 仍按原始 `free/total` 记录；无 swap 时 `swap_free_pct=100.0、swappable_kb=0、swap_low=False` |
+| 内存极低兜底（lowmem） | `lowmem_min_oom_score ≤ 1000 且 mem_total_kb > 0 且 mem_available_kb × 100 ≤ mem_total_kb × 2.0`：不管 PSI 等级（level=NONE 也杀），`min_adj = max(critical_adj, lowmem_min_oom_score)`，冷却中仍 `kill_timeout`，否则直接选 victim |
+| direct reclaim 卡死 | `direct_reclaim_threshold_ms > 0 且 direct_reclaim_ms ≥ 阈值` → `direct_reclaim_stuck=True`：在“等级低于 CRITICAL”时跳过 `reclaim_effective` 门槛（让 MEDIUM/LOW 也进入冷却/杀分支）；不改等级、NONE 仍是 `no_pressure` |
+| kill 后保护 | 上一轮 `reason == "killed"` → `_after_kill_cycle=True`，仅紧邻这一轮 poll 且 `pressure_after_kill_min_score > 0` 时 `min_adj = max(min_adj, pressure_after_kill_min_score)`、`pressure_after_kill=True`；该轮结束后标志清零（无论这轮是杀、`kill_timeout` 还是 `no_victim`） |
+| 分支顺序 | 校验 → 抖动 → swap → 等级 → `min_adj`（等级 → lowmem → after-kill 逐级 `max`）→ `lowmem`（冷却中 `kill_timeout`，否则杀分支）→ `level==NONE` 为 `no_pressure` → 低于 CRITICAL 且（不抖动、不 `swap_low`、未 `direct_reclaim_stuck`）为 `reclaim_effective` → 冷却中 `kill_timeout` → 杀分支（候选 `adj ≥ min_adj`，`no_victim` / `killed`）；`killed` 后记 `last_kill_ms`、`kill_count += 1`、`_after_kill_cycle=True`，再 `_apply_limit_decay` |
+
+#### 走查
+
+统一进程表（`test_lmkd_extra_attrs.py` 的 `PROCS`）：`com.cached.a` adj 900 / `com.cached.b` adj 850 / `com.perceptible` adj 500 / `com.fg` adj 100 / `system_server` adj -900（adj < 0 永不入选）。
+
+**走查 1：水位模式 LOW + `low_adj=900`（`use_minfree_levels=True, low_adj=900`，默认 `ratio=1.0`、`kill_timeout_ms=100`）**
+
+| 轮 | 样本 | 判定 |
+| --- | --- | --- |
+| 1 | now=0，available 800 / total 10000（8%），swap 40/1000 | `decide_kill_level` → LOW（≤10%）；swap 余量 4% → `swappable=40 < 100` → `swap_low=True`；`lowmem=False`（8% > 2%）；跳过 `reclaim_effective` → 冷却为空 → `min_adj=low_adj=900` → 只有 a(900) 够格 → `killed`，victim=`com.cached.a`，`kill_count=1` |
+| 2 | now=50，available 400（4%），swap 40/1000 | 水位口径 MEDIUM（≤5%）；`min_adj=800`；距上次 kill 50ms < 100ms → `kill_timeout`，`cooldown_remaining_ms=50`，`kill_allowed=False` |
+| 3 | now=100，available 300（3%），swap 40/1000 | 冷却归零；MEDIUM + `swap_low` → `min_adj=800` → `killed`，a(900) 仍是最高分 → `kill_count=2` |
+| 4 | now=200，available 5000（50%），swap 500/1000 | 水位口径 NONE → `no_pressure`（`min_adj` 占位 800） |
+| 5 | 另起新策略：`lowmem_min_oom_score=1001`（禁用兜底）、`kill_timeout_ms=0`，available 100（1%） | 水位口径 CRITICAL；`lowmem=False` → `min_adj=critical_adj=0` → 在 adj ≥ 0 里选 a(900) → `killed`；无 swap 样本字段 → `swap_free_pct=100.0、swappable_kb=0` |
+
+**走查 2：内存极低兜底（默认配置 `lowmem_min_oom_score=701`）**
+
+| 轮 | 样本 | 判定 |
+| --- | --- | --- |
+| 1 | now=0，available 200 / total 10000（恰为 2.0%） | PSI 为 0 → `level=NONE`，但 `lowmem=True` → 不入 `no_pressure`，`min_adj = max(critical_adj=0, 701) = 701` → 候选 a(900)/b(850) → `killed` a，`kill_count=1` |
+| 2 | now=50，available 200（2.0%） | `lowmem=True`，冷却中 → `kill_timeout`，`cooldown_remaining_ms=50`，`min_adj=701` |
+| 3 | now=100，available 201（2.01%） | `lowmem=False` → `level=NONE` → `no_pressure`，`min_adj=800`（占位），`kill_count` 仍为 1 |
+| 对照 | `lowmem_min_oom_score=1001`，available 100（1%） | 兜底被禁用 → `level=NONE` → `no_pressure`，不杀 |
+| 对照 | 仅可感知进程（adj 500 / 100 / -900）：available 100（1%）+ full PSI 70 → CRITICAL | `lowmem=True` 优先：`min_adj=701` → 无候选 → `kill_allowed=True` 但 `no_victim`（保护可感知进程）；同样输入但 available 1000（10%，不触发 lowmem）→ 走 CRITICAL 普通分支 `min_adj=0` → 杀 `com.perceptible`(500) |
+
+**走查 3：`direct_reclaim_threshold_ms=30`**
+
+| 样本 | 判定 |
+| --- | --- |
+| now=0，some=10%（100ms → MEDIUM），`direct_reclaim_ms=29.9` | 29.9 < 30 → `direct_reclaim_stuck=False`；不抖动、`swap_low=False` → `reclaim_effective` 不杀 |
+| now=10，some=10%（MEDIUM），`direct_reclaim_ms=30.0` | 30.0 ≥ 30 → `direct_reclaim_stuck=True` → 跳过 `reclaim_effective` → 冷却为空 → `min_adj=medium_adj=800` → `killed` a(900) |
+| now=0，默认配置（阈值 0），some=10%，`direct_reclaim_ms=1000` | 阈值 0 = 禁用 → `direct_reclaim_stuck=False` → `reclaim_effective` |
+| now=0，阈值 30，PSI 全 0，`direct_reclaim_ms=100` | `level=NONE` → `no_pressure`（`direct_reclaim_stuck=True` 只绕过门槛，不抬等级也不单独触发 kill） |
+
+**走查 4：`pressure_after_kill_min_score=850`（`kill_timeout_ms=100`，每轮 full=70% → CRITICAL）**
+
+| 轮 | 时刻 | 进程表 | 判定 |
+| --- | --- | --- | --- |
+| 1 | t=0 | PROCS | 不在保护周期（初始 `_after_kill_cycle=False`）→ `min_adj=critical_adj=0` → 杀 a(900)；`kill_count=1`，`_after_kill_cycle=True` |
+| 2 | t=50 | PROCS | 保护周期开启：`min_adj=max(0, 850)=850`、`pressure_after_kill=True`；但冷却中（50 < 100）→ `kill_timeout`；这一轮消耗掉保护周期（下一轮失效），`kill_count=1` |
+| 3 | t=150 | 去掉 a | 不在保护周期 → `min_adj=0`；`150-0 ≥ 100` 冷却结束 → 杀 b(850)；`kill_count=2`，`_after_kill_cycle=True` |
+| 4 | t=300 | 只剩 c(500)/d(100)/system | 保护周期 + 冷却已过（300-150=150）→ `min_adj=850` → 无候选 → `kill_allowed=True`、`no_victim`；不杀 → 下一轮不再保护 |
+| 5 | t=400 | 同上 | `min_adj=0` → 杀 c(500)；`kill_count=3` |
+
+**走查 5：`swap_compression_ratio`（swap_total 1000，`swap_free_low_percentage=10` → 门槛 100，some=10% → MEDIUM）**
+
+| ratio | swap_free | `swappable_kb` | 判定 |
+| --- | --- | --- | --- |
+| 1.0（默认） | 60 | 60 | 60 < 100 → `swap_low=True` → 放行杀 a(900)；`swap_free_pct=6.0` |
+| 2.0 | 60 | 120 | 120 ≥ 100 → `swap_low=False` → `reclaim_effective`（压缩比高，剩余 swap 能装下更多原始数据） |
+| 0.5 | 60 | 30 | 30 < 100 → `swap_low=True` → 杀 |
+| 0.0 | 0 | 1000 | README 语义：忽略余量、按配置的 swap 全量可用 → `swap_low=False` → `reclaim_effective`（对照默认 ratio 同一输入：`swappable=0` → `swap_low=True` → 杀） |
+| 1.5 | 99 | 148（`int(148.5)`） | 148 ≥ 100 → 不紧张（原始百分比 9.9% 仍低于 10，折算后放行） |
+| 2.0 | 无 swap（total=0） | 0 | `swap_free_pct=100.0`、`swap_low=False` → `reclaim_effective` |
+
+**走查 6：属性 → 配置 → 策略串联（`getprop` 文本直接驱动 `LmkdStrategy`）**
+
+`getprop`：`[ro.lmk.medium]=700`、`[ro.lmk.low]=900`、`[ro.lmk.use_minfree_levels]=true`、`[ro.lmk.swap_compression_ratio]=2`、`[ro.lmk.swap_free_low_percentage]=10`、`[ro.lmk.kill_timeout_ms]=0` → `parse_lmkd_props` 全 `ok`，得到 `medium_adj=700、low_adj=900、use_minfree_levels=True、swap_compression_ratio=2.0、kill_timeout_ms=0`。同一份 `MemorySample(available 800/10000 → LOW, swap 1000)`：swap_free=60 → `swappable=120 ≥ 100` → `reclaim_effective`；swap_free=40 → `swappable=80 < 100` → `swap_low=True` → `min_adj=low_adj=900` → 杀 `com.cached.a`。
+
+#### 与真实 lmkd 的差距（针对本节 6 个属性）
+
+- `use_minfree_levels` 是对 `decide_kill_level`「可用比例 + PSI」门槛的复用，不是内核 lowmemorykiller 的 6 档 minfree 数组；`ro.lmk.low` 在真实 lmkd 里来自 vmpressure 等级，模型用 LOW 等级统一表达；
+- `lowmem` 的阈值固定为总内存 2%（与 `critical_ratio` 同口径），真实 lmkd 依据内核 `min_free_kbytes` 水位等更细的判定；
+- `pressure_after_kill_min_score` 只保护紧邻一轮 poll，真实 lmkd 会持续评估直到压力回落；
+- `swap_compression_ratio` 不模拟 zram 实际占用与压缩后物理内存，只把“剩余 swap × 压缩比”当作可换出原始数据量（ratio=0 按 README 语义取全量 `swap_total_kb`）；
+- `direct_reclaim_threshold_ms` 在模型里只绕过 `reclaim_effective`，不会改等级；真实 lmkd 把它作为“回收已卡死”的独立信号参与 kill 判定；
+- `reclaim_sim.py` 策略模式暂不传 `mem_available_kb / mem_total_kb / direct_reclaim_ms`，端到端仿真里 `lowmem` 与 `direct_reclaim_stuck` 恒为 False（保持既有基线数字）。
+
+#### 面试题与自查（补充）
+
+- 问：`ro.lmk.low` 默认是 1001，`ro.lmk.lowmem_min_oom_score` 默认是 701、最小 201，这两个“最小 adj 门槛”为什么下限不同？答：1001 是“禁用”哨兵（adj 最大 1000，任何进程都不满足 `adj ≥ 1001`）；`lowmem` 兜底面对的是“系统已经没有可用内存”，门槛要低到能杀到 cached 甚至部分 perceptible 进程（201 ≈ `PERCEPTIBLE_APP_ADJ` 附近），但又要高于 `VISIBLE_APP_ADJ`/前台（< 200），避免把用户正在看的界面杀掉；调参时用 701 起步、压到 201 是最后手段。
+- 自查：能解释 `swap_compression_ratio=2` 时为什么“同样的剩余 swap 余量，`swap_low` 可能从 True 变 False”，以及 ratio=0 的“忽略余量”语义与默认值 1 的区别。
 
 ## 5. PSI 读数的正确解读
 
@@ -228,6 +364,7 @@ lmkd 是 C 实现，面试官常追问"你的解析代码遇到脏输入会怎�
 6. 内存压力（MEDIUM）已经到了阈值，lmkd 为什么不一定马上杀进程？（答：先看内核回收是否还有效——不抖动且 swap 还有余量时换出能解决，LMKD 不抢着杀；只有抖动或 swap 见底才进入杀进程分支，`lmkd_policy.py` 第 4.3 节）
 7. lmkd 越杀越卡（杀完 cached 进程马上又抖动）可能是什么原因？（答：kill 释放的 anon 页让活跃进程重新从 zram/闪存换入文件页，反复 refault/抖动；lmkd 用 thrashing 判定 + 阈值衰减抑制杀循环，`kill_timeout_ms` 限速，根因通常在 zram/swap 配置或缓存任务过碎）
 8. 真机上想改 `ro.lmk.thrashing_limit` 做 A/B，`adb shell setprop ro.lmk.thrashing_limit 60` 为什么改不动？怎么验证改了？（答：`ro.` 前缀是只读系统属性，init 阶段设定后运行期 `setprop` 被拒绝；要在 `device.mk` / `system.prop` / vendor `build.prop` 或 vendor init `.rc` 里改，重启后 `getprop | grep ro.lmk` 抓两份，用 `lmkd_props.diff_lmkd_props` 看原始差异和生效 `LmkdConfig` 字段变化，再用 `reclaim_sim` 策略模式在合成 trace 上做 what-if，最后真机 `dumpsys`/lmkd 日志确认 kill 数变化）
+9. `ro.lmk.use_minfree_levels`、`ro.lmk.swap_compression_ratio`、`ro.lmk.lowmem_min_oom_score` 各自解决什么问题？放在一起怎么判一次 kill？（答：`use_minfree_levels` 切回“可用内存比例 + PSI”的水位口径定级（可达 LOW，按 `ro.lmk.low` 门槛）；`swap_compression_ratio` 把剩余 swap 折算成可换出的原始数据量再和 `swap_free_low_percentage` 比，压缩比高时可换出更多、不急着杀；`lowmem_min_oom_score` 是 MemAvailable ≤ 2% 的兜底门槛，不看 PSI 等级直接杀 adj ≥ 该值的进程；完整顺序见 4.5 的规则表与走查）
 
 ## 8. 自查清单
 
@@ -238,4 +375,5 @@ lmkd 是 C 实现，面试官常追问"你的解析代码遇到脏输入会怎�
 - [ ] 读过 `system/memory/lmkd/lmkd.cpp` 的 `init_psi_monitors()` 与 victim 选择逻辑
 - [ ] 能说清 `ro.lmk.thrashing_limit` 与 `swap_free_low_percentage` 分别在什么时候阻止 LMKD 杀进程
 - [ ] 能用 `lmkd_policy.LmkdStrategy` 复现一次「滞回降级」与「kill_timeout 冷却」
-- [ ] 能用 `lmkd_props.parse_lmkd_props` 把 `getprop` 的 `ro.lmk.*` 解析成 `LmkdConfig`，识别非法/未建模/未知属性，并用 `diff_lmkd_props` 对比调参前后两套属性
+- [ ] 能用 `lmkd_props.parse_lmkd_props` 把 `getprop` 的 `ro.lmk.*` 解析成 `LmkdConfig`（18 个属性全覆盖），识别非法/未知属性，并用 `diff_lmkd_props` 对比调参前后两套属性
+- [ ] 能解释 `swap_compression_ratio=2` 时 `swap_low` 可能从 True 变 False 的原因、ratio=0 的“忽略余量”语义，以及 `lowmem` 兜底为何在 level=NONE 也会杀按 701 门槛（4.5）

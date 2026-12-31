@@ -7,10 +7,12 @@
 3) 对两组属性做 diff（A/B 调参前后的属性增删改 + 对 `LmkdConfig` 生效字段的变化）；
 4) `render_getprop(LmkdConfig)` 反向渲染为 `getprop` 文本，与 `parse_lmkd_props` 往返一致。
 
-覆盖范围（与 `lmkd_policy.LmkdConfig` 一一对应）：12 个属性。已知但模型未建模的属性
-（`ro.lmk.low`、`ro.lmk.use_minfree_levels`、`ro.lmk.direct_reclaim_threshold_ms`、
-`ro.lmk.pressure_after_kill_min_score`、`ro.lmk.swap_compression_ratio`、`ro.lmk.lowmem_min_oom_score`）
-归入 `unmapped`；其余 `ro.lmk.*` 归入 `unknown`。二者都不算错误（不影响 `ok`），只在诊断里透明列出。
+覆盖范围（与 `lmkd_policy.LmkdConfig` 一一对应）：lmkd README 列出且模型已建模的 18 个属性全覆盖
+（原 6 个未建模属性 `ro.lmk.low`、`ro.lmk.use_minfree_levels`、`ro.lmk.direct_reclaim_threshold_ms`、
+`ro.lmk.pressure_after_kill_min_score`、`ro.lmk.swap_compression_ratio`、`ro.lmk.lowmem_min_oom_score`
+已建模，见 knowledge/02 第 4.5 节）。`UNMAPPED_PROPERTIES` 保留用于登记“真实 lmkd 认识、模型暂未建模”
+的属性（当前为空）；其余不认识的 `ro.lmk.*`（如真机上的 `ro.lmk.use_psi`、`ro.lmk.debug`、
+`ro.lmk.use_new_strategy`）归入 `unknown`。二者都不算错误（不影响 `ok`），只在诊断里透明列出。
 """
 from __future__ import annotations
 
@@ -35,19 +37,20 @@ PROPERTY_SPECS: Dict[str, Tuple[str, str]] = {
     "ro.lmk.medium": ("medium_adj", "int"),
     "ro.lmk.critical": ("critical_adj", "int"),
     "ro.lmk.kill_heaviest_task": ("kill_heaviest_task", "bool"),
+    "ro.lmk.low": ("low_adj", "int"),
+    "ro.lmk.use_minfree_levels": ("use_minfree_levels", "bool"),
+    "ro.lmk.direct_reclaim_threshold_ms": ("direct_reclaim_threshold_ms", "int"),
+    "ro.lmk.pressure_after_kill_min_score": ("pressure_after_kill_min_score", "int"),
+    "ro.lmk.swap_compression_ratio": ("swap_compression_ratio", "float"),
+    "ro.lmk.lowmem_min_oom_score": ("lowmem_min_oom_score", "int"),
 }
 
 FIELD_TO_PROPERTY: Dict[str, str] = {v[0]: k for k, v in PROPERTY_SPECS.items()}
 
-# 真实 lmkd 认识、但 LmkdStrategy 未建模的属性：解析时保留原值并注明原因
-UNMAPPED_PROPERTIES: Dict[str, str] = {
-    "ro.lmk.low": "LOW 等级最小 adj（1001=禁用）；LmkdStrategy 只有 MEDIUM/CRITICAL",
-    "ro.lmk.use_minfree_levels": "minfree 水位模式开关；模型只有 PSI 路径",
-    "ro.lmk.direct_reclaim_threshold_ms": "卡在 direct reclaim 的时长阈值；未建模",
-    "ro.lmk.pressure_after_kill_min_score": "kill 后仍不足时提高门槛；未建模",
-    "ro.lmk.swap_compression_ratio": "估算可换出数据时的压缩比；未建模",
-    "ro.lmk.lowmem_min_oom_score": "内存极低时选 victim 的最小 score；未建模",
-}
+# 真实 lmkd 认识、但模型暂未建模的属性（解析时保留原值并注明原因）。
+# lmkd README 的属性已全部建模（原 6 个未建模属性见 knowledge/02 第 4.5 节），当前为空；
+# 保留该表用于登记后续发现的新属性。
+UNMAPPED_PROPERTIES: Dict[str, str] = {}
 
 LMKD_PREFIX = "ro.lmk."
 
@@ -236,7 +239,7 @@ def parse_lmkd_props(text: str, *, base: Optional[LmkdConfig] = None) -> LmkdPro
 
 
 def render_getprop(config: LmkdConfig) -> str:
-    """把 `LmkdConfig` 反向渲染成 `getprop` 格式文本（12 行 `[ro.lmk.*]: [value]`），可被 `parse_lmkd_props` 原样读回。"""
+    """把 `LmkdConfig` 反向渲染成 `getprop` 格式文本（18 行 `[ro.lmk.*]: [value]`），可被 `parse_lmkd_props` 原样读回。"""
     lines = []
     for prop, (field_name, _kind) in PROPERTY_SPECS.items():
         lines.append(f"[{prop}]: [{format_prop_value(getattr(config, field_name))}]")

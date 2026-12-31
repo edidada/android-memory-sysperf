@@ -82,8 +82,9 @@ def test_property_specs_cover_all_lmkd_config_fields():
     mapped = {field for field, _ in PROPERTY_SPECS.values()}
     assert mapped == cfg_fields
     assert FIELD_TO_PROPERTY == {v[0]: k for k, v in PROPERTY_SPECS.items()}
-    assert len(PROPERTY_SPECS) == 12
-    assert len(UNMAPPED_PROPERTIES) == 6
+    assert len(PROPERTY_SPECS) == 18
+    # lmkd README 的属性已全部建模（knowledge/02 第 4.5 节），不再有 unmapped 属性
+    assert UNMAPPED_PROPERTIES == {}
     assert set(PROPERTY_SPECS) & set(UNMAPPED_PROPERTIES) == set()
     for kind in (k for _, k in PROPERTY_SPECS.values()):
         assert kind in ("int", "float", "bool")
@@ -102,13 +103,20 @@ def test_fixture_a_low_ram_props_map_to_preset():
     p = parse_lmkd_props(_load("getprop_lmkd_a.txt"))
     assert p.ok and p.diagnostics == ()
     assert len(p.props) == 18
-    assert len(p.overrides) == 12
+    assert len(p.overrides) == 18
     assert p.config == LmkdConfig.for_low_ram()
     assert p.config.psi_partial_stall_ms == 200.0
     assert p.config.thrashing_limit == 30.0
     assert p.config.thrashing_limit_decay == 50.0
-    assert set(p.unmapped) == set(UNMAPPED_PROPERTIES)
-    assert p.unmapped["ro.lmk.low"] == "1001"
+    # lmkd README 的属性已全部建模：原 6 个 unmapped 属性现在都进 overrides
+    assert p.unmapped == {}
+    assert p.props["ro.lmk.low"] == "1001"
+    assert p.config.low_adj == 1001
+    assert p.config.use_minfree_levels is False
+    assert p.config.direct_reclaim_threshold_ms == 0
+    assert p.config.pressure_after_kill_min_score == 0
+    assert p.config.swap_compression_ratio == 1.0
+    assert p.config.lowmem_min_oom_score == 701
     assert p.unknown == {}
     assert "ro.build.version.release" not in p.props
     assert "ro.build.version.release" not in p.overrides
@@ -123,8 +131,9 @@ def test_fixture_b_reports_invalid_value_and_unknown_prop():
     assert (d.key, d.value, d.kind) == ("ro.lmk.downgrade_pressure", "150", "invalid_value")
     assert "downgrade_pressure" in d.message
     assert str(d) == f"invalid_value ro.lmk.downgrade_pressure='150': {d.message}"
-    assert len(p.overrides) == 11
+    assert len(p.overrides) == 17
     assert "downgrade_pressure" not in p.overrides
+    assert p.unmapped == {}
     assert p.unknown == {"ro.lmk.experimental_psi_window": "500"}
     cfg = p.config
     assert cfg.downgrade_pressure == 100.0  # 非法值不生效，回落默认
@@ -137,6 +146,12 @@ def test_fixture_b_reports_invalid_value_and_unknown_prop():
     assert cfg.thrashing_limit_decay == 20.0
     assert cfg.psi_partial_stall_ms == 200.0
     assert cfg.psi_complete_stall_ms == 700.0
+    assert cfg.low_adj == 1001
+    assert cfg.use_minfree_levels is False
+    assert cfg.direct_reclaim_threshold_ms == 0
+    assert cfg.pressure_after_kill_min_score == 0
+    assert cfg.swap_compression_ratio == 1.0
+    assert cfg.lowmem_min_oom_score == 701
 
 
 def test_invalid_string_values_are_all_dropped():
@@ -253,21 +268,21 @@ def test_bool_spellings_in_props():
     assert p.config.kill_heaviest_task is False
 
 
-def test_unmapped_and_unknown_props_are_not_errors():
+def test_unknown_props_are_not_errors_and_former_unmapped_are_now_mapped():
     p = parse_lmkd_props(
         "[ro.lmk.low]: [1001]\n"
         "[ro.lmk.use_minfree_levels]: [true]\n"
+        "[ro.lmk.use_new_strategy]: [true]\n"
         "[ro.lmk.future_knob]: [42]\n"
         "[ro.other.prop]: [x]\n"
     )
     assert p.ok and p.diagnostics == ()
-    assert p.overrides == {}
-    assert p.unmapped == {
-        "ro.lmk.low": "1001",
-        "ro.lmk.use_minfree_levels": "true",
-    }
-    assert p.unknown == {"ro.lmk.future_knob": "42"}
-    assert p.config == LmkdConfig()
+    # 原 unmapped 的 ro.lmk.low / use_minfree_levels 已建模并生效
+    assert p.overrides == {"low_adj": 1001, "use_minfree_levels": True}
+    assert p.unmapped == {}
+    # 真机上存在但模型不认识的 ro.lmk.* 仍归 unknown（不影响 ok）
+    assert p.unknown == {"ro.lmk.future_knob": "42", "ro.lmk.use_new_strategy": "true"}
+    assert p.config.low_adj == 1001 and p.config.use_minfree_levels is True
     assert "ro.other.prop" not in p.props
 
 
@@ -297,16 +312,22 @@ def test_render_getprop_roundtrip():
             medium_adj=760,
             critical_adj=120,
             kill_heaviest_task=True,
+            low_adj=950,
+            use_minfree_levels=True,
+            direct_reclaim_threshold_ms=40,
+            pressure_after_kill_min_score=600,
+            swap_compression_ratio=2.5,
+            lowmem_min_oom_score=900,
         ),
     ]
     for cfg in configs:
         text = render_getprop(cfg)
-        assert len(text.strip().splitlines()) == 12
+        assert len(text.strip().splitlines()) == 18
         raw = parse_getprop(text)
         assert list(raw) == list(PROPERTY_SPECS)
         back = parse_lmkd_props(text)
         assert back.ok and back.diagnostics == ()
-        assert len(back.overrides) == 12
+        assert len(back.overrides) == 18
         assert back.props == raw
         assert back.config == cfg
 
@@ -315,6 +336,12 @@ def test_render_getprop_roundtrip():
     assert "[ro.lmk.kill_timeout_ms]: [100]" in default_text
     assert "[ro.lmk.psi_partial_stall_ms]: [70]" in default_text
     assert "[ro.lmk.kill_heaviest_task]: [false]" in default_text
+    assert "[ro.lmk.low]: [1001]" in default_text
+    assert "[ro.lmk.use_minfree_levels]: [false]" in default_text
+    assert "[ro.lmk.direct_reclaim_threshold_ms]: [0]" in default_text
+    assert "[ro.lmk.pressure_after_kill_min_score]: [0]" in default_text
+    assert "[ro.lmk.swap_compression_ratio]: [1]" in default_text
+    assert "[ro.lmk.lowmem_min_oom_score]: [701]" in default_text
 
 
 def test_diff_identical_is_empty():

@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """`ro.lmk.*` 属性解析 / 校验 / A-B diff 微基准：由 GitHub Actions 运行并输出性能数据。
 
-覆盖本轮新增 `sysperf/lmkd_props.py`：
+覆盖 `sysperf/lmkd_props.py`（lmkd README 的 18 个 `ro.lmk.*` 属性全部建模映射）：
 - props_parse_large：3006 行 getprop（3000 个无关属性 + 6 个 ro.lmk.*）全量解析与过滤，100 轮（线性复杂度检查）
-- props_parse_many_lmk：12 个合法 ro.lmk.* 属性 → 解析 + 整体校验 + LmkdConfig 构造，5000 轮
-- props_diff_ab：两套 312 属性快照的 A/B diff（含 config_changes），1000 轮
-- props_render_roundtrip：LmkdConfig → getprop 文本 → 再解析往返一致，5000 轮
+- props_parse_many_lmk：18 个合法 ro.lmk.* 属性 → 解析 + 整体校验 + LmkdConfig 构造，5000 轮
+- props_diff_ab：两套 318 属性快照的 A/B diff（含 config_changes），1000 轮
+- props_render_roundtrip：LmkdConfig → getprop 文本（18 行）→ 再解析往返一致，5000 轮
 
 用法（在 code/python 目录下）:
     python benchmarks/bench_lmkd_props.py
@@ -27,11 +27,11 @@ from sysperf.lmkd_props import (  # noqa: E402
 
 # 预算故意宽松，只用于拦住数量级退化（CI runner 性能有波动）
 PARSE_LARGE_BUDGET_MS = 2000.0   # 100 轮 × 3006 行
-PARSE_MANY_LMK_BUDGET_MS = 1500.0  # 5000 轮 × 12 个 ro.lmk.*
-DIFF_AB_BUDGET_MS = 2000.0       # 1000 轮 A/B diff（每轮解析 2 × 312 属性）
+PARSE_MANY_LMK_BUDGET_MS = 1500.0  # 5000 轮 × 18 个 ro.lmk.*
+DIFF_AB_BUDGET_MS = 2000.0       # 1000 轮 A/B diff（每轮解析 2 × 318 属性）
 ROUNDTRIP_BUDGET_MS = 1500.0     # 5000 轮 render + parse
 
-# 12 个合法 ro.lmk.* 属性（低内存调参风格）
+# 18 个合法 ro.lmk.* 属性（低内存调参风格；含原 6 个未建模、现已建模的属性）
 LMK_TEXT = "\n".join(
     [
         "[ro.lmk.psi_partial_stall_ms]: [200]",
@@ -46,6 +46,12 @@ LMK_TEXT = "\n".join(
         "[ro.lmk.medium]: [700]",
         "[ro.lmk.critical]: [0]",
         "[ro.lmk.kill_heaviest_task]: [true]",
+        "[ro.lmk.low]: [1001]",
+        "[ro.lmk.use_minfree_levels]: [false]",
+        "[ro.lmk.direct_reclaim_threshold_ms]: [40]",
+        "[ro.lmk.pressure_after_kill_min_score]: [600]",
+        "[ro.lmk.swap_compression_ratio]: [2]",
+        "[ro.lmk.lowmem_min_oom_score]: [701]",
     ]
 )
 
@@ -105,15 +111,16 @@ def bench_parse_many_lmk() -> None:
     elapsed = (time.perf_counter() - start) * 1000.0
 
     assert last is not None and last.ok, last
-    assert len(last.overrides) == 12, len(last.overrides)
+    assert len(last.overrides) == 18, len(last.overrides)
     assert last.config is not None
     assert last.config.kill_timeout_ms == 250 and last.config.medium_adj == 700
     assert last.config.critical_upgrade is True and last.config.upgrade_pressure == 80.0
+    assert last.config.low_adj == 1001 and last.config.swap_compression_ratio == 2.0
     check_budget(
         "props_parse_many_lmk",
         elapsed,
         PARSE_MANY_LMK_BUDGET_MS,
-        f"{iterations} parses × 12 ro.lmk.* props, avg {elapsed / iterations * 1000.0:.3f} us/parse, "
+        f"{iterations} parses × 18 ro.lmk.* props, avg {elapsed / iterations * 1000.0:.3f} us/parse, "
         f"ok={last.ok} overrides={len(last.overrides)}",
     )
 
@@ -145,7 +152,7 @@ def bench_diff_ab() -> None:
         "props_diff_ab",
         elapsed,
         DIFF_AB_BUDGET_MS,
-        f"{iterations} diffs × 2×312 props, avg {elapsed / iterations * 1000.0:.3f} us/diff, "
+        f"{iterations} diffs × 2×318 props, avg {elapsed / iterations * 1000.0:.3f} us/diff, "
         f"changed={len(last.changed)} config_changes={len(last.config_changes)}",
     )
 
@@ -162,12 +169,12 @@ def bench_render_roundtrip() -> None:
 
     assert last is not None and last.ok, last
     assert last.config == cfg
-    assert len(last.overrides) == 12
+    assert len(last.overrides) == 18, len(last.overrides)
     check_budget(
         "props_render_roundtrip",
         elapsed,
         ROUNDTRIP_BUDGET_MS,
-        f"{iterations} roundtrips (render 12 lines + parse), "
+        f"{iterations} roundtrips (render 18 lines + parse), "
         f"avg {elapsed / iterations * 1000.0:.3f} us/roundtrip, config_equal=True",
     )
 
