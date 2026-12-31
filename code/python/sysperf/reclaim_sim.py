@@ -41,8 +41,12 @@
   `SimConfig.refault_kb_per_step` kB 回读为常驻文件页（`file_kb += x`、消耗空闲内存，触底钳制为 0）；
   回读 kB 按 `RefaultConfig.page_kb` 折成页数累计为 `workingset_refault_pages`；每步用
   `refault.WorkingsetThrashTracker.observe()`（lmkd.cpp 窗口口径）算 `refault_thrashing`（整数百分比），
-  击杀进程后 `reset_after_kill()` 重设窗口基线。该统计只做诊断（不改变 `LmkdStrategy` 自身的
-  `pgscan/pgsteal` thrashing 口径）。
+  击杀进程后 `reset_after_kill()` 重设窗口基线。默认（`lmkd_thrashing_source="pgscan"`）下该统计只做诊断，
+  `LmkdStrategy` 仍用 `pgscan/pgsteal` 口径；把 `SimConfig.lmkd_thrashing_source` 设为 `"refault"`（需要同时
+  设置 `lmkd` 与 `refault`）后，`WorkingsetThrashTracker` 回接为 `LmkdStrategy` 的 thrashing 门槛输入：
+  策略与诊断共享同一个 tracker（每步只在 `LmkdStrategy.decide` 里 observe 一次），`MemorySample` 传入
+  `workingset_refault_pages / file_cache_pages`，`pgscan/pgsteal` 不参与 thrashing，kill 由策略内部的
+  `reset_after_kill` 重设窗口（见 knowledge/12 第 7.7 节）。
 
 模型假设（与现实的差距见 knowledge/12 第 8 节）：
 - 只模拟"内存分配导致空闲下降"这一条主线，不模拟释放、kswapd 异步延迟、swap 回读 refault
@@ -133,7 +137,10 @@ class SimConfig:
     - refault：`RefaultConfig`（页大小 + lmkd thrashing 窗口）；设置后启用 workingset refault
       统计（`WorkingsetThrashTracker`），None（默认）= 不统计、与旧版完全一致；
     - refault_kb_per_step：每步 alloc 之后、水位判定之前，从 cached/frozen 存活进程的已回收
-      文件页（`evicted_kb`）里回读的 kB 上限（默认 0 = 不回读；> 0 需要同时设置 `refault`）。
+      文件页（`evicted_kb`）里回读的 kB 上限（默认 0 = 不回读；> 0 需要同时设置 `refault`）；
+    - lmkd_thrashing_source：策略模式 thrashing 口径，`"pgscan"`（默认，`pgscan/pgsteal` 增量比）
+      或 `"refault"`（lmkd.cpp workingset refault 窗口口径，需要同时设置 `lmkd` 与 `refault`；
+      策略与诊断共享同一个 `WorkingsetThrashTracker`，kill 后由策略重设窗口）。
     """
 
     mem_total_kb: int = 8 * 1024 * 1024
@@ -152,6 +159,7 @@ class SimConfig:
     direct_reclaim_step_ms: float = 0.0
     refault: RefaultConfig | None = None
     refault_kb_per_step: int = 0
+    lmkd_thrashing_source: str = "pgscan"
 
 
 @dataclass
@@ -209,6 +217,8 @@ class StepResult:
     refault_kb: int = 0  # 本步 workingset refault 回读的已回收文件页 kB（未启用 refault 恒 0）
     workingset_refault_pages: int = 0  # 累计 workingset_refault 页数（vmstat 口径）
     refault_thrashing: int = 0  # 本轮 lmkd 窗口口径 thrashing 百分比（未启用 refault 恒 0）
+    lmkd_thrashing_pct: float = 0.0  # 策略模式本轮判定用的 thrashing%（pgscan 或 refault，非策略模式恒 0.0）
+    lmkd_thrashing: bool = False  # 策略模式本轮是否判定 thrashing（非策略模式恒 False）
 
 
 def _validate_config(config: SimConfig) -> None:
@@ -240,6 +250,13 @@ def _validate_config(config: SimConfig) -> None:
         raise ValueError(
             "refault_kb_per_step > 0 需要同时设置 SimConfig.refault（页大小与统计窗口来自 RefaultConfig）"
         )
+    if config.lmkd_thrashing_source not in ("pgscan", "refault"):
+        raise ValueError("lmkd_thrashing_source 必须是 'pgscan' 或 'refault' 之一")
+    if config.lmkd_thrashing_source == "refault":
+        if config.lmkd is None:
+            raise ValueError("lmkd_thrashing_source='refault' 需要同时设置 SimConfig.lmkd（thrashing 是策略模式门槛）")
+        if config.refault is None:
+            raise ValueError("lmkd_thrashing_source='refault' 需要同时设置 SimConfig.refault（窗口与页大小配置）")
     if config.psi_backpressure is not None:
         if config.psi is None:
             raise ValueError("psi_backpressure 需要同时启用 psi（some/full 输入来自 PsiDynamics）")
@@ -261,17 +278,27 @@ class MemorySimulator:
         self.psi: PsiDynamics | None = (
             PsiDynamics(self.config.psi) if self.config.psi is not None else None
         )
-        self.strategy: LmkdStrategy | None = (
-            LmkdStrategy(self.config.lmkd) if self.config.lmkd is not None else None
-        )
-        self.backpressure: PsiBackpressure | None = (
-            PsiBackpressure(self.config.psi_backpressure)
-            if self.config.psi_backpressure is not None
-            else None
-        )
         self.refault_tracker: WorkingsetThrashTracker | None = (
             WorkingsetThrashTracker(self.config.refault)
             if self.config.refault is not None
+            else None
+        )
+        # 策略模式是否使用 refault 窗口口径的 thrashing（此时 tracker 由策略持有并共享）
+        self._strategy_uses_refault = (
+            self.config.lmkd is not None
+            and self.config.lmkd_thrashing_source == "refault"
+        )
+        if self.config.lmkd is not None:
+            self.strategy: LmkdStrategy | None = LmkdStrategy(
+                self.config.lmkd,
+                thrashing_source=self.config.lmkd_thrashing_source,
+                tracker=self.refault_tracker if self._strategy_uses_refault else None,
+            )
+        else:
+            self.strategy = None
+        self.backpressure: PsiBackpressure | None = (
+            PsiBackpressure(self.config.psi_backpressure)
+            if self.config.psi_backpressure is not None
             else None
         )
         self.workingset_refault_pages = 0
@@ -556,9 +583,12 @@ class MemorySimulator:
         else:
             self.direct_reclaim_ms = 0.0
 
-        # workingset refault：lmkd 窗口口径的 thrashing 百分比（只在启用 SimConfig.refault 时统计）
+        # workingset refault：lmkd 窗口口径的 thrashing 百分比。
+        # - 默认（pgscan 口径 / 无策略）：在这里 observe，只做诊断（策略模式取配置基线阈值）；
+        # - lmkd_thrashing_source="refault"：observe 由 LmkdStrategy.decide 用**有效阈值**执行一次
+        #   （策略与诊断共享同一个 tracker），这里直接沿用策略的判定结果。
         refault_thrashing = 0
-        if self.refault_tracker is not None:
+        if self.refault_tracker is not None and not self._strategy_uses_refault:
             thrash_limit = (
                 self.strategy.config.thrashing_limit
                 if self.strategy is not None
@@ -576,6 +606,8 @@ class MemorySimulator:
         mem_available_kb = 0
         lowmem = False
         direct_reclaim_stuck = False
+        lmkd_thrashing_pct = 0.0
+        lmkd_thrashing = False
 
         if self.strategy is not None:
             # ---- LMKD 策略模式：LmkdStrategy 一次 poll 最多杀一个进程 ----
@@ -592,6 +624,8 @@ class MemorySimulator:
                 mem_available_kb=mem_available_kb,
                 mem_total_kb=cfg.mem_total_kb,
                 direct_reclaim_ms=self.direct_reclaim_ms,
+                workingset_refault_pages=self.workingset_refault_pages,
+                file_cache_pages=self._file_cache_pages(),
             )
             candidates = [
                 {
@@ -609,6 +643,11 @@ class MemorySimulator:
             psi_triggered = decision.level >= cfg.psi_kill_level
             lowmem = decision.lowmem
             direct_reclaim_stuck = decision.direct_reclaim_stuck
+            lmkd_thrashing_pct = decision.thrashing_pct
+            lmkd_thrashing = decision.thrashing
+            if self._strategy_uses_refault:
+                # 策略在 decide 里用有效阈值 observe 了共享 tracker（决策里保留的是 kill 前的值）
+                refault_thrashing = int(round(decision.thrashing_pct))
             if decision.kill_allowed and decision.victim is not None:
                 victim = self._find_alive(int(decision.victim["pid"]))
                 if victim is not None:
@@ -670,7 +709,7 @@ class MemorySimulator:
                     # kill 腾出内存后 stall 消失、lmkd 重新布防
                     psi_some, psi_full = self.psi.relieve()
 
-        if kills and self.refault_tracker is not None:
+        if kills and self.refault_tracker is not None and not self._strategy_uses_refault:
             # 与 lmkd 一致：击杀进程后重设 refault 窗口基线并清零上一窗口增长率
             self.refault_tracker.reset_after_kill(
                 ts_ms, self.workingset_refault_pages, self._file_cache_pages()
@@ -700,6 +739,8 @@ class MemorySimulator:
             refault_kb=refault_kb,
             workingset_refault_pages=self.workingset_refault_pages,
             refault_thrashing=refault_thrashing,
+            lmkd_thrashing_pct=lmkd_thrashing_pct,
+            lmkd_thrashing=lmkd_thrashing,
         )
         self.history.append(result)
         return result
@@ -763,4 +804,9 @@ class MemorySimulator:
                 self.refault_tracker.windows if self.refault_tracker is not None else 0
             ),
             "evicted_file_kb": sum(p.evicted_kb for p in self.processes if not p.killed),
+            "lmkd_thrashing_source": self.config.lmkd_thrashing_source,
+            "lmkd_thrashing_steps": sum(1 for r in results if r.lmkd_thrashing),
+            "lmkd_max_thrashing_pct": max(
+                (r.lmkd_thrashing_pct for r in results), default=0.0
+            ),
         }

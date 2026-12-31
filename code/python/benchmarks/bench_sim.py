@@ -18,6 +18,10 @@
   `refault_kb_per_step=60_000`）下同一 200 进程 × 200 步回放，重复 10 轮：回收掉的文件页
   （`evicted_kb`）被每步回读 → 回读页数 / lmkd 窗口 thrashing 更新；覆盖 `_refault_file`、
   `_file_cache_pages`、`WorkingsetThrashTracker.observe`
+- sim_lmkd_refault_thrashing_cycle：同一 200 进程 × 200 步回放，开启策略模式（`SimConfig.lmkd` +
+  `SimConfig.psi`）并把 `lmkd_thrashing_source="refault"`（与 `SimConfig.refault` 共享 tracker）：
+  每步 `LmkdStrategy.decide` 用有效阈值推进 refault 窗口 thrashing 并作为 `reclaim_effective` 门槛，
+  重复 10 轮
 
 用法（在 code/python 目录下）:
     python benchmarks/bench_sim.py
@@ -44,6 +48,7 @@ STRATEGY_CYCLE_BUDGET_MS = 2000.0  # 200 进程 × 200 步 × 10 轮 LmkdStrateg
 PRESSURE_CYCLE_BUDGET_MS = 2500.0  # 200 进程 × 200 步 × 10 轮策略模式高压力回放（CRITICAL kill 路径）
 LOWMEM_CYCLE_BUDGET_MS = 2500.0  # 100 进程 × 100 步 × 150 轮策略模式 lowmem 兜底回放
 REFAULT_CYCLE_BUDGET_MS = 2000.0  # 200 进程 × 200 步 × 10 轮 workingset refault 回读回放
+LMKD_REFAULT_CYCLE_BUDGET_MS = 3000.0  # 200 进程 × 200 步 × 10 轮 策略模式 + refault thrashing 门槛
 
 failures: list[str] = []
 
@@ -388,6 +393,65 @@ def bench_refault_cycle() -> None:
     check_budget("sim_refault_cycle", elapsed, REFAULT_CYCLE_BUDGET_MS, detail)
 
 
+def bench_lmkd_refault_thrashing_cycle() -> None:
+    """策略模式 + `lmkd_thrashing_source="refault"`：同一 200 进程 × 200 步回放，refault 窗口口径驱动 thrashing 门槛。"""
+    cfg, template = build_cycle_scenario()
+    cfg = SimConfig(
+        mem_total_kb=cfg.mem_total_kb,
+        low_watermark_kb=cfg.low_watermark_kb,
+        min_watermark_kb=cfg.min_watermark_kb,
+        zram_limit_kb=cfg.zram_limit_kb,
+        compress_ratio=cfg.compress_ratio,
+        kill_timeout_ms=cfg.kill_timeout_ms,
+        psi=PsiDynamicsConfig(),
+        lmkd=LmkdConfig(),
+        swap_total_kb=1_500_000,
+        refault=RefaultConfig(page_kb=4, window_ms=60_000),
+        refault_kb_per_step=60_000,
+        lmkd_thrashing_source="refault",
+    )
+    rounds = 10
+    steps = [(i * 1_000, 12_000) for i in range(200)]
+
+    start = time.perf_counter()
+    first_summary = None
+    for r in range(rounds):
+        procs = [
+            SimProcess(p.name, p.pid, p.oom_score_adj, p.anon_kb, p.file_kb, p.state)
+            for p in template
+        ]
+        sim = MemorySimulator(cfg, procs)
+        if r == 0:
+            assert sim.strategy is not None
+            assert sim.strategy.thrashing_source == "refault"
+            assert sim.strategy.refault_tracker is sim.refault_tracker, "策略与诊断应共享同一个 tracker"
+        summary = sim.run(steps)
+        assert summary["lmkd_mode"] is True
+        assert summary["lmkd_thrashing_source"] == "refault"
+        assert summary["steps"] == len(steps), summary["steps"]
+        assert sum(summary["lmkd_reason_counts"].values()) == len(steps), summary["lmkd_reason_counts"]
+        assert summary["refault_kb"] > 0, "回读基准应产生 workingset refault"
+        assert summary["refault_kb"] % 4 == 0, summary["refault_kb"]
+        assert summary["workingset_refault_pages"] == summary["refault_kb"] // 4, summary[
+            "workingset_refault_pages"
+        ]
+        assert summary["lmkd_max_thrashing_pct"] > 0, summary["lmkd_max_thrashing_pct"]
+        if first_summary is None:
+            first_summary = summary
+        else:
+            assert summary == first_summary, "lmkd refault replay is not deterministic"
+    elapsed = (time.perf_counter() - start) * 1000.0
+
+    detail = (
+        f"200 procs × 200 steps × {rounds} rounds, avg {elapsed / rounds:.3f} ms/round "
+        f"(lmkd_kills={first_summary['lmkd_kills']} refault_kb={first_summary['refault_kb']} "
+        f"max_thrash={first_summary['lmkd_max_thrashing_pct']}% "
+        f"thrash_steps={first_summary['lmkd_thrashing_steps']} "
+        f"reasons={first_summary['lmkd_reason_counts']})"
+    )
+    check_budget("sim_lmkd_refault_thrashing_cycle", elapsed, LMKD_REFAULT_CYCLE_BUDGET_MS, detail)
+
+
 def main() -> int:
     bench_ok_steps()
     bench_reclaim_cycle()
@@ -396,6 +460,7 @@ def main() -> int:
     bench_lmkd_pressure_cycle()
     bench_lmkd_lowmem_cycle()
     bench_refault_cycle()
+    bench_lmkd_refault_thrashing_cycle()
     if failures:
         print("BENCH SIM FAILED: " + "; ".join(failures))
         return 1

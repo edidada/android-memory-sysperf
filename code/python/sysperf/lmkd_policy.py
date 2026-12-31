@@ -14,9 +14,15 @@
   `upgrade_pressure=100`（默认）等价于要求 some stall 达到 complete 阈值。
 - 降级滞回：`downgrade_pressure`（默认 100，即无滞回）——压力回落后，原等级要等压力跌破
   “入口阈值 × downgrade_pressure / 100”才降级；CRITICAL 看 full（或升级用的 some 阈值）。
-- thrashing：用 `/proc/vmstat` 的 `pgscan` / `pgsteal` **累计值差值**计算
-  `thrashing_pct = 100 × (scan - steal) / max(steal, 1)`（未回收页相对已回收页的比例，越大越差；
-  阈值 100 表示“未回收 : 已回收 = 1 : 1（回收率 50%）”才判抖动）。有效阈值 `thrashing_limit`
+- thrashing（`LmkdStrategy(thrashing_source=...)` 可选两条口径）：
+  - `"pgscan"`（默认，向后兼容）：用 `/proc/vmstat` 的 `pgscan` / `pgsteal` **累计值差值**计算
+    `thrashing_pct = 100 × (scan - steal) / max(steal, 1)`（未回收页相对已回收页的比例，越大越差；
+    阈值 100 表示“未回收 : 已回收 = 1 : 1（回收率 50%）”才判抖动）；
+  - `"refault"`（AOSP `lmkd.cpp` 窗口口径）：用 `refault.WorkingsetThrashTracker` 按
+    `MemorySample.workingset_refault_pages / file_cache_pages` 计算窗口 thrashing 百分比
+    （`thrashing = (refault − init) × 100 // (base_file_lru + 1) + prev_thrash_growth`），
+    kill 后 `reset_after_kill` 重设窗口基线；此时 `pgscan/pgsteal` 不参与抖动计算。
+  有效阈值 `thrashing_limit`
   会变化：等级 NONE（压力解除）时每轮向下衰减 `thrashing_limit × thrashing_limit_decay / 100`，
   地板为同一衰减步长；抖动命中（MEDIUM 及以上）时按同一大步长向上回到基线 `thrashing_limit`。
 - swap 余量：`swap_free_pct = 100 × swap_free_kb / swap_total_kb`，低于
@@ -45,11 +51,11 @@
   kill 之后的紧邻一轮 poll，不看那一轮实际释放了多少内存；
 - `swap_compression_ratio` 只折算“可换出的原始数据量 = 剩余逻辑 swap × 压缩比”（0 = 按 README
   语义假设配置的 swap 可全量利用），不模拟 zram 物理内存占用与压缩 CPU 开销；
-- 工作集 refault（`workingset_refault`）：`LmkdStrategy` 自身的 thrashing 仍用 `pgscan/pgsteal`
-  近似；真实 lmkd 的 workingset refault 窗口口径（`workingset_refault` 页数 / file cache 页数、
-  跨窗衰减、kill 后重设基线）由独立模块 `refault.py`（`WorkingsetThrashTracker`）建模，并已在
-  `reclaim_sim` 的 `SimConfig.refault` 里与仿真联跑（`summary()["refault_thrashing_pct"]`），
-  但尚未回接成 `LmkdStrategy` 的 thrashing 输入（见 knowledge/02 4.6 节、knowledge/12 7.6 节）。
+- 工作集 refault（`workingset_refault`）：`LmkdStrategy(thrashing_source="refault")` 已把
+  `refault.py`（`WorkingsetThrashTracker`，lmkd.cpp 窗口口径）回接成 thrashing 门槛输入
+  （读取 `MemorySample.workingset_refault_pages / file_cache_pages`，kill 后窗口重设）；
+  默认 `thrashing_source="pgscan"` 仍保留 `pgscan/pgsteal` 近似以兼容既有模型与用例。
+  两条口径的差异与切换走查见 knowledge/02 4.6 节与 knowledge/12 7.7 节。
 """
 from __future__ import annotations
 
@@ -65,6 +71,7 @@ from .lmkd import (
     decide_kill_level,
     select_victim,
 )
+from .refault import RefaultConfig, WorkingsetThrashTracker, validate_refault_config
 
 # avg10 的 1 个百分点（1.00）对应每 1000ms 窗口内 10ms 的 stall
 MS_PER_AVG10_UNIT = 10.0
@@ -81,6 +88,11 @@ REASON_NO_VICTIM = "no_victim"
 REASON_NO_PRESSURE = "no_pressure"
 REASON_RECLAIM_EFFECTIVE = "reclaim_effective"
 REASON_KILL_TIMEOUT = "kill_timeout"
+
+# thrashing 口径：pgscan/pgsteal 增量比（默认）或 workingset refault 窗口口径（lmkd.cpp）
+THRASHING_SOURCE_PGSCAN = "pgscan"
+THRASHING_SOURCE_REFAULT = "refault"
+THRASHING_SOURCES = (THRASHING_SOURCE_PGSCAN, THRASHING_SOURCE_REFAULT)
 
 
 def avg10_to_stall_ms(avg10: float) -> float:
@@ -185,11 +197,14 @@ class LmkdConfig:
 class MemorySample:
     """一次轮询的输入：PSI avg10 + swap 余量 + `/proc/vmstat` 的累计 pgscan / pgsteal。
 
-    后三个字段是可选的内存/回收状态（默认 0 = 调用方没提供，相关特性不触发）：
+    后几个字段是可选的内存/回收状态（默认 0 = 调用方没提供，相关特性不触发）：
     - `mem_available_kb` / `mem_total_kb`：`/proc/meminfo` 的 MemAvailable 与 MemTotal（kB），
       用于 `use_minfree_levels=True` 的等级判定与 `lowmem_min_oom_score` 的内存极低兜底；
     - `direct_reclaim_ms`：本窗口进程卡在 direct reclaim 的时长（毫秒），与
-      `direct_reclaim_threshold_ms` 比较判断是否“卡死”。
+      `direct_reclaim_threshold_ms` 比较判断是否“卡死”；
+    - `workingset_refault_pages` / `file_cache_pages`：`/proc/vmstat` 的 workingset_refault
+      累计页数与当前 file-backed pagecache 页数（`nr_active_file + nr_inactive_file` 的近似），
+      仅在 `LmkdStrategy(thrashing_source="refault")` 时用于窗口口径 thrashing。
     """
 
     now_ms: int
@@ -202,6 +217,8 @@ class MemorySample:
     mem_available_kb: int = 0
     mem_total_kb: int = 0
     direct_reclaim_ms: float = 0.0
+    workingset_refault_pages: int = 0
+    file_cache_pages: int = 0
 
 
 @dataclass(frozen=True)
@@ -215,7 +232,8 @@ class LmkdReclaimDecision:
     - `swappable_kb`：本轮按 `swap_compression_ratio` 折算出的“可换出的原始数据量”（kB，无 swap 时为 0）；
     - `direct_reclaim_stuck`：本轮是否判定“卡在 direct reclaim”（`direct_reclaim_ms ≥ direct_reclaim_threshold_ms > 0`）；
     - `lowmem`：本轮是否命中“内存极低”兜底（MemAvailable ≤ 总内存 2% 且 `lowmem_min_oom_score ≤ 1000`）；
-    - `pressure_after_kill`：本轮是否处于 kill 后的保护周期（按 `pressure_after_kill_min_score` 抬高了 `min_adj`）。
+    - `pressure_after_kill`：本轮是否处于 kill 后的保护周期（按 `pressure_after_kill_min_score` 抬高了 `min_adj`）；
+    - `thrashing_source`：本轮 thrashing 的口径（`"pgscan"` 或 `"refault"`）。
     """
 
     level: int
@@ -236,13 +254,45 @@ class LmkdReclaimDecision:
     direct_reclaim_stuck: bool = False
     lowmem: bool = False
     pressure_after_kill: bool = False
+    thrashing_source: str = THRASHING_SOURCE_PGSCAN
 
 
 class LmkdStrategy:
-    """lmkd 高级策略的状态机：每次 `decide(sample, processes)` 推进一轮。"""
+    """lmkd 高级策略的状态机：每次 `decide(sample, processes)` 推进一轮。
 
-    def __init__(self, config: Optional[LmkdConfig] = None) -> None:
+    `thrashing_source` 选择 thrashing 口径：
+    - `"pgscan"`（默认）：`pgscan/pgsteal` 增量比；
+    - `"refault"`：AOSP lmkd.cpp 的 workingset refault 窗口口径，窗口配置来自 `refault`
+      （默认 `RefaultConfig()`）；也可通过 `tracker` 传入现成的 `WorkingsetThrashTracker`
+      （`reclaim_sim` 与诊断口径共享同一个 tracker）。
+    """
+
+    def __init__(
+        self,
+        config: Optional[LmkdConfig] = None,
+        *,
+        thrashing_source: str = THRASHING_SOURCE_PGSCAN,
+        refault: Optional[RefaultConfig] = None,
+        tracker: Optional[WorkingsetThrashTracker] = None,
+    ) -> None:
+        if thrashing_source not in THRASHING_SOURCES:
+            raise ValueError(
+                "thrashing_source 必须是 'pgscan' 或 'refault' 之一，"
+                f"收到 {thrashing_source!r}"
+            )
         self.config = config or LmkdConfig()
+        self.thrashing_source = thrashing_source
+        self.refault_tracker: Optional[WorkingsetThrashTracker] = None
+        if thrashing_source == THRASHING_SOURCE_REFAULT:
+            if tracker is not None and refault is not None:
+                raise ValueError("tracker 与 refault 不能同时传入（tracker 已携带窗口配置）")
+            if tracker is None:
+                refault_cfg = refault if refault is not None else RefaultConfig()
+                validate_refault_config(refault_cfg)
+                tracker = WorkingsetThrashTracker(refault_cfg)
+            self.refault_tracker = tracker
+        elif tracker is not None or refault is not None:
+            raise ValueError("refault / tracker 仅在 thrashing_source='refault' 时可用")
         self.level = NONE
         self.thrashing_limit = float(self.config.thrashing_limit)
         self.thrashing_pct = 0.0
@@ -290,9 +340,29 @@ class LmkdStrategy:
             raise ValueError("mem_available_kb 不能大于 mem_total_kb")
         if s.direct_reclaim_ms < 0:
             raise ValueError("direct_reclaim_ms 不能为负")
+        if s.workingset_refault_pages < 0 or s.file_cache_pages < 0:
+            raise ValueError("workingset_refault_pages / file_cache_pages 不能为负")
 
     def _update_thrashing(self, s: MemorySample) -> float:
-        """用 pgscan/pgsteal 的累计差值更新抖动比例；返回本轮判定用的有效阈值。"""
+        """更新抖动比例；返回本轮判定用的有效阈值。
+
+        - `thrashing_source == "pgscan"`：用 pgscan/pgsteal 的累计差值计算；
+        - `thrashing_source == "refault"`：用 `WorkingsetThrashTracker.observe()` 按
+          `s.now_ms / s.workingset_refault_pages / s.file_cache_pages` 计算窗口口径百分比
+          （`pgscan/pgsteal` 不参与）；返回值同样是本轮判定用的有效阈值。
+        """
+        limit_used = self.thrashing_limit
+        if self.thrashing_source == THRASHING_SOURCE_REFAULT:
+            assert self.refault_tracker is not None
+            pct = self.refault_tracker.observe(
+                s.now_ms,
+                s.workingset_refault_pages,
+                s.file_cache_pages,
+                limit_used,
+            )
+            self.thrashing_pct = float(pct)
+            self.thrashing = self.thrashing_pct > limit_used
+            return limit_used
         if self._last_pgscan is None or self._last_pgsteal is None:
             scan_d = steal_d = 0
         else:
@@ -309,7 +379,6 @@ class LmkdStrategy:
             reclaimed = min(steal_d, scan_d)
             unreclaimed = scan_d - reclaimed
             self.thrashing_pct = round(100.0 * unreclaimed / max(reclaimed, 1), 3)
-        limit_used = self.thrashing_limit
         self.thrashing = self.thrashing_pct > limit_used
         return limit_used
 
@@ -459,6 +528,13 @@ class LmkdStrategy:
             self.kill_count += 1
             cooldown = 0
             killed = True
+            if self.refault_tracker is not None:
+                # 与 lmkd.cpp 一致：击杀进程后重设 refault 窗口基线并清零 prev_thrash_growth
+                self.refault_tracker.reset_after_kill(
+                    sample.now_ms,
+                    sample.workingset_refault_pages,
+                    sample.file_cache_pages,
+                )
         self._after_kill_cycle = killed
         self._apply_limit_decay()
 
@@ -481,4 +557,5 @@ class LmkdStrategy:
             direct_reclaim_stuck=direct_stuck,
             lowmem=lowmem,
             pressure_after_kill=after_kill_guard,
+            thrashing_source=self.thrashing_source,
         )

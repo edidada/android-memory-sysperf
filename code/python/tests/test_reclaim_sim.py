@@ -249,6 +249,9 @@ def test_run_replays_allocation_sequence_and_summarises():
         "refault_max_thrashing_pct": 0,
         "refault_windows": 0,
         "evicted_file_kb": 1_000,
+        "lmkd_thrashing_source": "pgscan",
+        "lmkd_thrashing_steps": 0,
+        "lmkd_max_thrashing_pct": 0.0,
     }
     assert len(sim.history) == 3
     assert sim.history[2].action == DIRECT_RECLAIM

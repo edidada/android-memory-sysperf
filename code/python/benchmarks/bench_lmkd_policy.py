@@ -8,6 +8,8 @@
 - lmkd_policy_thrashing：2 万次 vmstat 增量抖动判定 + 阈值衰减/回升
 - lmkd_policy_extra_attrs：1 万轮 × 5 次 decide，覆盖本轮新增 6 个属性路径（minfree 水位定级 + low_adj 杀、
   swap_compression_ratio 折算、kill 后保护门槛、lowmem 兜底、direct reclaim 卡死绕过 reclaim_effective）
+- lmkd_policy_refault_thrashing：2 万次 decide 使用 `thrashing_source="refault"`（workingset refault
+  窗口口径，页数每次 +25、some 半程 MEDIUM），覆盖 `WorkingsetThrashTracker.observe` 接入策略的热路径
 
 用法（在 code/python 目录下）:
     python benchmarks/bench_lmkd_policy.py
@@ -22,6 +24,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from sysperf.lmkd import MEDIUM, NONE  # noqa: E402
 from sysperf.lmkd_policy import LmkdConfig, LmkdStrategy, MemorySample  # noqa: E402
+from sysperf.refault import RefaultConfig  # noqa: E402
 
 # 预算故意宽松，只用于拦住数量级退化（CI runner 性能有波动）
 NO_PRESSURE_BUDGET_MS = 800.0    # 50000 次 decide（NONE 路径）
@@ -30,6 +33,8 @@ HYSTERESIS_BUDGET_MS = 800.0     # 50000 次 decide（等级升降/滞回）
 THRASHING_BUDGET_MS = 600.0      # 20000 次 decide（抖动判定 + 阈值调整）
 EXTRA_ATTRS_BUDGET_MS = 2500.0   # 10000 轮 × 5 次 decide（剩余 6 属性路径）
 EXTRA_ATTRS_ITERATIONS = 10_000
+REFAULT_THRASHING_BUDGET_MS = 800.0  # 20000 次 decide（refault 窗口口径 thrashing）
+REFAULT_THRASHING_ITERATIONS = 20_000
 
 failures: list[str] = []
 
@@ -240,12 +245,53 @@ def bench_extra_attrs() -> None:
     )
 
 
+def bench_refault_thrashing() -> None:
+    """thrashing_source="refault"：每次 decide 都要推进 WorkingsetThrashTracker.observe。"""
+    s = LmkdStrategy(
+        LmkdConfig(kill_timeout_ms=0),
+        thrashing_source="refault",
+        refault=RefaultConfig(page_kb=4, window_ms=60_000),
+    )
+    iterations = REFAULT_THRASHING_ITERATIONS
+    pages = 0
+    start = time.perf_counter()
+    for i in range(iterations):
+        pages += 25
+        some = 10.0 if (i % 20) < 10 else 0.0
+        s.decide(
+            MemorySample(
+                now_ms=i * 10,
+                psi_some_avg10=some,
+                workingset_refault_pages=pages,
+                file_cache_pages=999,
+            ),
+            (),
+        )
+    elapsed = (time.perf_counter() - start) * 1000.0
+
+    tracker = s.refault_tracker
+    assert tracker is not None
+    assert tracker.windows >= 1, tracker.windows
+    assert s.thrashing_pct > 0.0, s.thrashing_pct
+    assert 10.0 <= s.thrashing_limit <= 100.0, s.thrashing_limit
+    assert s.kill_count == 0, s.kill_count
+    check_budget(
+        "lmkd_policy_refault_thrashing",
+        elapsed,
+        REFAULT_THRASHING_BUDGET_MS,
+        f"{iterations} decide calls (refault source: pages +25/iter, window 60s, some 10s/10s), "
+        f"avg {elapsed / iterations * 1000.0:.3f} us/call, windows={tracker.windows} "
+        f"pct={s.thrashing_pct} thrashing={s.thrashing} thrashing_limit={s.thrashing_limit}",
+    )
+
+
 def main() -> int:
     bench_no_pressure()
     bench_critical_kill()
     bench_hysteresis()
     bench_thrashing()
     bench_extra_attrs()
+    bench_refault_thrashing()
     if failures:
         print("BENCH LMKD POLICY FAILED: " + "; ".join(failures))
         return 1
