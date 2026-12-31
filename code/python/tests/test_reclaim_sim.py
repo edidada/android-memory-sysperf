@@ -233,6 +233,10 @@ def test_run_replays_allocation_sequence_and_summarises():
         "psi_full_avg10": 0.0,
         "psi_peak_some_avg10": 0.0,
         "psi_peak_full_avg10": 0.0,
+        "lmkd_mode": False,
+        "lmkd_kills": 0,
+        "lmkd_reason_counts": {},
+        "lmkd_peak_level": "none",
     }
     assert len(sim.history) == 3
     assert sim.history[2].action == DIRECT_RECLAIM

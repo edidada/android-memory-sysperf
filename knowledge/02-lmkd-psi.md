@@ -88,7 +88,7 @@ lmkd 还会写出：`sys.lmk.minfree_levels`、`sys.lmk.reportkills`。
 - **不完整数据不默认可杀**：`select_victim` 遇到缺少 `oom_score_adj` 的条目直接跳过（修复前用 `p.get("oom_score_adj", 0)`，缺字段会被当成 0 分可杀进程，防御性差）；`oom_score_adj < 0` 仍视为系统关键进程不可杀；
 - **同分排序约定**：`kill_heaviest=True` 时 key 为 `(adj, rss_kb, pid)`（同分取更重、再同取大 pid）；`kill_heaviest=False` 时 key 为 `(adj, -pid)`（同分取小 pid，结果确定）。
 
-真实 lmkd 还会考虑：PSI monitor 的 `POLLPRI` 事件唤醒、`ro.lmk.swap_free_low_percentage`、thrashing/refault 比例、`ro.lmk.kill_timeout_ms` 冷却、`ro.lmk.upgrade_pressure` 升降级等（见上文属性表）。`lmkd.py` 本身没有覆盖这些；其中 PSI 等级滞回、swap 余量、thrashing（pgscan/pgsteal）与 kill_timeout 冷却已在 `code/python/sysperf/lmkd_policy.py`（`LmkdStrategy`）里做成了状态机模型，见 4.3 节——它同样是教学简化，面试时要主动说明边界。
+真实 lmkd 还会考虑：PSI monitor 的 `POLLPRI` 事件唤醒、`ro.lmk.swap_free_low_percentage`、thrashing/refault 比例、`ro.lmk.kill_timeout_ms` 冷却、`ro.lmk.upgrade_pressure` 升降级等（见上文属性表）。`lmkd.py` 本身没有覆盖这些；其中 PSI 等级滞回、swap 余量、thrashing（pgscan/pgsteal）与 kill_timeout 冷却已在 `code/python/sysperf/lmkd_policy.py`（`LmkdStrategy`）里做成了状态机模型，见 4.3 节——它同样是教学简化，面试时要主动说明边界。`LmkdStrategy` 也已接入 `reclaim_sim.py` 的策略模式（`SimConfig.lmkd` + `SimConfig.swap_total_kb`，一次 poll 最多杀一个进程、PSI 由 `SimConfig.psi` 提供），端到端走查与 what-if 见 `knowledge/12-end-to-end-reclaim-simulation.md` 第 7.3 节。
 
 另：PSI 读数随时间怎么涨落（direct reclaim 推高 some、连续 direct 才推高 full、ok 步指数衰减、kill 后折扣释放）由 `code/python/sysperf/psi_dynamics.py` 的教学动态模型表达，并被 `reclaim_sim.py` 的 `SimConfig.psi` 开关接入杀进程判定；规则、走查与 what-if 见 `knowledge/12-end-to-end-reclaim-simulation.md` 第 7 节。
 

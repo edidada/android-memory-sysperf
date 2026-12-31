@@ -15,6 +15,12 @@
   按回收动作更新 some/full avg10，再用 `lmkd.decide_kill_level` 求压力等级；等级 >=
   `SimConfig.psi_kill_level` 时**即使空闲 >= min 也允许杀一个进程**（KillEvent.reason=
   `psi_critical`，每步最多一次），杀完后 PSI 按 relief_factor 折扣释放。
+- 可选 LMKD 策略模式（`SimConfig.lmkd` 不为 None 时启用，见 knowledge/12 第 7.3 节）：把杀进程
+  决策从"水位 + kill_timeout + reclaim_adj_threshold"换成 `lmkd_policy.LmkdStrategy.decide()`：
+  每步构造 `MemorySample`（PSI avg10 来自 `self.psi`；swap 余量来自 `swap_total_kb` 与存活
+  进程累计 `swapped_kb`；`pgscan/pgsteal` 由仿真按回收动作累计），候选取全部存活进程的
+  oom_score_adj（阈值由 `LmkdConfig` 的 `medium_adj/critical_adj` 按等级决定），**一次 poll
+  最多杀一个进程**（`KillEvent.reason="lmkd_<level>"`），杀后 `psi.relieve()`。
 
 模型假设（与现实的差距见 knowledge/12 第 8 节）：
 - 只模拟"内存分配导致空闲下降"这一条主线，不模拟释放、kswapd 异步延迟、swap 回读 refault；
@@ -23,6 +29,11 @@
 - 文件页回收只针对 cached/frozen，不区分 page cache / 匿名页 LRU 细节；
 - 默认（`psi=None`）只按水位杀进程；启用 `psi` 后杀进程条件为"回收后仍 < min 或 PSI 等级
   >= psi_kill_level"，PSI 动态本身是教学近似（真实内核按 10s/60s/300s 窗口衰减）；
+- 设置 `lmkd`（`LmkdConfig`）后进入策略模式：杀进程只由 `LmkdStrategy.decide` 决定（等级滞回 /
+  thrashing / swap 余量 / kill_timeout / 按等级 adj 阈值），一次 poll（= 一步）最多杀一个进程；
+  PSI 等级输入来自 `psi`（不开 `psi` 时压力恒为 0 → `no_pressure`），不再用
+  `decide_kill_level` 的空闲比例口径，也不再读 `reclaim_adj_threshold`；vmstat 的
+  `pgscan/pgsteal` 是按回收动作构造的教学近似（direct 步 scan = steal + alloc_kb）；
 - 所有默认值（水位、zram 上限、压缩比、冷却时间、PSI 增益/衰减）都是教学默认值，不是任何真机标定值。
 """
 from __future__ import annotations
@@ -40,6 +51,12 @@ from .lmkd import (
     NONE,
     decide_kill_level,
     select_victim,
+)
+from .lmkd_policy import (
+    LmkdConfig,
+    LmkdReclaimDecision,
+    LmkdStrategy,
+    MemorySample,
 )
 from .psi_dynamics import PsiDynamics, PsiDynamicsConfig
 from .watermark import DIRECT_RECLAIM, KSWAPD, OK, reclaim_action
@@ -63,6 +80,12 @@ class SimConfig:
       即启用 PSI 触发路径；
     - psi_kill_level：PSI 压力等级达到该值就允许杀一个进程（LOW/MEDIUM/CRITICAL，
       默认 CRITICAL；注意 `decide_kill_level` 同时看空闲比例与 some/full）。
+    - lmkd：`LmkdConfig`；设置后启用 LMKD 策略模式（`LmkdStrategy.decide` 驱动杀进程，
+      每步最多 kill 一个，`reclaim_adj_threshold` 被忽略、由 `medium_adj/critical_adj`
+      按等级控制阈值）。策略模式的压力等级输入来自 `psi`（未开 `psi` 时 PSI 恒为 0，
+      等级永远 NONE → `blocked_reason="no_pressure"`），与 `decide_kill_level` 无关；
+    - swap_total_kb：设备 swap 总量（kB，0 = 无 swap）；`swap_free_kb` 由
+      `swap_total_kb - Σ存活进程 swapped_kb` 计算，只用于策略模式的 swap 余量门槛。
     """
 
     mem_total_kb: int = 8 * 1024 * 1024
@@ -75,6 +98,8 @@ class SimConfig:
     kill_heaviest: bool = True
     psi: PsiDynamicsConfig | None = None
     psi_kill_level: int = CRITICAL
+    lmkd: LmkdConfig | None = None
+    swap_total_kb: int = 0
 
 
 @dataclass
@@ -119,7 +144,7 @@ class StepResult:
     blocked_reason: str | None  # 仍低于 min 但未能继续 kill 时的原因：kill_timeout / no_victim
     psi_some_avg10: float = 0.0  # 本步结束时的 some avg10（PSI 未启用时恒为 0.0）
     psi_full_avg10: float = 0.0  # 本步结束时的 full avg10（PSI 未启用时恒为 0.0）
-    psi_level: str = "none"  # 本步 decide_kill_level 的等级名：none/low/medium/critical
+    psi_level: str = "none"  # 本步压力等级名：老路径用 decide_kill_level，策略模式用 LmkdStrategy.level
     psi_triggered: bool = False  # 本步 PSI 等级是否 >= psi_kill_level
 
 
@@ -140,6 +165,8 @@ def _validate_config(config: SimConfig) -> None:
         raise ValueError("reclaim_adj_threshold 不能为负")
     if config.psi_kill_level not in (LOW, MEDIUM, CRITICAL):
         raise ValueError("psi_kill_level 必须是 LOW / MEDIUM / CRITICAL 之一")
+    if config.swap_total_kb < 0:
+        raise ValueError("swap_total_kb 不能为负")
 
 
 class MemorySimulator:
@@ -157,6 +184,9 @@ class MemorySimulator:
         self.psi: PsiDynamics | None = (
             PsiDynamics(self.config.psi) if self.config.psi is not None else None
         )
+        self.strategy: LmkdStrategy | None = (
+            LmkdStrategy(self.config.lmkd) if self.config.lmkd is not None else None
+        )
         self.processes: list[SimProcess] = list(processes)
         if free_kb is None:
             resident = sum(p.anon_kb + p.file_kb for p in self.processes if not p.killed)
@@ -168,6 +198,12 @@ class MemorySimulator:
         self.zram_peak_kb = self.zram_used_kb
         self.last_kill_ts_ms: int | None = None
         self.kill_count = 0
+        # 策略模式用的 /proc/vmstat 近似累计计数与决策统计
+        self.pgscan = 0
+        self.pgsteal = 0
+        self.lmkd_kills = 0
+        self.lmkd_reason_counts: dict[str, int] = {}
+        self.lmkd_peak_level = NONE
         self.history: list[StepResult] = []
 
     # ---------- 查询 ----------
@@ -289,6 +325,42 @@ class MemorySimulator:
         self.kill_count += 1
         return freed
 
+    # ---------- 策略模式（SimConfig.lmkd）辅助 ----------
+    def _swap_used_kb(self) -> int:
+        """当前被换出到 zram 的原始匿名页总量（被杀进程的换出页随进程释放）。"""
+        return sum(p.swapped_kb for p in self.processes if not p.killed)
+
+    def _update_vmstat(
+        self, action: str, reclaimed_file_kb: int, swapped_kb: int, alloc_kb: int
+    ) -> None:
+        """累计 /proc/vmstat 的 pgscan / pgsteal 近似计数，供 LmkdStrategy 算 thrashing。
+
+        - kswapd 步：scan = steal = 本轮实际回收量（文件页 + 换出原始页），不产生抖动；
+        - direct_reclaim 步：在同样 steal 之外，还为本次 alloc_kb 扫描了未能回收的页
+          （scan = steal + alloc_kb）——同步回收效率差、反复扫描时 thrashing 才会亮。
+        """
+        steal = reclaimed_file_kb + swapped_kb
+        if action == OK and steal == 0:
+            return
+        scan = steal
+        if action == DIRECT_RECLAIM:
+            scan = steal + alloc_kb
+        self.pgscan += scan
+        self.pgsteal += steal
+
+    def _record_decision(self, decision: LmkdReclaimDecision) -> None:
+        self.lmkd_reason_counts[decision.reason] = (
+            self.lmkd_reason_counts.get(decision.reason, 0) + 1
+        )
+        if decision.level > self.lmkd_peak_level:
+            self.lmkd_peak_level = decision.level
+
+    def _find_alive(self, pid: int) -> SimProcess | None:
+        for p in self.processes:
+            if p.pid == pid and not p.killed:
+                return p
+        return None
+
     # ---------- 主流程 ----------
     def step(self, alloc_kb: int, ts_ms: int) -> StepResult:
         """分配 alloc_kb 内存并推进一次回收；返回本次结果并记入 history。"""
@@ -307,49 +379,106 @@ class MemorySimulator:
             reclaimed_file_kb = self._reclaim_file(cfg.low_watermark_kb)
             swapped_kb = self._swap_out(cfg.low_watermark_kb)
 
-        # 可选 PSI 触发路径：先按本步回收动作更新 PSI，再用 lmkd 规则求压力等级
+        # PSI 动态：每步按回收动作更新 some/full（两种模式共用）
         psi_some = 0.0
         psi_full = 0.0
         psi_level = NONE
         psi_triggered = False
         if self.psi is not None:
             psi_some, psi_full = self.psi.observe(action)
-            psi_level = decide_kill_level(
-                self.free_kb,
-                cfg.mem_total_kb,
-                psi_some,
-                psi_full_avg10=psi_full,
-            )
-            psi_triggered = psi_level >= cfg.psi_kill_level
+
+        # vmstat 近似累计（策略模式读，非策略模式只记账不影响行为）
+        self._update_vmstat(action, reclaimed_file_kb, swapped_kb, alloc_kb)
 
         kills: list[KillEvent] = []
         blocked_reason: str | None = None
-        first_attempt = True
-        # 每轮重新判定：水位不足时连杀到 >= min；PSI 触发每步只多给一次尝试机会
-        while self.free_kb < cfg.min_watermark_kb or (psi_triggered and first_attempt):
-            first_attempt = False
-            watermark_short = self.free_kb < cfg.min_watermark_kb
-            if not self._kill_allowed(ts_ms):
-                blocked_reason = "kill_timeout"
-                break
-            victim = self._pick_victim()
-            if victim is None:
-                blocked_reason = "no_victim"
-                break
-            freed = self._kill(victim, ts_ms)
-            kills.append(
-                KillEvent(
-                    ts_ms=ts_ms,
-                    pid=victim.pid,
-                    name=victim.name,
-                    oom_score_adj=victim.oom_score_adj,
-                    freed_kb=freed,
-                    reason="direct_reclaim" if watermark_short else "psi_critical",
-                )
+
+        if self.strategy is not None:
+            # ---- LMKD 策略模式：LmkdStrategy 一次 poll 最多杀一个进程 ----
+            swap_free_kb = max(0, cfg.swap_total_kb - self._swap_used_kb())
+            sample = MemorySample(
+                now_ms=ts_ms,
+                psi_some_avg10=psi_some,
+                psi_full_avg10=psi_full,
+                swap_total_kb=cfg.swap_total_kb,
+                swap_free_kb=swap_free_kb,
+                pgscan=self.pgscan,
+                pgsteal=self.pgsteal,
             )
+            candidates = [
+                {
+                    "pid": p.pid,
+                    "name": p.name,
+                    "oom_score_adj": p.oom_score_adj,
+                    "rss_kb": p.anon_kb + p.file_kb,
+                }
+                for p in self.processes
+                if not p.killed
+            ]
+            decision = self.strategy.decide(sample, candidates)
+            self._record_decision(decision)
+            psi_level = decision.level
+            psi_triggered = decision.level >= cfg.psi_kill_level
+            if decision.kill_allowed and decision.victim is not None:
+                victim = self._find_alive(int(decision.victim["pid"]))
+                if victim is not None:
+                    freed = self._kill(victim, ts_ms)
+                    self.lmkd_kills += 1
+                    kills.append(
+                        KillEvent(
+                            ts_ms=ts_ms,
+                            pid=victim.pid,
+                            name=victim.name,
+                            oom_score_adj=victim.oom_score_adj,
+                            freed_kb=freed,
+                            reason=f"lmkd_{decision.level_name}",
+                        )
+                    )
+                    if self.psi is not None:
+                        # kill 腾出内存后 stall 消失、lmkd 重新布防
+                        psi_some, psi_full = self.psi.relieve()
+                elif self.free_kb < cfg.min_watermark_kb:
+                    blocked_reason = "no_victim"
+            elif self.free_kb < cfg.min_watermark_kb:
+                # 水位仍不足但策略不放行：保留策略给出的原因
+                blocked_reason = decision.reason
+        else:
+            # ---- 旧路径：水位 + 可选 decide_kill_level(PSI) ----
             if self.psi is not None:
-                # kill 腾出内存后 stall 消失、lmkd 重新布防
-                psi_some, psi_full = self.psi.relieve()
+                psi_level = decide_kill_level(
+                    self.free_kb,
+                    cfg.mem_total_kb,
+                    psi_some,
+                    psi_full_avg10=psi_full,
+                )
+                psi_triggered = psi_level >= cfg.psi_kill_level
+
+            first_attempt = True
+            # 每轮重新判定：水位不足时连杀到 >= min；PSI 触发每步只多给一次尝试机会
+            while self.free_kb < cfg.min_watermark_kb or (psi_triggered and first_attempt):
+                first_attempt = False
+                watermark_short = self.free_kb < cfg.min_watermark_kb
+                if not self._kill_allowed(ts_ms):
+                    blocked_reason = "kill_timeout"
+                    break
+                victim = self._pick_victim()
+                if victim is None:
+                    blocked_reason = "no_victim"
+                    break
+                freed = self._kill(victim, ts_ms)
+                kills.append(
+                    KillEvent(
+                        ts_ms=ts_ms,
+                        pid=victim.pid,
+                        name=victim.name,
+                        oom_score_adj=victim.oom_score_adj,
+                        freed_kb=freed,
+                        reason="direct_reclaim" if watermark_short else "psi_critical",
+                    )
+                )
+                if self.psi is not None:
+                    # kill 腾出内存后 stall 消失、lmkd 重新布防
+                    psi_some, psi_full = self.psi.relieve()
 
         result = StepResult(
             ts_ms=ts_ms,
@@ -402,4 +531,8 @@ class MemorySimulator:
             "psi_full_avg10": self.psi_full_avg10,
             "psi_peak_some_avg10": self.psi.peak_some_avg10 if self.psi is not None else 0.0,
             "psi_peak_full_avg10": self.psi.peak_full_avg10 if self.psi is not None else 0.0,
+            "lmkd_mode": self.strategy is not None,
+            "lmkd_kills": self.lmkd_kills,
+            "lmkd_reason_counts": dict(self.lmkd_reason_counts),
+            "lmkd_peak_level": LEVEL_NAMES[self.lmkd_peak_level],
         }

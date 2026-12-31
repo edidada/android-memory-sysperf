@@ -3,9 +3,11 @@
 > JD 能力点：把内核回收机制（水位线 / kswapd / direct reclaim）、zram 压缩换出、LMKD 杀进程、
 > 冻结进程策略**串成一条时间线**做 what-if 分析——系统内存调优的日常工作就是"改一个参数，
 > 看整条链路怎么变"。
-> 对应代码：`code/python/sysperf/reclaim_sim.py`（组合 `watermark.py`、`lmkd.py`、`freezer_model.py`）、
+> 对应代码：`code/python/sysperf/reclaim_sim.py`（组合 `watermark.py`、`lmkd.py`、`freezer_model.py`，
+> 以及策略模式下的 `lmkd_policy.py`）、
 > `code/python/sysperf/psi_dynamics.py`（PSI some/full 动态教学模型，第 7 节的 PSI 触发路径）
-> 微基准：`code/python/benchmarks/bench_sim.py`、`code/python/benchmarks/bench_psi.py`（GitHub Actions 运行，输出性能数据）。
+> 微基准：`code/python/benchmarks/bench_sim.py`（含策略模式回放 `sim_lmkd_strategy_cycle`）、
+> `code/python/benchmarks/bench_psi.py`（GitHub Actions 运行，输出性能数据）。
 
 ## 1. 为什么单点模型不够，要做端到端仿真
 
@@ -32,7 +34,7 @@
 | 水位判定（min/low/high） | 复用 `watermark.reclaim_action`：`< min` direct reclaim，`[min, low)` kswapd | 只有 min/low，无 high 停回收阈值 |
 | 文件页回收 | 只回收 cached/frozen 进程的 `file_kb`，按 `oom_score_adj` 从高到低 | 不区分 page cache / 匿名 LRU，active 进程文件页不回收 |
 | 匿名页换出 | cached/frozen 进程 `anon_kb` 换出到 zram，压缩后占 `int(x / ratio)` kB | 不模拟 swap cache、refault、kswapd 异步延迟 |
-| 杀进程 | 回收后仍 `< min` → 用 `lmkd.select_victim` 选 victim 杀，释放 `anon + file + zram 占用` | 默认只按水位触发；启用 `SimConfig.psi` 后叠加 PSI 触发路径（`decide_kill_level`，见第 7 节），真实 lmkd 以 PSI 为主 |
+| 杀进程 | 回收后仍 `< min` → 用 `lmkd.select_victim` 选 victim 杀，释放 `anon + file + zram 占用` | 默认只按水位触发；启用 `SimConfig.psi` 后叠加 PSI 触发路径（`decide_kill_level`，见第 7 节）；设置 `SimConfig.lmkd` 后用 `LmkdStrategy.decide` 做策略决策（第 7.3 节） |
 | 防连杀 | `kill_timeout_ms` 冷却：两次 kill 间隔不足则 `blocked_reason="kill_timeout"` | 无 `max_allocs_killed` 等配额 |
 | 空闲为负 | 钳制在 0：分配超过空闲时记 `free_kb=0`，杀不掉用 `blocked_reason` 标记 | 真实系统此时持续 direct reclaim，极端触发内核 OOM |
 | 进程状态 | 复用 `freezer_model` 的 `active / cached / frozen` | 不模拟 adj 变化、保活传播（见 `keepalive_policy.py`） |
@@ -62,7 +64,8 @@ step(alloc_kb, ts_ms):
 zram 峰值、kill 次数与名单、最低空闲、阻塞步数、存活进程数（启用 PSI 时还有 `psi_*` 字段，见第 7 节）。
 
 > 以上是默认（`SimConfig.psi=None`）的"只按水位"路径；真实 LMKD 主要由 PSI stall 触发，
-> 对应开关与动态模型见第 7 节。
+> 对应开关与动态模型见第 7 节；把 `LmkdStrategy` 接进仿真（等级滞回 / thrashing / swap 余量 /
+> 按等级 adj 阈值）见第 7.3 节。
 
 ## 4. 关键公式
 
@@ -177,6 +180,74 @@ PSI 连续两步 CRITICAL，第一次在 ts=100 杀 `v1` 后压力打折到 32/1
 > 可能仅凭比例就判 CRITICAL（例如总内存 100000 kB、空闲 2000 kB 时比例 0.02），这时 `psi_triggered`
 > 与 some/full 无关——lmkd 的两个输入是"可用内存比例"和"PSI"，不是各自独立的开关。
 
+### 7.3 策略模式：`SimConfig.lmkd` 把 `LmkdStrategy` 接进端到端仿真
+
+第 7 节的 PSI 触发路径仍是"`decide_kill_level`（空闲比例 + PSI）+ 手写 `kill_timeout` +
+`reclaim_adj_threshold`"三层简化；`knowledge/02` 4.3 节的 `LmkdStrategy` 已经覆盖了真实 lmkd 的高级
+门槛（PSI 等级滞回、thrashing、swap 余量、`kill_timeout` 冷却、按等级 `oom_adj` 阈值）。给
+`SimConfig.lmkd` 传一个 `LmkdConfig` 即进入**策略模式**，把每一步的杀进程决策权交给
+`LmkdStrategy.decide`（`MemorySimulator.strategy`，对应 `tests/test_lmkd_sim.py`）。
+
+开关与输入：
+
+| 配置 | 作用 |
+| --- | --- |
+| `SimConfig.lmkd=LmkdConfig(...)` | 非 None 即启用策略模式；`reclaim_adj_threshold` 被忽略（阈值改由 `medium_adj/critical_adj` 按等级决定） |
+| `SimConfig.psi=PsiDynamicsConfig(...)` | 策略模式的 PSI avg10 输入；**不开 `psi` 时压力恒为 0 → 等级 NONE → `no_pressure`**。等级只看 PSI stall（不再用 `decide_kill_level` 的空闲比例口径） |
+| `SimConfig.swap_total_kb` | 设备 swap 总量；`swap_free_kb = max(0, swap_total_kb − Σ存活进程 swapped_kb)`；0 = 无 swap（不紧张） |
+| `SimConfig.psi_kill_level` | 仅用于 `StepResult.psi_triggered = decision.level >= psi_kill_level` 的展示，不改变策略决策 |
+
+每步顺序（策略模式）：
+
+1. 分配 → `reclaim_action` → 文件页回收 → zram 换出（与旧路径完全相同）；
+2. `psi.observe(action)` 更新 some/full avg10；
+3. 累计 vmstat 近似计数（供下一轮 thrashing 计算）：`steal = 本轮文件页回收 + 换出原始页`；
+   kswapd 步 `scan = steal`（不产生抖动），**direct_reclaim 步 `scan = steal + alloc_kb`**
+   （同步回收还要为本次分配扫描那些没回收掉的页）；`pgscan += scan`、`pgsteal += steal`；
+4. 构造 `MemorySample(now_ms, psi_some_avg10, psi_full_avg10, swap_total_kb, swap_free_kb, pgscan, pgsteal)`
+   与候选列表（**全部存活进程**的 `pid/name/oom_score_adj/rss_kb=anon+file`，不做 adj 预过滤）；
+5. `decision = strategy.decide(sample, candidates)`：**一次 poll（= 一步）最多杀一个进程**；
+   - `killed` → 杀该 victim，`KillEvent.reason="lmkd_<level>"`（`lmkd_medium` / `lmkd_critical`），
+     随后 `psi.relieve()`（与旧路径一致）；
+   - `no_pressure` / `reclaim_effective` / `kill_timeout` / `no_victim` → 不杀；若此时 `free < min`
+     记 `blocked_reason=decision.reason`；杀成了但 `free` 仍 `< min` 时 `blocked_reason=None`
+     （剩余缺口留给下一步 poll，真实 lmkd 也是每次 PSI 事件/每个 poll 周期杀一个）；
+6. `StepResult.psi_level / psi_triggered` 在策略模式下来自 `decision.level`；`summary()` 新增
+   `lmkd_mode / lmkd_kills / lmkd_reason_counts / lmkd_peak_level`（旧路径恒为
+   `False / 0 / {} / "none"`，与旧版 summary 字段完全兼容）。
+
+**走查 A：MEDIUM 先 `reclaim_effective`，第二轮 thrashing 才杀**
+
+配置：总内存 10000 kB、low=2500、min=2000、zram 上限 0（不换出）；`psi` 默认参数、`LmkdConfig()` 默认；
+单进程 `victim`（pid 200，adj 900，cached，anon 3000），初始空闲 1500 kB：
+
+| 步 | ts | alloc | free | some / full | strategy 判定 | 结果 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | 0 | 200 | 1300 `< min` | 15.0 / 0.0 | MEDIUM；首次 decide 无 vmstat 增量（`thrashing_pct=0`）、无 swap → `reclaim_effective` | 不杀，`blocked=reclaim_effective` |
+| 2 | 1000 | 200 | 1100 `< min` | 30.0 / 12.0 | pgscan 增量 200 / pgsteal 增量 0 → `thrashing_pct=20000% > 100` → `killed` | 杀 victim（freed 3000 → free 4100），`reason=lmkd_medium`，relieve 后 12.0 / 4.8 |
+
+**走查 B：CRITICAL 跳过抖动门槛 + `kill_timeout` 冷却**
+
+配置：总内存 10000 kB、zram 0、`LmkdConfig()` 默认（`kill_timeout_ms=1000`、`kill_heaviest_task=False`）；
+三个 cached 进程 a/b/c（pid 1/2/3，adj 900，anon 1000）；`psi`：`some_gain_direct=10`、
+`full_gain_direct=80`、`full_after_consecutive_direct=1`、`relief_factor=0.9`；初始空闲 1500 kB：
+
+| 步 | ts | alloc | free | some / full | strategy 判定 | 结果 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | 0 | 100 | 1400 | 10 / 80（stall 800ms ≥ 700） | CRITICAL；`min_adj=critical_adj=0` | 杀 a（同 adj 同 rss 取 pid 最小），free→2400，relieve 9.0 / 72.0 |
+| 2 | 500 | 500 | 1900 | 19 / 100 | CRITICAL，但距上次 kill 500 ms `< 1000` → `kill_timeout` | 不杀，`blocked=kill_timeout`，压力**不折扣** |
+| 3 | 1000 | 0 | 1900 | 29 / 100 | 冷却结束（1000−0 ≥ 1000），CRITICAL 不再看抖动/swap 门槛 | 杀 b，free→2900，relieve 26.1 / 90.0 |
+
+**策略模式 what-if：改哪个参数会影响什么**
+
+| 改动 | 预期方向 | 真机对应 |
+| --- | --- | --- |
+| `thrashing_limit` 调低（如 30，低内存预设） | MEDIUM 下更早把"回收无效"判为抖动 → 更早杀进程 | `ro.lmk.thrashing_limit` 按内存档位下发 |
+| `medium_adj` 调低（如 600） | MEDIUM 下可杀进程范围扩大（adj 700 也会被杀） | `ro.lmk.medium` |
+| `critical_upgrade=True` + `upgrade_pressure` | some 压力达 `complete×upgrade%` 就升 CRITICAL，不等 full stall | `ro.lmk.critical_upgrade / upgrade_pressure` |
+| `kill_timeout_ms` 调大 | 同窗口 kill 变少、`kill_timeout` 阻塞步变多 | `ro.lmk.kill_timeout_ms` |
+| `swap_total_kb` 调小 / 已换出页多 | `swap_low` 放行 MEDIUM 的机会变多 | `ro.lmk.swap_free_low_percentage` 对应 swap 余量 |
+
 ## 8. 与真实内核 / LMKD 的差距
 
 1. **kswapd 是异步的**：模型里 kswapd 步把空闲补到 low 是"瞬时完成"，现实里回收速度跟不上
@@ -190,7 +261,10 @@ PSI 连续两步 CRITICAL，第一次在 ts=100 杀 `v1` 后压力打折到 32/1
    socket / shared memory 等复杂账本；
 6. **PSI 动态是线性近似**：真实内核按 10s/60s/300s 窗口做指数衰减并区分任务 stall 时长，
    模型只有 some/full 两个标量、每步固定增量 + 固定衰减系数，只能表达方向不能标定数值；
-   且真实 lmkd 还看 `ro.lmk.upgrade_pressure` / `down_pressure`、thrashing 限速等，模型未覆盖。
+   真实 lmkd 的 `ro.lmk.upgrade_pressure / downgrade_pressure`、thrashing 限速、swap 余量、
+   按等级 adj 阈值已由第 7.3 节策略模式（`LmkdStrategy`）覆盖，但策略模式的 vmstat 计数是教学
+   构造（direct 步 `scan = steal + alloc_kb`），尚未实现 `ro.lmk.pressure_after_kill_min_score`、
+   `workingset_refault` 单独建模、`ro.lmk.swap_compression_ratio`、`lowmem_min_oom_score`。
 
 ## 9. 面试问答
 
@@ -214,6 +288,12 @@ PSI 连续两步 CRITICAL，第一次在 ts=100 杀 `v1` 后压力打折到 32/1
    真机上 kill 掉一个进程会立刻释放内存、stall 消失，lmkd 要等压力再次累积才会下一次 kill；
    模型里用 `relieve()` 的 `relief_factor` 折扣 + 清零连续 direct 计数来近似这个过程。
    不打折的话 PSI 一直停在 critical，每步都会尝试杀一个进程，变成"一紧张就杀光缓存"。
+7. **`SimConfig.psi` 的 PSI 触发路径和 `SimConfig.lmkd` 策略模式有什么区别，什么时候用哪个？**
+   前者是"空闲比例 + PSI 等级到 `psi_kill_level` 就杀一个"的粗粒度触发，适合只看"有 PSI 就会杀"
+   的时序；后者把决策权交给 `LmkdStrategy`（MEDIUM 还要过 thrashing / swap 余量门槛、按等级
+   取 `medium_adj / critical_adj`、`kill_timeout` 冷却、CRITICAL 跳过门槛），适合回答"调
+   `thrashing_limit` / `medium_adj` / `kill_timeout` 后谁会被杀、早几轮被杀"这类参数敏感性问题。
+   注意策略模式的等级只由 PSI stall 决定（不再看空闲比例），且不开 `psi` 时恒为 `no_pressure`。
 
 ## 10. 自查清单
 
@@ -225,3 +305,5 @@ PSI 连续两步 CRITICAL，第一次在 ts=100 杀 `v1` 后压力打折到 32/1
 - [ ] 能说清 PSI 触发路径的三条规则：some 一步涨 / full 连续 direct 才涨 / kill 后 relieve 折扣并重置计数
 - [ ] 能手算 5 个连续 direct_reclaim 步后 some/full（75 / 48 → critical），以及 kill 后的值（30.0 / 19.2）
 - [ ] 能解释 `psi_triggered` 为真但 `kills` 为空的原因（kill_timeout 冷却 / no_victim，且压力不折扣）
+- [ ] 能说清策略模式（`SimConfig.lmkd`）与旧路径的区别：谁定阈值、PSI 从哪来、每步最多杀几个、`blocked_reason` 取什么
+- [ ] 能手算策略模式走查 B：CRITICAL + `kill_timeout=1000` 时 ts=500 被拦、ts=1000 才杀第二个（且 pressure 不折扣）

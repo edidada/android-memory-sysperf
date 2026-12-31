@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """端到端内存回收仿真微基准：由 GitHub Actions 运行并输出性能数据。
 
-覆盖本轮新增 `sysperf/reclaim_sim.py`：
+覆盖 `sysperf/reclaim_sim.py`：
 - sim_ok_steps：2000 进程规模下大量"分配未触水位"的 OK 步开销
 - sim_reclaim_cycle：200 进程 × 200 步分配回放（文件页回收 → zram 换出），重复 30 轮
 - sim_victim_scan：2000 进程全为 active 时，每步判定 no_victim 的全量扫描开销
+- sim_lmkd_strategy_cycle：同一 200 进程 × 200 步回放，开启 `SimConfig.lmkd`（LmkdStrategy）
+  + `SimConfig.psi` 策略模式，重复 10 轮（每步一次 decide + 候选构造 + 策略状态机）
 
 用法（在 code/python 目录下）:
     python benchmarks/bench_sim.py
@@ -18,12 +20,15 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from sysperf.freezer_model import ACTIVE, CACHED, FROZEN  # noqa: E402
+from sysperf.lmkd_policy import LmkdConfig  # noqa: E402
+from sysperf.psi_dynamics import PsiDynamicsConfig  # noqa: E402
 from sysperf.reclaim_sim import MemorySimulator, SimConfig, SimProcess  # noqa: E402
 
 # 预算故意宽松，只用于拦住数量级退化（CI runner 性能有波动）
 OK_STEPS_BUDGET_MS = 800.0       # 2000 进程 / 20000 步 OK 路径
 RECLAIM_CYCLE_BUDGET_MS = 1500.0  # 200 进程 × 200 步 × 30 轮回放
 VICTIM_SCAN_BUDGET_MS = 1500.0   # 2000 进程 × 1000 步 no_victim 全量扫描
+STRATEGY_CYCLE_BUDGET_MS = 2000.0  # 200 进程 × 200 步 × 10 轮 LmkdStrategy 策略模式回放
 
 failures: list[str] = []
 
@@ -169,10 +174,58 @@ def bench_victim_scan() -> None:
     )
 
 
+def bench_lmkd_strategy_cycle() -> None:
+    cfg, template = build_cycle_scenario()
+    cfg = SimConfig(
+        mem_total_kb=cfg.mem_total_kb,
+        low_watermark_kb=cfg.low_watermark_kb,
+        min_watermark_kb=cfg.min_watermark_kb,
+        zram_limit_kb=cfg.zram_limit_kb,
+        compress_ratio=cfg.compress_ratio,
+        kill_timeout_ms=cfg.kill_timeout_ms,
+        psi=PsiDynamicsConfig(),
+        lmkd=LmkdConfig(),
+        swap_total_kb=1_500_000,
+    )
+    rounds = 10
+    steps = [(i * 1_000, 12_000) for i in range(200)]
+
+    start = time.perf_counter()
+    first_summary = None
+    for r in range(rounds):
+        procs = [
+            SimProcess(p.name, p.pid, p.oom_score_adj, p.anon_kb, p.file_kb, p.state)
+            for p in template
+        ]
+        sim = MemorySimulator(cfg, procs)
+        if r == 0:
+            assert sim.free_kb == 1_850_000, f"unexpected initial free {sim.free_kb}"
+            assert sim.strategy is not None
+        summary = sim.run(steps)
+        assert summary["lmkd_mode"] is True
+        assert summary["steps"] == len(steps), summary["steps"]
+        # 策略模式每步恰好一次 decide()：所有 reason 计数之和 == 步数
+        assert sum(summary["lmkd_reason_counts"].values()) == len(steps), summary["lmkd_reason_counts"]
+        if first_summary is None:
+            first_summary = summary
+        else:
+            assert summary == first_summary, "strategy replay is not deterministic"
+    elapsed = (time.perf_counter() - start) * 1000.0
+
+    detail = (
+        f"200 procs × 200 steps × {rounds} rounds, avg {elapsed / rounds:.3f} ms/round "
+        f"(ok={first_summary['ok_steps']} kswapd={first_summary['kswapd_steps']} "
+        f"direct={first_summary['direct_reclaim_steps']} lmkd_kills={first_summary['lmkd_kills']} "
+        f"peak={first_summary['lmkd_peak_level']} reasons={first_summary['lmkd_reason_counts']})"
+    )
+    check_budget("sim_lmkd_strategy_cycle", elapsed, STRATEGY_CYCLE_BUDGET_MS, detail)
+
+
 def main() -> int:
     bench_ok_steps()
     bench_reclaim_cycle()
     bench_victim_scan()
+    bench_lmkd_strategy_cycle()
     if failures:
         print("BENCH SIM FAILED: " + "; ".join(failures))
         return 1
