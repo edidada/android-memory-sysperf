@@ -9,4 +9,5 @@
 - freezer_model.py  缓存进程 -> 冻结 的状态机模型
 - predictor.py      滑动窗口应用预测（AI Runtime 负载预测的最小原型）
 - perfetto_config.py 生成内存场景 perfetto 抓取配置草稿
+- watermark.py      解析 /proc/zoneinfo、计算水位并判定 kswapd / direct reclaim
 """

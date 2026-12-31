@@ -24,6 +24,9 @@ jobs:
       - name: Run pytest
         working-directory: code/python
         run: python -m pytest -q tests
+      - name: Run micro benchmarks (performance budgets)
+        working-directory: code/python
+        run: python benchmarks/bench_watermark.py
 
   c-tests:
     name: C PSI 解析器 (gcc)
@@ -76,5 +79,7 @@ jobs:
           test -f README.md
           test -f knowledge/00-from-app-to-system.md
           test -f knowledge/09-interview-qa.md
+          test -f knowledge/10-zone-watermark-and-reclaim.md
           test -f docs/01-jd-breakdown.md
+          test -f PROGRESS.md
           echo "docs structure OK"
