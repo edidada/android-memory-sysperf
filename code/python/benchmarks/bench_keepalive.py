@@ -31,7 +31,7 @@ from sysperf.keepalive_policy import (  # noqa: E402
 
 # 预算故意宽松，只用于拦住数量级退化（CI runner 性能有波动）
 TICK_BATCH_BUDGET_MS = 1000.0    # 2000 进程批量判定 × 200 次
-TRANSITION_BUDGET_MS = 1000.0    # 500 进程 × 40 轮保活迁移（约 60 万次状态操作）
+TRANSITION_BUDGET_MS = 1000.0    # 500 进程 × 40 轮保活迁移（2 万次进程轮回，每次 3~4 个事件）
 RESERVE_BUDGET_MS = 800.0        # 配额预留 100000 次
 WAKE_BUDGET_MS = 800.0           # 唤醒+完成 20000 次
 
