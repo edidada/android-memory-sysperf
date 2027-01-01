@@ -617,7 +617,15 @@ def test_cost_benefit_find_and_snapshots_for_heat_axes():
     with pytest.raises(KeyError):
         report.find(100.0, 0.0, swap_in_heat_decay=0.75, swap_in_heat_fault_rate=0.25)
     # 热轴也在 OPTIONAL_AXES 末尾
-    assert OPTIONAL_AXES[-2:] == ("swap_in_heat_decay", "swap_in_heat_fault_rate")
+    # 7.20：末尾追加了 5 个 zram_compress 轴，热度轴固定在 [7:9]
+    assert OPTIONAL_AXES[7:9] == ("swap_in_heat_decay", "swap_in_heat_fault_rate")
+    assert OPTIONAL_AXES[-5:] == (
+        "zram_compress_order",
+        "zram_compress_compress_ms_per_mb",
+        "zram_compress_incompressible_ms_per_mb",
+        "zram_compress_decompress_ms_per_mb",
+        "zram_compress_copy_ms_per_mb",
+    )
 
     # 未扫热度轴：快照回退 base.swap_in_heat（0.75 / 0.4）；热模式仍生效（带访问三步 → 有换入）
     tuned = replace(_aa_cfg(), swap_in_heat=SwapInHeatConfig(decay=0.75, fault_rate=0.4))

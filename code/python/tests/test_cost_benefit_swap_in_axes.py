@@ -125,6 +125,12 @@ def test_cost_benefit_swap_in_axes_validation():
         "swap_in_cost_some_per_mb",
         "swap_in_heat_decay",
         "swap_in_heat_fault_rate",
+        # 7.20：末尾追加 5 个 zram_compress 轴（可选轴 9 → 14）
+        "zram_compress_order",
+        "zram_compress_compress_ms_per_mb",
+        "zram_compress_incompressible_ms_per_mb",
+        "zram_compress_decompress_ms_per_mb",
+        "zram_compress_copy_ms_per_mb",
     )
     base = _cfg()
     # 4 个换入轴的取值序列不能为空

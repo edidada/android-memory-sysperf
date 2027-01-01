@@ -457,6 +457,9 @@ def test_cost_benefit_row_swap_in_metrics():
         "swap_in_ms",
         "swap_in_cost_some",
         "kills",
+        # 7.20：末尾追加两个 zram 非线性压缩耗时指标
+        "zram_compress_ms",
+        "zram_decompress_ms",
     )
 
     # 走查 L：开启 swap_in（fault 200 / decompress 5.12 / cost_some 0.0）
