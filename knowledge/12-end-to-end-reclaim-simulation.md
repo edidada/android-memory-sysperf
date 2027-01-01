@@ -11,7 +11,8 @@
 > `code/python/sysperf/lmkd_whatif.py`（参数联合 what-if 扫描 `run_grid` / `WhatIfResult`：`lmkd.*` / `backpressure.*` / `swap_cost.*` / `sim.*` / `swap_in.*` / `swap_in_heat.*` 轴 + `pivot` / `pivot3` / `pivot_n` / `pareto` / `score`，第 7.8、7.11、7.15、7.18 节）、
 > `code/python/sysperf/whatif_query.py`（整机 `lmkd_whatif` / `memcg_whatif` 与两个代价-收益报告 `memcg_cost_benefit` / `cost_benefit` 共用的查询层公共实现：`find_point / values / best_point / marginal / pivot / pivot3 / pivot_n / pareto / score / rows`，第 7.15 节及补记）、
 > `code/python/sysperf/cost_benefit.py`（代价-收益联合扫描预设 `run_cost_benefit_scan` / `CostBenefitRow` / `pareto(maximize)` / `score`，含 `swap_in.*` 与 `swap_in_heat.*` 可选轴，第 7.10、7.15、7.16、7.18 节）、
-> `code/python/sysperf/swapin_heat.py`（按访问热度的换入率 `SwapInHeatConfig` / `SwapInHeatModel` / `access_density` / `validate_swap_in_heat_config`，第 7.17 节）。
+> `code/python/sysperf/swapin_heat.py`（按访问热度的换入率 `SwapInHeatConfig` / `SwapInHeatModel` / `access_density` / `validate_swap_in_heat_config`，第 7.17 节）、
+> `code/python/sysperf/zram_compress.py`（zram 非线性压缩 / 解压耗时与按代价选换出对象 `ZramCompressConfig` / `ZramCompressModel` / `validate_zram_compress_config` / `validate_compressibility`，第 7.19 节）。
 > 微基准：`code/python/benchmarks/bench_sim.py`（含策略模式回放 `sim_lmkd_strategy_cycle`）、
 > `code/python/benchmarks/bench_psi.py`（`psi_observe / psi_sim_rounds /
 > psi_direct_full_rounds / psi_backpressure_rounds / psi_backpressure_cost_helpers /
@@ -22,7 +23,8 @@
 > whatif_query_shared_results`）、
 > `code/python/benchmarks/bench_cost_benefit.py`（`swap_cost_all_rounds / cost_benefit_grid / cost_benefit_zram_grid /
 > cost_benefit_swap_in / cost_benefit_queries / cost_benefit_swap_in_axes / cost_benefit_swap_in_heat_axes`，第 7.18 节）、
-> `code/python/benchmarks/bench_swapin_heat.py`（`swap_in_heat_model / swap_in_heat_sim`，第 7.17 节），
+> `code/python/benchmarks/bench_swapin_heat.py`（`swap_in_heat_model / swap_in_heat_sim`，第 7.17 节）、
+> `code/python/benchmarks/bench_zram_compress.py`（`zram_compress_model / zram_compress_sim / zram_cost_order_sim`，第 7.19 节），
 > GitHub Actions 运行，输出性能数据）。
 
 ## 1. 为什么单点模型不够，要做端到端仿真
@@ -1722,7 +1724,153 @@ swap_in_heat_decay=(0.5, 1.0), swap_in_heat_fault_rate=(0.25, 0.5), free_kb=1_00
   合法但不换入（只衰减），扫热度轴却不带访问事件得到的会是全 0 换入网格；
 - `CostBenefitRow` 的轴快照字段只覆盖 `swap_in_heat_decay / swap_in_heat_fault_rate`，`some_threshold / swap_cost_some_per_mb` 仍不在行快照里；
 - `swap_in_heat_peak` 只作行字段 / 查询指标，未加入 `COST_METRICS` 与默认 `pareto` 指标集；`score` 在收益-代价共线时退化（见走查 Z）；
-- 仍未接 `memcg.py` 的组内换入（7.13 同款固定预算，knowledge/04 4.6）；所有数值仍是教学模型确定性回放，不是真机标定。
+- 仍未接 `memcg.py` 的组内换入（7.13 同款固定预算，knowledge/04 4.6）；所有数值仍是教学模型确定性回放，不是真机标定；
+- 换出压缩耗时与换入解压耗时仍是线性系数（7.9 / 7.10 / 7.13），没有按进程可压缩性区分、也没有按代价选换出对象——
+  已由第 7.19 节（`zram_compress.py` + `SimProcess.compressibility` + `SimConfig.zram_compress`）补上。
+
+### 7.19 zram 非线性压缩 / 解压耗时 + 按进程可压缩性选换出对象（走查 AB / AC）
+
+7.9 / 7.10 的换出代价（`SwapCostConfig.compress_ms_per_mb` / `swap_cost_some_per_mb`）与 7.13 / 7.17 的换入解压耗时
+（`SwapInConfig.decompress_ms_per_mb`）都是**线性系数**：对每 MB 原始页一视同仁；`_swap_out` 也只用全局
+`SimConfig.compress_ratio` 折算压缩后占用、按 `(-oom_score_adj, pid)` 顺序挑换出对象。真实 zram（lz4 / lz4hc / zstd）
+里不同进程的页可压缩性差别很大：高熵数据（已压缩的图片 / 视频 / 加密数据）要完整跑一遍压缩算法才会被判为**不可压缩**，
+耗时更高（`incompressible_ms_per_mb`），然后按原样 1:1 存进 zram——**CPU 花了，内存没省**；换入时不可压缩页只是原样拷贝
+（`copy_ms_per_mb`，远低于解压）。本节把「可压缩页比例 c（`SimProcess.compressibility`）→ 有效压缩比 / 压缩耗时 /
+解压耗时 / 每净释放 kB 代价」建成 `zram_compress.py`，并给 `_swap_out` 加一种按代价排序的候选顺序（`order="cost"`），
+用走查 AB / AC 锁定口径：
+
+| 对象 | 口径 |
+| --- | --- |
+| `ZramCompressConfig`（frozen） | `compress_ms_per_mb=0.0`（可压缩页每 MB 原始页压缩耗时 ms）、`incompressible_ms_per_mb=0.0`（不可压缩页**尝试压缩**的每 MB 耗时，通常高于可压缩页）、`decompress_ms_per_mb=0.0`（可压缩页换入解压 ms/MB）、`copy_ms_per_mb=0.0`（不可压缩页换入拷贝 ms/MB）、`order="adj"`（`ORDER_ADJ="adj"` / `ORDER_COST="cost"` / `ORDERS=("adj", "cost")`）；默认全 0 = 不计耗时、顺序与旧版一致 |
+| 校验 | `validate_zram_compress_config`：`order` 不在 `ORDERS` → `ValueError("order 必须是 'adj' 或 'cost' 之一")`；四系数用 `not (x >= 0.0)` 拦负数与 NaN → `"<name> 不能为负"`；`validate_compressibility(c)`：`not (c > 0.0 and c <= 1.0)` → `"compressibility 必须在 (0, 1] 内"`（同时拦 0、负数、>1、NaN） |
+| `effective_ratio(R, c)` | `R / (R − c·(R − 1))`：换出 x kB 压缩后占 `c·x/R + (1−c)·x` → 等效压缩比从 R（c = 1）单调降到 1（c → 0，不省内存）。`R=3.0` 时 c = 1.0 / 0.75 / 0.5 → **3.0 / 2.0 / 1.5**（全为精确二进制值，避免 `ceil` 边界误差）；不 round。c = 1.0 时恰好等于 `R`（`_ratio_for` 退化为全局 `compress_ratio`） |
+| `compress_ms(kb, c)` | `round((c·kb·b + (1−c)·kb·h) / 1024, 3)`（b = `compress_ms_per_mb`、h = `incompressible_ms_per_mb`）；`kb <= 0` 或 b = h = 0 → 0.0。b=5.12 / h=10.24 时 `compress_ms(300, c)`：c=1.0 → **1.5**、0.75 → **1.875**、0.5 → **2.25**（不可压缩页越贵越快涨） |
+| `decompress_ms(kb, c)` | `round((c·kb·d + (1−c)·kb·k) / 1024, 3)`（d = `decompress_ms_per_mb`、k = `copy_ms_per_mb`）；`kb <= 0` 或 d = k = 0 → 0.0。d=5.12 / k=0.512 时 `decompress_ms(200, c)`：1.0 → **1.0**、0.75 → **0.775**、0.5 → **0.55** |
+| `cost_per_freed_kb(R, c)` | `round((c·b + (1−c)·h) / (1024·c·(1 − 1/R)), 6)` = `(b + ((1−c)/c)·h) / (1024·(1 − 1/R))`：每**净释放** 1 kB 的压缩代价（连续近似，不含 `int()` 截断），关于 c 的**双曲非线性**。b=5.12 / h=10.24 / R=3.0：c=1.0 → **0.0075**、0.75 → **0.0125**、0.5 → **0.0225**（1 : 1.667 : 3——c 减半不是 ×2 而是 `(b + h) / b = 3` 倍；c=0.25 → **0.0525** = 7 倍）；b = h = 0 → 0.0（全同价，排序回退 adj） |
+| `SimProcess.compressibility` | frozen 之后的普通 dataclass 字段，末尾 `c: float = 1.0`（默认全部可压缩）；仅 `SimConfig.zram_compress` 非 None 时改变账本；`c != 1.0` 但未设 `zram_compress` → `MemorySimulator` 构造时 `ValueError("compressibility != 1.0 需要同时设置 SimConfig.zram_compress（ZramCompressConfig）")`（先校验范围，非法 c 报 `(0, 1]` 错） |
+| `SimConfig.zram_compress` | 末尾 `zram_compress: ZramCompressConfig \| None = None`；`_validate_config` 末尾调 `validate_zram_compress_config`；`MemorySimulator.zram_compress = ZramCompressModel(config.zram_compress)` 或 None；**不新增 what-if 轴**（`lmkd_whatif.SIM_FIELDS` 由 `isinstance(f.default, (int, float))` 推导，None 默认值自动被排除） |
+| 账本（按进程 ratio） | `_ratio_for(p)`：未设 `zram_compress` 返回 `compress_ratio`，否则 `effective_ratio(compress_ratio, p.compressibility)`；`_swap_out` 的 `x_need = ceil(need × ratio / (ratio − 1.0))`、`orig_capacity = int(zram_free × ratio)`、`cost = int(x / ratio)` 全部换成该进程的 `ratio`；`_apply_swap_in` / `_swap_in` / `_swap_in_by_heat` 的 `orig_backed = min(swapped_kb, ceil(zram_kb × ratio))` 与 `c = min(zram_kb, int(x / ratio))` 同理 |
+| 换出候选排序 | `order="adj"`（默认）：`(-oom_score_adj, pid)`，与旧版一致；`order="cost"`：`(cost_per_freed_kb(R, c), -oom_score_adj, pid)`——每净释放 kB 越便宜越先换；所有进程 c 相同或系数全 0 → 代价相同 → 回退 `(-adj, pid)`（与 "adj" 逐字段等价） |
+| 耗时记账 | `_swap_out` 返回 `(swapped_kb, round(Σ compress_ms(x, c), 3))`；`_swap_in` / `_swap_in_by_heat` 返回 `(swap_in_kb, round(Σ decompress_ms(x, c), 3))`（`_apply_swap_in` 签名不变）；`StepResult` 末尾 +`zram_compress_ms`（本步换出压缩，含反压换出：常规 + 反压两段各自 round 后相加再 round）/`zram_decompress_ms`（本步换入解压 + 拷贝）；`summary()` 末尾 +`zram_compress_ms / zram_decompress_ms`（对步结果求和 round 3）；未设 `zram_compress` 恒 0.0；**不混入** 既有 `swap_compress_ms / backpressure_compress_ms / swap_in_ms`（两套耗时口径分开记账、互不覆盖） |
+
+**系数基准（`ZramCompressModel` 纯折算，`tests/test_zram_compress.py`）**
+
+`R=3.0`、b=5.12、h=10.24、d=5.12、k=0.512：
+
+| c | `effective_ratio(3.0, c)` | `compress_ms(300, c)` | `decompress_ms(200, c)` | `cost_per_freed_kb(3.0, c)` | 相对 c=1 的每净释放 kB 代价 |
+| --- | --- | --- | --- | --- | --- |
+| 1.0 | 3.0 | 1.5 | 1.0 | 0.0075 | ×1 |
+| 0.75 | 2.0 | 1.875 | 0.775 | 0.0125 | ×1.667 |
+| 0.5 | 1.5 | 2.25 | 0.55 | 0.0225 | ×3 |
+| 0.25 | 1.2 | — | — | 0.0525 | ×7 |
+
+`kb <= 0` 与系数全 0 时 `compress_ms / decompress_ms / cost_per_freed_kb` 都返回 0.0；
+`effective_ratio(3.0, 1e-9) < 1.001`（c → 0 趋于 1）；`compress_ms(300, c)` 随 c 减小而增大（不可压缩页按更贵的 h 计费）。
+
+**走查 AB：单进程 c=0.5 的换出 → 换入 → 再换出（`test_walkthrough_ab_incompressible_half`）**
+
+底配置：`mem_total_kb=20_000`、`low=500`、`min=300`、`zram_limit_kb=2_000`、`compress_ratio=3.0`、`kill_timeout_ms=1_000`、
+`reclaim_adj_threshold=900`、`psi=None`、`swap_total_kb=0`；
+`zram_compress=ZramCompressConfig(5.12, 10.24, 5.12, 0.512, order="adj")`；
+`swap_in=SwapInConfig(page_kb=4, fault_kb_per_step=100, decompress_ms_per_mb=0.0, cost_some_per_mb=0.0)`；
+进程 `com.example.mid`（pid 100、adj 900、anon 900、cached、`compressibility=0.5`）、`free_kb=400`；两步 `(0, 0)` / `(1_000, 0)`：
+
+| 步 | 过程 | 步末关键数字 |
+| --- | --- | --- |
+| 1 | free 400 < low 500 → kswapd；r = 1.5，need = 100 → `x_need = ceil(100×1.5/0.5) = 300`，`orig_capacity = int(2 000×1.5)`，x = 300；`cost = int(300/1.5) = 200`；compress = 300 × 0.0075 = **2.25** | `swapped_kb=300`、`zram_used_kb=200`、`free_kb=500`、`zram_compress_ms=2.25`、`zram_decompress_ms=0.0`；anon 600 / swapped 300 / zram 200 |
+| 2 | 先换入 100：`orig_backed = min(300, ceil(200×1.5)) = 300`，x = 100 < 300 → `c = int(100/1.5) = 66` → free 500 − 34 = **466**、decompress = 100 × 0.00275 = **0.275**（pages +25）；再 kswapd：need = 34 → `x_need = ceil(34×1.5/0.5) = 102` → `cost = int(102/1.5) = 68` → free = 466 + 34 = 500、compress = 102 × 0.0075 = **0.765** | `swap_in_kb=100`、`swap_in_pages=25`、`zram_decompress_ms=0.275`、`swapped_kb=102`、`zram_used_kb=202`、`free_kb=500`、`zram_compress_ms=0.765`；anon 598 / swapped 302 / zram 202 |
+
+汇总：`swapped_kb=402`、`zram_used_kb=202`、`zram_peak_kb=202`、`min_free_kb=500`（**取各步步末 free 的最小值**——
+换入瞬时压低的 466 在步中被随后的 kswapd 补回，不进入 `min_free_kb`，要观察它只能看步内中间量 / `free_kb` 的换入净消耗）、
+`kswapd_steps=2`、`ok_steps=0`、`kills=0`、`swap_in_kb=100`、`swap_in_pages=25`、`swap_in_ms=0.0`、`swap_in_steps=1`、
+`zram_compress_ms=3.015`（= 2.25 + 0.765）、`zram_decompress_ms=0.275`。
+
+**对照 c=1.0（`test_walkthrough_ab_fully_compressible_baseline`，其余配置相同）**：步 1 r = 3.0、`x_need = ceil(100×3/2) = 150`、
+`cost = 50` → free 500、zram 50、compress = 150 × 0.005 = **0.75**；步 2 换入 100（`c = int(100/3) = 33`）→ free **433**、
+decompress = 100 × 0.005 = **0.5**，再换出 `x_need = ceil(67×3/2) = ceil(100.5) = 101`、`cost = int(101/3) = 33` → free **501**、
+compress = 101 × 0.005 = **0.505**；汇总 `swapped_kb=251`、`zram_used_kb=50`、`zram_peak_kb=50`、`min_free_kb=500`、
+`zram_compress_ms=1.255`（0.75 + 0.505）、`zram_decompress_ms=0.5`、`swap_in_kb=100`、`swap_in_pages=25`、`kills=0`。
+结论（`test_c_half_costs_three_times_per_freed_kb`）：c 从 1.0 减到 0.5，每净释放 kB 的压缩代价 0.0075 → 0.0225 ms/kB（**×3**，不是 ×2），
+同一个 2 步场景压缩耗时 1.255 → 3.015 ms、换出原始页 251 → 402、zram 终态 50 → 202、换入瞬时把 free 打到 433 → 466
+——**不可压缩页是双重惩罚：换出更多原始页才够同一份净释放，还按更贵的 h 计费**。
+
+**走查 AC：按代价选换出对象（`test_walkthrough_ac_adj_vs_cost`）**
+
+底配置：`mem_total_kb=20_000`、`low=500`、`min=300`、`zram_limit_kb=2_000`、`compress_ratio=3.0`、`kill_timeout_ms=1_000`、
+`reclaim_adj_threshold=900`、`psi=None`、`free_kb=400`、无 `swap_in`；`zram_compress=ZramCompressConfig(5.12, 10.24, 5.12, 0.512, order=?)`；
+进程 `com.example.costly`（pid 100、adj 950、anon 600、`c=0.5`）与 `com.example.cheap`（pid 101、adj 900、anon 600、`c=1.0`）；
+一步 `step(0, 0)`：
+
+| order | 谁先换 | 步末 `swapped_kb` / `zram_used_kb` / `zram_compress_ms` | 进程终态 |
+| --- | --- | --- | --- |
+| `"adj"` | costly（adj 950）：x = 300、cost = 200、compress 2.25 | **300 / 200 / 2.25** | costly anon 300 / swapped 300；cheap 未动 anon 600 |
+| `"cost"` | cheap（代价 0.0075 < 0.0225，尽管 adj 低 50）：r = 3.0、x = 150、cost = 50、compress 0.75 | **150 / 50 / 0.75** | cheap anon 450 / swapped 150；costly 未动 anon 600 |
+
+两者都 `free_kb=500`、`min_free_kb=500`、`kills=0`：`"cost"` 少换出 150 kB 原始页、少占 150 kB zram、压缩耗时是 `"adj"` 的 1/3；
+代价是**保住了便宜的进程、先动了 adj 更低的进程**——调参时必须把 `order` 放进「按 adj 保活」与「按代价省 CPU / zram」的权衡里看。
+
+**走查 AC 变体：第一个候选 anon 不够（`test_walkthrough_ac_variant_first_candidate_insufficient`）**：costly 的 anon 只有 100：
+- `"adj"`：costly x = min(100, 300, 3 000) = 100 → `cost = int(100/1.5) = 66` → free 434、compress = 100 × 0.0075 = 0.75；
+  继续由 cheap 补 need = 66 → `x_need = ceil(66×3/2) = 99` → `cost = 33` → free 500、compress += 99 × 0.005 = 0.495 → **1.245**；
+  步末 `swapped_kb=199`、`zram_used_kb=99`（costly 0/100/66，cheap 501/99/33）。
+- `"cost"`：cheap 先 x = 150 → cost = 50 → free 500、compress **0.75**、`swapped_kb=150`、`zram_used_kb=50`；costly 完全不动（anon 100）。
+
+**容量边界（`test_capacity_boundary_zram_limit_caps_swap_out`）**：`zram_limit_kb=100`、单进程 c=0.5、anon 900、free 400：
+`orig_capacity = int(100 × 1.5) = 150` → x = min(900, 300, 150) = 150 → `cost = int(150/1.5) = 100` → free = 400 + 50 = **450**
+（zram 打满，没补到 low 500 且候选耗尽）、`zram_used_kb=100`、`zram_peak_kb=100`、compress = 150 × 0.0075 = **1.125**。
+**可压缩性差 → 同一份 zram 容量能装下的原始页更少**（c=0.5 只有 `100×1.5 = 150` kB，c=1.0 是 300 kB），容量瓶颈更早出现。
+
+**排序回退（`test_cost_order_falls_back_to_adj_on_tie_and_zero_coefficients`）**：
+两进程 compressibility 相同（都 0.5）→ 代价相同 → `order="cost"` 按 `(-adj, pid)` 仍先换 adj 950 的进程：
+步结果与 `summary()` 与 `order="adj"` 逐字段相等（`swapped_kb=300`、`compress 2.25`）；系数全 0（`ZramCompressConfig(order="cost")`）→
+`cost_per_freed_kb` 恒 0.0 → 仍回退 adj 顺序先换 costly（x=300、cost=200、`zram_compress_ms=0.0`、`zram_decompress_ms=0.0`）。
+
+**热度模式换入也计 `zram_decompress_ms`（`test_heat_mode_swap_in_accumulates_zram_decompress_ms`）**：
+`swap_in=SwapInConfig(page_kb=4, fault_kb_per_step=0, ...)` + `swap_in_heat=SwapInHeatConfig(decay=0.5, fault_rate=0.4)` + 走查 AB 的 c=0.5 进程与 `zram_compress`：
+步 1 `step(0, 0, accesses=[(100, 600)])`：`swapped_kb` 还是 0 → density 0 → heat 0，无 zram 页可换入；kswapd 换出同走查 AB（swapped 300、compress 2.25）。
+步 2 `step(0, 1_000, accesses=[(100, 300)])`：density = 300/300 = 1.0 → heat 1.0；`orig_backed = 300`；
+`x = min(300, 300, floor(300×0.4×1.0)) = 120` → `c = int(120/1.5) = 80` → free 500 − 40 = **460**、
+decompress = (60 × 5.12 + 60 × 0.512) / 1024 = **0.33**（pages 30）；随后 kswapd need = 40 → x = 120 → cost = 80 → free 500、
+compress = (60 × 5.12 + 60 × 10.24) / 1024 = **0.9**；汇总 `swapped_kb=420`、`swap_in_kb=120`、`swap_in_pages=30`、
+`zram_compress_ms=3.15`、`zram_decompress_ms=0.33`、`zram_used_kb=200`、`min_free_kb=500`、`swap_in_heat_peak=1.0`、`kills=0`。
+——`_swap_in_by_heat` 与固定预算 `_swap_in` 一样按进程 `_ratio_for(p)` 取 `orig_backed`、累计 `decompress_ms(x, c)`。
+
+**回归（`test_regression_full_compressibility_adj_matches_legacy_ledger` / `test_no_zram_compress_config_keeps_summary_zero_times`）**：
+`zram_compress` + 进程 c=1.0 + `order="adj"` 与不设 `zram_compress` 的旧 sim 走同一 2 步序列，`StepResult` 与 `summary()` 除新增的
+`zram_compress_ms / zram_decompress_ms` 外**逐字段相等**（新 sim 只是多记了耗时：`zram_compress_ms=1.255`、`zram_decompress_ms=0.5`）；
+不设 `zram_compress` 时新耗时字段恒 0.0（`swapped_kb=150 / zram_used_kb=50 / free_kb=500` 不变）。校验：
+`MemorySimulator` 拒绝负数系数（`compress_ms_per_mb 不能为负`）与非法 order（`order 必须是 'adj' 或 'cost' 之一`）；
+未设 `zram_compress` 但 c=0.5 → `compressibility != 1.0 需要同时设置 SimConfig.zram_compress（ZramCompressConfig）`；
+设了 `zram_compress` 但 c ∈ {0.0, 1.5, NaN} → `compressibility 必须在 (0, 1] 内`；`ZramCompressModel(ZramCompressConfig(order="lru"))` 同样报 order 错。
+
+**性能基准（新增 `benchmarks/bench_zram_compress.py`，由 GitHub Actions 运行并断言预算）**：
+
+- `bench_zram_compress_model`（预算 `ZRAM_COMPRESS_MODEL_BUDGET_MS = 2000.0`）：2000 轮 × 64 进程纯折算，c = `(1.0, 0.75, 0.5)[i % 3]`，
+  每进程 `effective_ratio(3.0,c) + compress_ms(300,c) + decompress_ms(200,c) + cost_per_freed_kb(3.0,c)`：
+  c=1.0 → 3.0 + 1.5 + 1.0 + 0.0075 = **5.5075**（22 个）、c=0.75 → 2.0 + 1.875 + 0.775 + 0.0125 = **4.6625**（21 个）、
+  c=0.5 → 1.5 + 2.25 + 0.55 + 0.0225 = **4.3225**（21 个）→ 每轮 `round(total, 6) == 309.85`（`22×5.5075 + 21×4.6625 + 21×4.3225`）、
+  2000 轮累计 `619 700`（`abs(acc − 309.85×2000) < 1e-3`）；
+- `bench_zram_compress_sim`（预算 `ZRAM_COMPRESS_SIM_BUDGET_MS = 2500.0`）：200 轮 × 走查 AB 2 步（单进程 c=0.5 + `swap_in` 固定预算 100），
+  逐步断言步 1（300 / 200 / 500 / 2.25 / 0.0）与步 2（换入 100、pages 25、decompress 0.275、换出 102、zram 202、free 500、compress 0.765）及
+  汇总 `swapped_kb=402 / zram_used_kb=202 / zram_peak_kb=202 / zram_compress_ms=3.015 / zram_decompress_ms=0.275 /
+  swap_in_kb=100 / swap_in_pages=25 / min_free_kb=500 / kswapd_steps=2 / kills=0`，累计换出 `402 × 200`；
+- `bench_zram_cost_order_sim`（预算 `ZRAM_COST_ORDER_SIM_BUDGET_MS = 2000.0`）：200 轮 × 走查 AC（`order="adj"` 与 `"cost"` 各一次单步回放），
+  逐轮断言 adj `swapped_kb=300 / zram_used_kb=200 / zram_compress_ms=2.25 / min_free_kb=500 / kills=0`、cost `swapped_kb=150 /
+  zram_used_kb=50 / zram_compress_ms=0.75 / min_free_kb=500 / kills=0`，累计换出 `300×200` vs `150×200`、zram `200×200` vs `50×200`、
+  压缩耗时 `2.25×200 = 450` vs `0.75×200 = 150`；实测耗时见 `tests-reports/` 当轮报告；
+- 测试：新增 `code/python/tests/test_zram_compress.py` 18 例（常量 / 纯折算 4 例 / 校验 3 例 / 走查 AB 3 例 / 走查 AC 3 例 /
+  容量边界 1 例 / 排序回退 1 例 / 热度模式换入 1 例 / 回归 2 例）；`ci.yml` 微基准清单追加 `benchmarks/bench_zram_compress.py`（18 → 19 个脚本）。
+
+**边界与教学简化（本节）**：
+- 可压缩性是**进程级单标量** c（不是 per-page 分布 / 也不是随时间变化的熵），有效压缩比用线性混合
+  `c·x/R + (1−c)·x` 推得，忽略了页粒度对齐与 zram 的同一性（identical pages）去重；
+- 压缩 / 解压耗时仍是**线性于处理 kB** 的系数（只是按 c 混合两档 b / d，不可压缩页另按 h / k）——
+  「非线性」体现在压缩比 `r_eff(c)` 与每净释放 kB 代价 `cost_per_freed_kb(c)` 的双曲关系上，不是逐算法的实测曲线；
+- `order="cost"` 的排序键是**连续近似** `(c·b + (1−c)·h) / (1024·c·(1−1/R))`，不是该进程第一步实际 `x` 的精确代价
+  （`x` 还取决于 `need` 与候选顺序）；同价回退 `(-adj, pid)`，没有按优先级加权、也没有「换出耗尽后重排」；
+- `zram_compress` 暂未接入 `lmkd_whatif` / `cost_benefit` 轴（`SIM_FIELDS` 自动排除 None 外嵌套配置），
+  some 抬升（压缩 CPU 对 PSI 的反馈）也未由本模型产生——`SwapCostConfig` 的线性口径保持独立、互不覆盖；
+- 不可压缩页仍是「尝试压缩后原样存 zram」的简化（没有 zram 写回 swap 文件、也没有拒绝换出）；真机标定待补。
 
 ## 8. 与真实内核 / LMKD 的差距
 
@@ -1739,7 +1887,7 @@ swap_in_heat_decay=(0.5, 1.0), swap_in_heat_fault_rate=(0.25, 0.5), free_kb=1_00
    `run_cost_benefit_scan` 的 4 个可选轴（`swap_in_page_kb / swap_in_fault_kb_per_step /
    swap_in_decompress_ms_per_mb / swap_in_cost_some_per_mb`）、第 7.17 节进一步把固定预算换成按访问热度的
    事件驱动换入率（`SimConfig.swap_in_heat` + `step(..., accesses=[(pid, kb)])`，漏桶热度 `decay` + 访问密度，
-   每进程换入 `min(orig_backed, accessed_kb, floor(orig_backed × fault_rate × heat))`，第 7.18 节再把访问事件流接入 what-if 与代价-收益预设：`reclaim_sim.run()` 支持 `(ts_ms, alloc_kb, accesses)` 三元组 steps，`lmkd_whatif` 新增 `swap_in_heat.decay / fault_rate` 轴、`cost_benefit` 新增 `swap_in_heat_decay / swap_in_heat_fault_rate` 可选轴与 `CostBenefitRow.swap_in_heat_peak / swap_in_heat_decay / swap_in_heat_fault_rate`，走查 Z / AA 可回放 4 点网格与 pareto / score 对账），zram 写回仍不计；
+   每进程换入 `min(orig_backed, accessed_kb, floor(orig_backed × fault_rate × heat))`，第 7.18 节再把访问事件流接入 what-if 与代价-收益预设：`reclaim_sim.run()` 支持 `(ts_ms, alloc_kb, accesses)` 三元组 steps，`lmkd_whatif` 新增 `swap_in_heat.decay / fault_rate` 轴、`cost_benefit` 新增 `swap_in_heat_decay / swap_in_heat_fault_rate` 可选轴与 `CostBenefitRow.swap_in_heat_peak / swap_in_heat_decay / swap_in_heat_fault_rate`，走查 Z / AA 可回放 4 点网格与 pareto / score 对账）；第 7.19 节再把线性压缩 / 解压耗时换成按进程可压缩性区分的非线性模型（`zram_compress.py` + `SimProcess.compressibility` + `SimConfig.zram_compress`：等效压缩比 `r_eff(c) = R / (R − c·(R − 1))`、换出压缩耗时 `zram_compress_ms`、换入解压 + 拷贝耗时 `zram_decompress_ms`、`order="cost"` 按每净释放 kB 压缩代价 `cost_per_freed_kb(c)` 选换出对象——走查 AB / AC），但仍是「可压缩 / 不可压缩」两档系数按进程级单标量 c 线性混合，不是 per-page 实测曲线；zram 写回仍不计；
    per-cgroup（每个 App 的 `memory.high` / `memory.max` / `memory.pressure`）已由独立模块 `memcg.py` 建模
    （knowledge/04 第 4.2 节：组内回收 + 组内 OOM + 按组 PSI，走查 M / N），但尚未与整机 `reclaim_sim` 联动；
    文件页被回收后的**工作集回读**（`workingset_refault`）已由第 7.6 节（`SimConfig.refault` + `refault.py`）建模，
@@ -1985,6 +2133,31 @@ swap_in_heat_decay=(0.5, 1.0), swap_in_heat_fault_rate=(0.25, 0.5), free_kb=1_00
     （kb 收益归一化 `1−a` 与 ms 代价归一化 `a` 互补，等权相加恒为 1——**评分的两个指标来自同一线性因子时权重失去分辨力**）。
     面试要点：**事件驱动的模型必须把事件流带进批量回放入口**；轴前缀隔离不同配置对象及其前提；`pareto` 要看收益侧必须显式
     `maximize`；`score` 要挑不是同一因子的收益-代价对。
+25. **zram 的「非线性压缩耗时」非线性在哪？为什么 c 从 1 减到 0.5，每净释放 kB 的压缩代价是 ×3 而不是 ×2？**
+    7.19 节把进程匿名页按可压缩比例 c（`SimProcess.compressibility`）分成两档：可压缩页按全局压缩比 R 压到 1/R、压缩耗时 b
+    （`compress_ms_per_mb`）；不可压缩页要完整跑一遍算法才被判定不可压缩（耗时 h = `incompressible_ms_per_mb` > b），之后按原样 1:1 存。
+    非线性体现在三处：① 有效压缩比 `r_eff = R / (R − c·(R − 1))` 从 R 降到 1（c → 0 不省内存；R=3.0、c=1/0.75/0.5 → 3.0/2.0/1.5）；
+    ② 要净释放同样多内存就得换出更多原始页 `x ≈ need·r_eff/(r_eff − 1)`（走查 AB：c=0.5 换出 300 kB 才净释放 100 kB，c=1.0 只要 150 kB）；
+    ③ 每净释放 kB 代价 `(c·b + (1−c)·h) / (1024·c·(1 − 1/R)) = (b + ((1−c)/c)·h) / (1024·(1 − 1/R))` 关于 c 是**双曲**的：
+    b=5.12 / h=10.24 / R=3.0 时 c=1.0 / 0.75 / 0.5 / 0.25 → 0.0075 / 0.0125 / 0.0225 / 0.0525 ms/kB（1 : 1.667 : 3 : 7）。
+    走查 AB 两步总压缩 1.255 → 3.015 ms、换出原始页 251 → 402、zram 终态 50 → 202、换入瞬时压低 free 433 → 466。
+    面试要点：**不可压缩页是双重惩罚（多换出 + 按更贵的 h 计费）**，估 zram 容量与压缩 CPU 要用「有效压缩比」而不是全局 `compress_ratio`。
+26. **`order="cost"` 为什么能省 CPU 和省 zram？什么时候它会和「按 adj 保活」冲突？**
+    走查 AC：costly（adj 950、c=0.5）与 cheap（adj 900、c=1.0）各 600 kB，free 400、need 100。`order="adj"` 先换 costly：
+    x=300、cost=200、compress 2.25 ms；`order="cost"` 按代价 0.0075 < 0.0225 先换 cheap（尽管 adj 低 50）：x=150、cost=50、compress 0.75 ms
+    ——少换出 150 kB、少占 150 kB zram、耗时 1/3，两者都 `free=500`、`kills=0`。变体（costly anon 只有 100）：adj 先换 costly 100
+    （cost 66、free 434、compress 0.75）再由 cheap 补 99（cost 33、compress 0.495）→ `swapped 199 / zram 99 / compress 1.245`；
+    cost 只换 cheap 150（0.75）、costly 不动。代价是把「adj 更低（更该保活）」的进程先换到 zram，它的下次访问要付解压 + 缺页代价——
+    `order` 是「保活优先级 vs 回收成本」的显式取舍；同价（c 相同或系数全 0）回退 `(-adj, pid)`，与 `order="adj"` 逐字段一致。
+    容量边界（`zram_limit_kb=100`、c=0.5）：`orig_capacity = int(100×1.5) = 150`、compress 1.125、free 450 补不满——
+    可压缩性差 → 同一份 zram 上限能装下的原始页更少。
+27. **为什么 `zram_compress` 要默认 None 且「不设就完全不变」？接入时怎么保证零回归？**
+    `SimConfig.zram_compress=None` 时 `MemorySimulator.zram_compress=None`，`_ratio_for(p)` 直接返回全局 `compress_ratio`、
+    `order="adj"` 排序不变、`StepResult.zram_compress_ms / zram_decompress_ms` 与 `summary()` 同名字段恒 0.0；进程 c 默认 1.0 且
+    `effective_ratio(R, 1.0) == R`，所以即使设了 `zram_compress` + c=1.0 + `order="adj"`，账本与旧 sim 除两个新耗时键外逐字段相等
+    （回归测试对 `StepResult` 与 `summary()` 逐字段比对）。反向保护：c != 1.0 但未设 `zram_compress` 构造时直接报错（避免「写了可压缩性
+    却悄悄退回全局 ratio」）；`lmkd_whatif.SIM_FIELDS` 用 `isinstance(f.default, (int, float))` 推导 → None 默认值自动不进 what-if 轴，
+    现有轴与网格结果零变化；`swap_compress_ms / swap_in_ms`（线性口径）与 `zram_*_ms`（非线性口径）分开记账、互不覆盖，同一场景可对照。
 
 ## 10. 自查清单
 
@@ -2056,3 +2229,12 @@ swap_in_heat_decay=(0.5, 1.0), swap_in_heat_fault_rate=(0.25, 0.5), free_kb=1_00
 - [ ] 能说清 `run_cost_benefit_scan` 的两个新热度轴（`swap_in_heat_decay / swap_in_heat_fault_rate`，`None` = 不扫、接在 `swap_in.cost_some_per_mb` 之后、空序列报 `不能为空`）、`CostBenefitRow` 新字段（`swap_in_heat_peak / swap_in_heat_decay / swap_in_heat_fault_rate`，未扫取 `base.swap_in_heat`、None 取默认 0.5 / 0.5）、`OPTIONAL_AXES` 9 项与 `find` 9 个可选关键字，以及走查 AA 未扫轴回退 `decay=0.75 / fault_rate=0.4` 时 `swap_in_kb=381` 的手算（步 1 换 240、步 3 heat 0.979167 换 141）（7.18 节）
 - [ ] 能手算走查 AA 的 4 行：`swap_in_kb [215, 412, 262, 450]`、`swap_in_ms [1.075, 2.06, 1.31, 2.25]`、`zram_used_kb [193, 94, 169, 75]`、`swap_in_heat_peak` 全 1.0、其余收益-代价指标全 0，默认 `pareto()` 去重 `[rows[0]]`、`pareto(("swap_in_kb", "swap_in_ms"), maximize=("swap_in_kb",))` 四行全前沿、`score` 最小化 `[0.0, 0.4, 1.676596, 2.0]`、最大化四点并列 1.0（7.18 节）
 - [ ] 能说清新增两项性能基准：`bench_whatif.bench_swap_in_heat_axis_grid`（300 轮 × 4 点 × 3 步，预算 1 500 ms）与 `bench_cost_benefit.bench_cost_benefit_swap_in_heat_axes`（300 轮 × 4 点 + 3 pareto + 2 score，预算 2 500 ms），每轮换入合计均断言 `1 339 kB`（7.18 节）
+- [ ] 能说清 `zram_compress.py` 的四个系数口径：`compress_ms_per_mb`（可压缩页压缩 b）、`incompressible_ms_per_mb`（不可压缩页尝试压缩 h）、`decompress_ms_per_mb`（可压缩页解压 d）、`copy_ms_per_mb`（不可压缩页拷贝 k），以及 `order ∈ {"adj", "cost"}` 与 `validate_compressibility` 的 `(0, 1]` 校验（7.19 节）
+- [ ] 能手算 `effective_ratio(3.0, c)` = 3.0 / 2.0 / 1.5（c=1.0 / 0.75 / 0.5）、`compress_ms(300, c)` = 1.5 / 1.875 / 2.25、`decompress_ms(200, c)` = 1.0 / 0.775 / 0.55、`cost_per_freed_kb(3.0, c)` = 0.0075 / 0.0125 / 0.0225（c=0.25 → 0.0525，双曲非线性：c 减半 ×3 而不是 ×2）（7.19 节）
+- [ ] 能手算走查 AB（c=0.5）：步 1 换出 300（r=1.5、cost=200、free=500、compress 2.25）；步 2 换入 100（c=66、free 瞬时 466、decompress 0.275）→ kswapd 再换出 102（cost=68、free=500、compress 0.765）；汇总 `swapped_kb=402 / zram_used_kb=202 / zram_compress_ms=3.015 / zram_decompress_ms=0.275 / swap_in_kb=100 / swap_in_pages=25 / min_free_kb=500`，并解释 `min_free_kb` 为什么是 500 而不是 466（取步末最小值）（7.19 节）
+- [ ] 能手算走查 AB 对照 c=1.0：`swapped_kb=251 / zram_used_kb=50 / zram_compress_ms=1.255 / zram_decompress_ms=0.5`（步 2 换入 c=33 → free 433 → `x_need=ceil(100.5)=101` → cost=33 → free 501），并说出 c 减半的每净释放 kB 代价 0.0075 → 0.0225（×3）（7.19 节）
+- [ ] 能手算走查 AC：`order="adj"` 先换 costly（x=300、cost=200、compress 2.25）vs `order="cost"` 先换 cheap（x=150、cost=50、compress 0.75），两者 `free=500 / kills=0`；变体 costly anon=100 时 adj `swapped=199 / zram=99 / compress 1.245` vs cost `150 / 50 / 0.75`（7.19 节）
+- [ ] 能说清容量边界（`zram_limit_kb=100`、c=0.5：`orig_capacity=int(100×1.5)=150`、compress 1.125、free 450 补不满）与排序回退（c 相同 / 系数全 0 → `(-adj, pid)`，与 `adj` 逐字段一致）（7.19 节）
+- [ ] 能说清热度模式换入（`_swap_in_by_heat`）同样计 `zram_decompress_ms`：走查步 2 访问 300/300 → heat 1.0 → `x=floor(300×0.4)=120`（c=80、free 460、decompress 0.33）→ 再换出 120（compress 0.9），汇总 `swap_in_kb=120 / zram_compress_ms=3.15 / zram_decompress_ms=0.33`（7.19 节）
+- [ ] 能说清回归口径：`zram_compress` + c=1.0 + `order="adj"` 与不设 `zram_compress` 的旧 sim 账本逐字段一致（仅多 `zram_*_ms`）；c != 1.0 未设 `zram_compress` 构造报错；`SIM_FIELDS` 自动排除 None 嵌套配置（无新 what-if 轴）（7.19 节）
+- [ ] 能说清新增性能基准 `bench_zram_compress.py` 的 3 项：`zram_compress_model`（2000 轮 × 64 进程、每轮合计 309.85、预算 2 000 ms）、`zram_compress_sim`（200 轮 × 走查 AB 2 步、每轮换出 402、预算 2 500 ms）、`zram_cost_order_sim`（200 轮 × 走查 AC adj/cost、累计 300×200 vs 150×200、预算 2 000 ms）（7.19 节）

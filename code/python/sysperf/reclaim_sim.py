@@ -76,6 +76,16 @@
   同 `_swap_in`）；热度模式下 `SwapInConfig.fault_kb_per_step` 被忽略，`swap_in` 仍必须设置（页大小、
   解压耗时与 some 代价系数来自 `SwapInConfig`）；`heat_by_pid` / `heat_peak` 记录每进程热度与峰值（kill 清掉被杀进程），
   `summary()` 另出 `swap_in_heat_mode / swap_in_heat_peak`。
+- 可选 zram 非线性压缩 / 解压耗时与按代价选换出对象（`SimConfig.zram_compress` 不为 None 时启用，见
+  knowledge/12 第 7.19 节）：`zram_compress.ZramCompressConfig`（`compress_ms_per_mb` /
+  `incompressible_ms_per_mb` / `decompress_ms_per_mb` / `copy_ms_per_mb` / `order="adj"|"cost"`）+
+  每进程可压缩页比例 `SimProcess.compressibility` c ∈ (0, 1]（默认 1.0；c != 1.0 但未设 `zram_compress`
+  在构造时报错）。设置后：`_swap_out` / `_apply_swap_in` / `_swap_in` / `_swap_in_by_heat` 改用进程自己的
+  等效压缩比 `r_eff = R / (R − c·(R − 1))`（c = 1 时等于全局 `compress_ratio`，向后兼容）；换出压缩耗时
+  （可压缩部分 `compress_ms_per_mb` + 不可压缩部分尝试压缩 `incompressible_ms_per_mb`）记
+  `StepResult.zram_compress_ms`（含反压换出），换入解压 + 拷贝耗时记 `StepResult.zram_decompress_ms`，
+  `summary()` 另出同名合计键；`order="cost"` 时换出候选按每净释放 kB 的压缩代价升序重排（同价
+  `(-adj, pid)`），`order="adj"` 保持旧顺序。`swap_cost` / `swap_in` 的线性耗时口径不变（分开记账）。
 
 模型假设（与现实的差距见 knowledge/12 第 8 节）：
 - 只模拟"内存分配导致空闲下降"这一条主线，不模拟释放、kswapd 异步延迟；zram 换入已由 `SimConfig.swap_in`
@@ -147,6 +157,13 @@ from .swapin_heat import (
     validate_swap_in_heat_config,
 )
 from .watermark import DIRECT_RECLAIM, KSWAPD, OK, reclaim_action
+from .zram_compress import (
+    ORDER_COST,
+    ZramCompressConfig,
+    ZramCompressModel,
+    validate_compressibility,
+    validate_zram_compress_config,
+)
 
 # 本模型里可被回收（文件页 / 换出匿名页 / 被杀）的进程状态
 RECLAIMABLE_STATES = (CACHED, FROZEN)
@@ -223,6 +240,12 @@ class SimConfig:
       再对每个有访问的 cached/frozen 进程换入 `min(orig_backed, accessed_kb, floor(orig_backed × fault_rate × heat))`
       kB；热度模式下 `swap_in.fault_kb_per_step` 被忽略（事件驱动换入率替代全局固定预算）。
       None（默认）= 不走热度模式，行为与旧版完全一致。
+    - zram_compress：`zram_compress.ZramCompressConfig`（`compress_ms_per_mb / incompressible_ms_per_mb /
+      decompress_ms_per_mb / copy_ms_per_mb / order`）；设置后启用**非线性压缩 / 解压耗时**（按
+      `SimProcess.compressibility` 区分可压缩与不可压缩页，等效压缩比 `r_eff = R / (R − c·(R − 1))`，
+      压缩耗时记 `zram_compress_ms`、换入解压 + 拷贝耗时记 `zram_decompress_ms`）与**按代价选换出对象**
+      （`order="cost"` 按每净释放 kB 的压缩代价升序排换出候选），见 knowledge/12 第 7.19 节。
+      None（默认）= 全局 `compress_ratio` + adj 排序 + 不计非线性耗时，行为与旧版完全一致。
     """
 
     mem_total_kb: int = 8 * 1024 * 1024
@@ -245,6 +268,7 @@ class SimConfig:
     swap_cost: SwapCostConfig | None = None
     swap_in: SwapInConfig | None = None
     swap_in_heat: SwapInHeatConfig | None = None
+    zram_compress: ZramCompressConfig | None = None
 
 
 @dataclass
@@ -261,6 +285,10 @@ class SimProcess:
     swapped_kb: int = 0  # 当前仍在 zram 中的原始匿名页 kB（换出累加、换入回退、被杀清零）
     zram_kb: int = 0     # 当前在 zram 中占用的压缩后 kB（换入释放、被杀清零）
     evicted_kb: int = 0  # 已被回收（丢弃）的 cached/frozen 文件页 kB，可被 workingset refault 回读
+    # 7.19：该进程匿名页里可压缩页的比例 c ∈ (0, 1]（默认 1.0 = 全部可压缩，与全局 compress_ratio 同口径）。
+    # 只有 SimConfig.zram_compress 非 None 时才会改变账本（有效压缩比 / 压缩耗时 / 按代价排序）；
+    # c != 1.0 但未设置 zram_compress 会在 MemorySimulator 构造时报错。
+    compressibility: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -311,6 +339,8 @@ class StepResult:
     swap_in_pages: int = 0  # 累计换入页数（/proc/vmstat pswpin 口径，按 SwapInConfig.page_kb 向上取整）
     swap_in_ms: float = 0.0  # 本步换入页的 zram 解压 CPU 耗时（按 decompress_ms_per_mb，默认 0.0）
     swap_in_cost_some: float = 0.0  # 本步因换入解压经 add_some 叠加到 some 的增量（按 cost_some_per_mb）
+    zram_compress_ms: float = 0.0  # 7.19：本步换出（含反压换出）的非线性压缩耗时 ms（round 3；未设 zram_compress 恒 0.0）
+    zram_decompress_ms: float = 0.0  # 7.19：本步换入（固定预算或热度事件）的解压 + 拷贝耗时 ms（round 3；未设 zram_compress 恒 0.0）
 
 
 def _validate_config(config: SimConfig) -> None:
@@ -371,6 +401,8 @@ def _validate_config(config: SimConfig) -> None:
                 "swap_in_heat 需要同时设置 SimConfig.swap_in（页大小、解压耗时与代价系数来自 SwapInConfig）"
             )
         validate_swap_in_heat_config(config.swap_in_heat)
+    if config.zram_compress is not None:
+        validate_zram_compress_config(config.zram_compress)
 
 
 class MemorySimulator:
@@ -426,7 +458,21 @@ class MemorySimulator:
         self.heat_peak = 0.0
         self.workingset_refault_pages = 0
         self.swap_in_pages = 0
+        # 7.19：非线性压缩 / 解压耗时与按代价排序模型（SimConfig.zram_compress 为 None 时不启用）
+        self.zram_compress: ZramCompressModel | None = (
+            ZramCompressModel(self.config.zram_compress)
+            if self.config.zram_compress is not None
+            else None
+        )
         self.processes: list[SimProcess] = list(processes)
+        for p in self.processes:
+            if p.compressibility != 1.0 and self.zram_compress is None:
+                validate_compressibility(p.compressibility)
+                raise ValueError(
+                    "compressibility != 1.0 需要同时设置 SimConfig.zram_compress（ZramCompressConfig）"
+                )
+            if self.zram_compress is not None:
+                validate_compressibility(p.compressibility)
         if free_kb is None:
             resident = sum(p.anon_kb + p.file_kb for p in self.processes if not p.killed)
             free_kb = self.config.mem_total_kb - resident
@@ -489,16 +535,42 @@ class MemorySimulator:
             need -= take
         return reclaimed
 
-    def _swap_out(self, target_kb: int) -> int:
-        """把 cached/frozen 进程的匿名页换出到 zram，返回换出的原始匿名页 kB 总量。"""
-        ratio = self.config.compress_ratio
+    def _ratio_for(self, p: SimProcess) -> float:
+        """该进程的有效压缩比（7.19）：未设 zram_compress 时等于全局 compress_ratio，否则按可压缩比例折算。"""
+        if self.zram_compress is None:
+            return self.config.compress_ratio
+        return self.zram_compress.effective_ratio(
+            self.config.compress_ratio, p.compressibility
+        )
+
+    def _swap_out(self, target_kb: int) -> tuple[int, float]:
+        """把 cached/frozen 进程的匿名页换出到 zram，返回 `(换出的原始匿名页 kB 总量, 非线性压缩耗时 ms)`。
+
+        - 7.19：等效压缩比按进程取（`_ratio_for(p)`，未设 `zram_compress` 或 c = 1.0 时等于全局
+          `compress_ratio`）；`zram_compress.order == "cost"` 时候选按每净释放 kB 的压缩代价升序
+          （同价按 `(-oom_score_adj, pid)`），否则沿用 `(-oom_score_adj, pid)`；
+        - 每换出一个进程的 `x` kB，若启用 `zram_compress` 则累加 `compress_ms(x, p.compressibility)`，
+          最后 round 3 返回（未启用恒 0.0）。
+        """
+        model = self.zram_compress
+        base_ratio = self.config.compress_ratio
         swapped = 0
+        compress_ms = 0.0
         candidates = [
             p
             for p in self.processes
             if not p.killed and p.state in RECLAIMABLE_STATES and p.anon_kb > 0
         ]
-        candidates.sort(key=lambda p: (-p.oom_score_adj, p.pid))
+        if model is not None and model.order == ORDER_COST:
+            candidates.sort(
+                key=lambda p: (
+                    model.cost_per_freed_kb(base_ratio, p.compressibility),
+                    -p.oom_score_adj,
+                    p.pid,
+                )
+            )
+        else:
+            candidates.sort(key=lambda p: (-p.oom_score_adj, p.pid))
         for p in candidates:
             need = target_kb - self.free_kb
             if need <= 0:
@@ -506,6 +578,7 @@ class MemorySimulator:
             zram_free_kb = self.config.zram_limit_kb - self.zram_used_kb
             if zram_free_kb <= 0:
                 break
+            ratio = self._ratio_for(p)
             # 换出 x kB 原始页净释放 x - floor(x/ratio)，按 x_need 估算刚好补足 need 的量
             x_need = math.ceil(need * ratio / (ratio - 1.0))
             orig_capacity = int(zram_free_kb * ratio)
@@ -523,7 +596,9 @@ class MemorySimulator:
                 self.zram_peak_kb = self.zram_used_kb
             self.free_kb += x - cost
             swapped += x
-        return swapped
+            if model is not None:
+                compress_ms += model.compress_ms(x, p.compressibility)
+        return swapped, round(compress_ms, 3)
 
     # ---------- LMKD 路径 ----------
     def _kill_allowed(self, ts_ms: int) -> bool:
@@ -614,8 +689,9 @@ class MemorySimulator:
 
         取完该进程仍在 zram 的页（`x >= orig_backed`）时 `c = zram_kb`（零头一起释放），否则
         `c = min(zram_kb, int(x / ratio))`（与 `_swap_out` 的 `int(x / ratio)` 截断对称）。
+        `ratio` 取该进程的有效压缩比（`_ratio_for(p)`，7.19；未设 zram_compress 时等于全局 compress_ratio）。
         """
-        ratio = self.config.compress_ratio
+        ratio = self._ratio_for(p)
         orig_backed = min(p.swapped_kb, math.ceil(p.zram_kb * ratio))
         if x >= orig_backed:
             c = p.zram_kb
@@ -627,23 +703,27 @@ class MemorySimulator:
         self.zram_used_kb -= c
         return c
 
-    def _swap_in(self, limit_kb: int) -> int:
-        """把最多 limit_kb 原始匿名页从 zram 换入回 cached/frozen 进程（swap-in fault），返回换入 kB。
+    def _swap_in(self, limit_kb: int) -> tuple[int, float]:
+        """把最多 limit_kb 原始匿名页从 zram 换入回 cached/frozen 进程（swap-in fault），返回 `(换入 kB, 解压耗时 ms)`。
 
         - 候选为 `zram_kb > 0`（仍在 zram 里有压缩块）的 cached/frozen 存活进程，按 oom_score_adj 降序、
           pid 升序取（与 `_swap_out` / `_refault_file` 同口径）；
-        - 每个进程当前在 zram 里的原始页估计 `orig_backed = min(swapped_kb, ceil(zram_kb × ratio))`；
+        - 每个进程当前在 zram 里的原始页估计 `orig_backed = min(swapped_kb, ceil(zram_kb × ratio))`，
+          ratio 取该进程的有效压缩比（`_ratio_for(p)`，7.19；未设 zram_compress 时等于全局 compress_ratio）；
           换入 `x = min(remaining, orig_backed)` 原始页：取完（`x >= orig_backed`）时释放它全部 `zram_kb`，
           否则释放 `c = min(zram_kb, int(x / ratio))`（与 `_swap_out` 的 `int(x / ratio)` 截断对称）；
         - 账本：`anon_kb += x`、`swapped_kb -= x`、`zram_kb -= c`、`zram_used_kb -= c`，
-          空闲净减 `x − c`（恢复 x kB 物理页、释放 c kB 压缩块），触底钳制为 0（缺口留给随后的水位判定）。
+          空闲净减 `x − c`（恢复 x kB 物理页、释放 c kB 压缩块），触底钳制为 0（缺口留给随后的水位判定）；
+        - 7.19：若启用 zram_compress，每进程换入 x kB 累加 `decompress_ms(x, p.compressibility)`
+          （解压 + 不可压缩页拷贝），round 3 返回；未启用恒 0.0。
         """
         if limit_kb <= 0:
-            return 0
-        ratio = self.config.compress_ratio
+            return 0, 0.0
+        model = self.zram_compress
         remaining = limit_kb
         total_orig = 0
         total_comp = 0
+        decompress_ms = 0.0
         candidates = [
             p
             for p in self.processes
@@ -653,6 +733,7 @@ class MemorySimulator:
         for p in candidates:
             if remaining <= 0:
                 break
+            ratio = self._ratio_for(p)
             orig_backed = min(p.swapped_kb, math.ceil(p.zram_kb * ratio))
             if orig_backed <= 0:
                 continue
@@ -661,9 +742,11 @@ class MemorySimulator:
             total_orig += x
             total_comp += c
             remaining -= x
+            if model is not None:
+                decompress_ms += model.decompress_ms(x, p.compressibility)
         if total_orig > 0:
             self.free_kb = max(0, self.free_kb - (total_orig - total_comp))
-        return total_orig
+        return total_orig, round(decompress_ms, 3)
 
     def _collect_accesses(self, accesses: Iterable[tuple[int, int]]) -> dict[int, int]:
         """把本步访问事件 `[(pid, kb), ...]` 合并成 `{pid: kb}`：同一 pid 多条累加，`kb <= 0` 忽略，负值报错。"""
@@ -675,19 +758,21 @@ class MemorySimulator:
                 events[pid] = events.get(pid, 0) + kb
         return events
 
-    def _swap_in_by_heat(self, events: dict[int, int]) -> int:
+    def _swap_in_by_heat(self, events: dict[int, int]) -> tuple[int, float]:
         """按访问热度的事件驱动换入（7.17）：先推进各存活进程热度，再对每个有访问的进程按换入率换回。
 
         - 热度更新对全部存活进程执行（无访问 / 非 cached·frozen / 无已换出页 → 密度 0，只按 decay 衰减）；
           事件里的未知 pid、被杀进程不参与（不会建热度、不会换入）；
         - 换入候选为 `zram_kb > 0` 且有访问事件的 cached/frozen 存活进程（按 `(-adj, pid)` 遍历保证确定性）；
         - 每进程 `x = fault_kb(heat, accessed_kb, orig_backed)`，账本回退复用 `_apply_swap_in`；
-        - 空闲净减 `Σ(x − c)`，触底钳制为 0；返回本步换入原始匿名页 kB 合计。
+          `orig_backed` 的 ratio 取该进程的有效压缩比（`_ratio_for(p)`，7.19）；
+        - 空闲净减 `Σ(x − c)`，触底钳制为 0；返回 `(本步换入原始匿名页 kB 合计, 解压耗时 ms)`，
+          7.19 启用 zram_compress 时解压耗时按 `decompress_ms(x, p.compressibility)` 累加后 round 3。
         """
         model = self.swap_in_heat
         if model is None:
-            return 0
-        ratio = self.config.compress_ratio
+            return 0, 0.0
+        zram_model = self.zram_compress
         # 1) 热度推进（对全部存活进程：没有访问就只衰减）
         for p in self.processes:
             if p.killed:
@@ -714,8 +799,9 @@ class MemorySimulator:
         candidates.sort(key=lambda p: (-p.oom_score_adj, p.pid))
         total_orig = 0
         total_comp = 0
+        decompress_ms = 0.0
         for p in candidates:
-            orig_backed = min(p.swapped_kb, math.ceil(p.zram_kb * ratio))
+            orig_backed = min(p.swapped_kb, math.ceil(p.zram_kb * self._ratio_for(p)))
             if orig_backed <= 0:
                 continue
             x = model.fault_kb(
@@ -726,9 +812,11 @@ class MemorySimulator:
             c = self._apply_swap_in(p, x)
             total_orig += x
             total_comp += c
+            if zram_model is not None:
+                decompress_ms += zram_model.decompress_ms(x, p.compressibility)
         if total_orig > 0:
             self.free_kb = max(0, self.free_kb - (total_orig - total_comp))
-        return total_orig
+        return total_orig, round(decompress_ms, 3)
 
     def _mem_available_kb(self) -> int:
         """教学近似 MemAvailable = 空闲 + cached/frozen 存活进程剩余文件页（不含 active、不含可换出匿名页）。"""
@@ -806,11 +894,13 @@ class MemorySimulator:
         # 解压换入回物理内存（压缩块释放、空闲净减 x − c），空闲下降会直接进入本步的水位判定（可能立刻再换出）。
         # 开了 swap_in_heat 时走事件驱动换入率（events 已合并）；否则走旧的固定预算 fault_kb_per_step。
         swap_in_kb = 0
+        # 7.19：本步换入的非线性解压 + 拷贝耗时 ms（未设 zram_compress 恒 0.0）
+        zram_decompress_ms = 0.0
         if cfg.swap_in is not None:
             if self.swap_in_heat is not None:
-                swap_in_kb = self._swap_in_by_heat(events)
+                swap_in_kb, zram_decompress_ms = self._swap_in_by_heat(events)
             elif cfg.swap_in.fault_kb_per_step > 0:
-                swap_in_kb = self._swap_in(cfg.swap_in.fault_kb_per_step)
+                swap_in_kb, zram_decompress_ms = self._swap_in(cfg.swap_in.fault_kb_per_step)
             if swap_in_kb > 0:
                 self.swap_in_pages += kb_to_pages(swap_in_kb, cfg.swap_in.page_kb)
 
@@ -818,10 +908,12 @@ class MemorySimulator:
 
         reclaimed_file_kb = 0
         swapped_kb = 0
+        # 7.19：本步换出的非线性压缩耗时 ms（含下方反压换出；未设 zram_compress 恒 0.0）
+        zram_compress_ms = 0.0
         if action != OK:
             # 无论 kswapd 还是 direct reclaim，都把空闲拉回到 low 水位
             reclaimed_file_kb = self._reclaim_file(cfg.low_watermark_kb)
-            swapped_kb = self._swap_out(cfg.low_watermark_kb)
+            swapped_kb, zram_compress_ms = self._swap_out(cfg.low_watermark_kb)
 
         # PSI 动态：每步按回收动作更新 some/full（两种模式共用）
         psi_some = 0.0
@@ -844,7 +936,8 @@ class MemorySimulator:
             if self.free_kb < bp_target:
                 backpressure = True
                 bp_file_kb = self._reclaim_file(bp_target)
-                bp_swapped_kb = self._swap_out(bp_target)
+                bp_swapped_kb, bp_zram_compress_ms = self._swap_out(bp_target)
+                zram_compress_ms = round(zram_compress_ms + bp_zram_compress_ms, 3)
                 reclaimed_file_kb += bp_file_kb
                 swapped_kb += bp_swapped_kb
 
@@ -1051,6 +1144,8 @@ class MemorySimulator:
             swap_in_pages=self.swap_in_pages,
             swap_in_ms=swap_in_ms,
             swap_in_cost_some=swap_in_cost_some_applied,
+            zram_compress_ms=zram_compress_ms,
+            zram_decompress_ms=zram_decompress_ms,
         )
         self.history.append(result)
         return result
@@ -1152,4 +1247,6 @@ class MemorySimulator:
             "swap_in_steps": sum(1 for r in results if r.swap_in_kb > 0),
             "swap_in_heat_mode": self.swap_in_heat is not None,
             "swap_in_heat_peak": round(self.heat_peak, 6),
+            "zram_compress_ms": round(sum(r.zram_compress_ms for r in results), 3),
+            "zram_decompress_ms": round(sum(r.zram_decompress_ms for r in results), 3),
         }
