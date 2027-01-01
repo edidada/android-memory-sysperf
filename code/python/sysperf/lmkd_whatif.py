@@ -14,7 +14,7 @@
   - `sim.<SimConfig 标量数值字段>`：`zram_limit_kb / compress_ratio / low_watermark_kb / min_watermark_kb / mem_total_kb / swap_total_kb / kill_timeout_ms / reclaim_adj_threshold / psi_kill_level / direct_reclaim_step_ms / refault_kb_per_step`（见 knowledge/12 7.11 节；嵌套配置 `lmkd / psi / psi_backpressure / refault / swap_cost / swap_in / swap_in_heat`、bool 与字符串字段不可作轴）；
   - `swap_in.<SwapInConfig 字段>`：zram 换入缺页模型 `page_kb / fault_kb_per_step / decompress_ms_per_mb / cost_some_per_mb`（见 knowledge/12 7.13、7.14 节）；
   - `swap_in_heat.<SwapInHeatConfig 字段>`：按访问热度的换入率模型 `decay / fault_rate`（见 knowledge/12 7.17、7.18 节；要扫 `swap_in_heat.*` 轴必须同时设置 `base.swap_in_heat` 与 `base.swap_in`，且 `steps` 用三元组 `(ts_ms, alloc_kb, accesses)` 带访问事件，否则热度模式没有访问可换入）；
-  - `zram_compress.<ZramCompressConfig 字段>`：zram 非线性压缩 / 解压耗时模型 `compress_ms_per_mb / incompressible_ms_per_mb / decompress_ms_per_mb / copy_ms_per_mb / order`（见 knowledge/12 7.19、7.20 节；`order ∈ {"adj", "cost"}`，要扫 `zram_compress.*` 轴必须设置 `base.zram_compress`，否则抛 `zram_compress.* 轴需要 base 配置已设置 zram_compress（ZramCompressConfig）`）。
+  - `zram_compress.<ZramCompressConfig 字段>`：zram 非线性压缩 / 解压耗时模型 `compress_ms_per_mb / incompressible_ms_per_mb / decompress_ms_per_mb / copy_ms_per_mb / order / some_per_compress_ms`（见 knowledge/12 7.19、7.20、7.21 节；`order ∈ {"adj", "cost"}`，`some_per_compress_ms` 是压缩 CPU 反馈到 some 的系数，要扫 `zram_compress.*` 轴必须设置 `base.zram_compress`，否则抛 `zram_compress.* 轴需要 base 配置已设置 zram_compress（ZramCompressConfig）`）。
 - `run_grid(base, processes_factory, steps, axes, *, free_kb=None, max_points=256)` 对每个组合：
   `make_config` → 新建 `MemorySimulator`（进程由 `processes_factory()` 每次重新构造）→ `run(steps)` →
   收集 `summary()` 与出现 kill 的步序号（`steps` 每步是 `(ts_ms, alloc_kb)` 二元组，或
@@ -31,7 +31,7 @@
 - 用 `swap_cost.*` 轴要求 `base.swap_cost` 已设置（`SwapCostConfig`，同样要求 `base.psi` 非 None）；
 - 用 `swap_in.*` 轴要求 `base.swap_in` 已设置（`SwapInConfig`；取值合法性与 `cost_some_per_mb > 0` 需要 `psi` 由 `MemorySimulator` 校验）；
 - 用 `swap_in_heat.*` 轴要求 `base.swap_in_heat` 已设置（`SwapInHeatConfig`；`swap_in_heat` 本身还要求 `base.swap_in` 非 None，由 `MemorySimulator` 校验）；
-- 用 `zram_compress.*` 轴要求 `base.zram_compress` 已设置（`ZramCompressConfig`；`order` 与四个系数的合法性由 `MemorySimulator` 构造时经 `validate_zram_compress_config` 校验）；
+- 用 `zram_compress.*` 轴要求 `base.zram_compress` 已设置（`ZramCompressConfig`；`order` 与五个系数的合法性由 `MemorySimulator` 构造时经 `validate_zram_compress_config` 校验；扫 `zram_compress.some_per_compress_ms > 0` 时还要求 `base.psi` 非 None，否则该组合报 `参数组合 {...} 非法: zram_compress.some_per_compress_ms > 0 需要同时启用 psi（...）`）；
 - `sim.*` 轴无前提条件（`SimConfig` 字段总有默认值），取值合法性由 `MemorySimulator` 构造时校验；
 - 某个组合本身非法（如 `lowmem_min_oom_score=150`、`some_threshold=150`）时，异常信息以
   `参数组合 {...} 非法:` 开头，保留原始 `ValueError` 说明作为 `__cause__`。
@@ -104,7 +104,7 @@ def normalize_axis(name: str) -> Tuple[str, str]:
     - `sim.<字段>` → `("sim", <字段>)`（`SimConfig` 的标量数值字段，如 `zram_limit_kb` / `compress_ratio` / `low_watermark_kb`）；
     - `swap_in.<字段>` → `("swap_in", <字段>)`（`SwapInConfig` 字段：`page_kb / fault_kb_per_step / decompress_ms_per_mb / cost_some_per_mb`）；
     - `swap_in_heat.<字段>` → `("swap_in_heat", <字段>)`（`SwapInHeatConfig` 字段：`decay / fault_rate`，见 knowledge/12 7.18 节）；
-    - `zram_compress.<字段>` → `("zram_compress", <字段>)`（`ZramCompressConfig` 字段：`compress_ms_per_mb / incompressible_ms_per_mb / decompress_ms_per_mb / copy_ms_per_mb / order`，见 knowledge/12 7.20 节）；
+    - `zram_compress.<字段>` → `("zram_compress", <字段>)`（`ZramCompressConfig` 字段：`compress_ms_per_mb / incompressible_ms_per_mb / decompress_ms_per_mb / copy_ms_per_mb / order / some_per_compress_ms`，见 knowledge/12 7.20、7.21 节）；
     - 其他写法 → `ValueError`。
     """
     if not isinstance(name, str) or not name:

@@ -1,7 +1,8 @@
 """`zram_compress.*` what-if 轴 + `cost_benefit` 的 zram 压缩轴 / 行指标自测（knowledge/12 第 7.20 节）。
 
 覆盖（全部手算，无外部依赖）：
-- `lmkd_whatif` 第八种轴写法 `zram_compress.<ZramCompressConfig 字段>`：`ZRAM_COMPRESS_FIELDS`（5 个字段）、
+- `lmkd_whatif` 第八种轴写法 `zram_compress.<ZramCompressConfig 字段>`：`ZRAM_COMPRESS_FIELDS`（6 个字段，
+  7.21 起含 `some_per_compress_ms`）、
   `normalize_axis` / `canonical_axis_name`，与 `swap_cost.compress_ms_per_mb` / `swap_in.decompress_ms_per_mb`
   等相似名字不冲突；未知字段报 `未知的 ZramCompressConfig 字段`，裸名字落进 `无法识别的轴名`；
 - `make_config` / `run_grid` 要求 `base.zram_compress` 非 None（`zram_compress.* 轴需要 base 配置已设置
@@ -141,6 +142,8 @@ def test_zram_compress_fields_and_normalize_axis():
             "decompress_ms_per_mb",
             "copy_ms_per_mb",
             "order",
+            # 7.21：压缩 CPU 反馈到 some 的系数
+            "some_per_compress_ms",
         }
     )
     assert ZRAM_COMPRESS_FIELDS == frozenset(f.name for f in fields(ZramCompressConfig))
@@ -150,6 +153,7 @@ def test_zram_compress_fields_and_normalize_axis():
         "decompress_ms_per_mb",
         "copy_ms_per_mb",
         "order",
+        "some_per_compress_ms",
     ):
         assert normalize_axis(f"zram_compress.{field}") == ("zram_compress", field)
         assert canonical_axis_name(f"zram_compress.{field}") == f"zram_compress.{field}"

@@ -31,6 +31,13 @@
   - `"cost"`：按 `cost_per_freed_kb(R, c)` 升序（越便宜越先换出，优先换「便宜地腾出内存」的
     进程），同价按 `(-oom_score_adj, pid)` 保证确定性；所有进程 compressibility 相同时
     与 `"adj"` 等价（回退）。
+- 压缩 CPU 对 PSI 的反馈（7.21 节，`ZramCompressConfig.some_per_compress_ms`，默认 0.0 = 不计）：
+  `cost_some(compress_ms) = round(compress_ms × 系数, 3)`——把本步已经算出的非线性压缩耗时
+  （含反压换出，按进程可压缩性 c 折算）折成 some avg10 增量（百分点），由 `reclaim_sim` 经
+  `PsiDynamics.add_some` 叠加并刷新峰值（进 `StepResult.zram_compress_cost_some` 与
+  `summary()["zram_compress_cost_some"]`）。因为 `compress_ms` 本身关于 c 非线性（c 减半 ×2.4），
+  所以同样是「换出 300 kB」，不可压缩页多的进程把 some 抬得更高——这就是「压缩 CPU 也是压力源」；
+  系数 > 0 时必须同时启用 `SimConfig.psi`，否则 `MemorySimulator` 构造时报 ValueError。
 
 接入方式见 `reclaim_sim.SimConfig.zram_compress`：设置后 `_swap_out` / `_swap_in` /
 `_swap_in_by_heat` 按进程的有效压缩比记账，并把压缩耗时记到 `StepResult.zram_compress_ms`、
@@ -46,12 +53,13 @@ ORDER_ADJ = "adj"  # 沿用 (-oom_score_adj, pid)
 ORDER_COST = "cost"  # 按每净释放 kB 的压缩代价升序（同价 (-oom_score_adj, pid)）
 ORDERS = (ORDER_ADJ, ORDER_COST)
 
-# 耗时 / 代价系数名字（校验循环用）
+# 耗时 / 代价系数名字（校验循环用；7.21 起末尾追加 some_per_compress_ms）
 _COST_FIELDS = (
     "compress_ms_per_mb",
     "incompressible_ms_per_mb",
     "decompress_ms_per_mb",
     "copy_ms_per_mb",
+    "some_per_compress_ms",
 )
 
 
@@ -65,7 +73,10 @@ class ZramCompressConfig:
     - decompress_ms_per_mb：可压缩页换入时每 MB 原始页的解压耗时（ms）；
     - copy_ms_per_mb：不可压缩页换入时每 MB 原始页的拷贝耗时（ms，通常远低于解压）；
     - order：换出候选排序，`"adj"`（默认，`(-adj, pid)`）或 `"cost"`（按每净释放 kB 的
-      压缩代价升序，同价 `(-adj, pid)`）。
+      压缩代价升序，同价 `(-adj, pid)`）；
+    - some_per_compress_ms：压缩 CPU 对 PSI 的反馈系数（7.21，默认 0.0 = 不反馈）——每 1 ms
+      非线性压缩耗时（`ZramCompressModel.compress_ms` 合计，含反压换出）额外把 some avg10
+      推高多少个百分点（经 `PsiDynamics.add_some` 叠加；> 0 时要求 `SimConfig.psi` 已启用）。
     """
 
     compress_ms_per_mb: float = 0.0
@@ -73,10 +84,11 @@ class ZramCompressConfig:
     decompress_ms_per_mb: float = 0.0
     copy_ms_per_mb: float = 0.0
     order: str = ORDER_ADJ
+    some_per_compress_ms: float = 0.0
 
 
 def validate_zram_compress_config(config: ZramCompressConfig) -> None:
-    """校验非线性压缩配置：order 合法、四个系数非负且非 NaN（`not (x >= 0.0)` 同时拦住负数与 NaN）。"""
+    """校验非线性压缩配置：order 合法、五个系数非负且非 NaN（`not (x >= 0.0)` 同时拦住负数与 NaN）。"""
     if config.order not in ORDERS:
         raise ValueError("order 必须是 'adj' 或 'cost' 之一")
     for name in _COST_FIELDS:
@@ -140,6 +152,19 @@ class ZramCompressModel:
             (compressibility * kb * d + (1.0 - compressibility) * kb * k) / 1024.0,
             3,
         )
+
+    def cost_some(self, compress_ms: float) -> float:
+        """把本步的非线性压缩耗时 `compress_ms`（ms）折算成 some avg10 增量（百分点，7.21）。
+
+        `cost_some = round(compress_ms × some_per_compress_ms, 3)`；`compress_ms <= 0` 或
+        系数 `some_per_compress_ms <= 0`（默认）时返回 0.0（不计代价、不调用 `add_some`）。
+        因为入参 `compress_ms` 本身就是按进程可压缩性 c 非线性折算出来的（见 `compress_ms`），
+        这里再乘一个系数，所以同一换出量下不可压缩页越多，抬升的 some 越高。
+        """
+        k = self.config.some_per_compress_ms
+        if compress_ms <= 0.0 or k <= 0.0:
+            return 0.0
+        return round(compress_ms * k, 3)
 
     def cost_per_freed_kb(self, base_ratio: float, compressibility: float) -> float:
         """每净释放 1 kB 的压缩代价（ms，连续近似，round 6，不含 `int()` 截断）。

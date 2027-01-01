@@ -265,6 +265,8 @@ def test_run_replays_allocation_sequence_and_summarises():
         # 7.19：未设 zram_compress 时两个非线性耗时键恒 0.0
         "zram_compress_ms": 0.0,
         "zram_decompress_ms": 0.0,
+        # 7.21：压缩 CPU 反馈到 some 的增量（未设 zram_compress / 系数 0 恒 0.0）
+        "zram_compress_cost_some": 0.0,
     }
     assert len(sim.history) == 3
     assert sim.history[2].action == DIRECT_RECLAIM

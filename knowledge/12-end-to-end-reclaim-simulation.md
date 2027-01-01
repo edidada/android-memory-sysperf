@@ -12,7 +12,7 @@
 > `code/python/sysperf/whatif_query.py`（整机 `lmkd_whatif` / `memcg_whatif` 与两个代价-收益报告 `memcg_cost_benefit` / `cost_benefit` 共用的查询层公共实现：`find_point / values / best_point / marginal / pivot / pivot3 / pivot_n / pareto / score / rows`，第 7.15 节及补记）、
 > `code/python/sysperf/cost_benefit.py`（代价-收益联合扫描预设 `run_cost_benefit_scan` / `CostBenefitRow` / `pareto(maximize)` / `score`，含 `swap_in.*`、`swap_in_heat.*` 与 `zram_compress.*` 可选轴，第 7.10、7.15、7.16、7.18、7.20 节）、
 > `code/python/sysperf/swapin_heat.py`（按访问热度的换入率 `SwapInHeatConfig` / `SwapInHeatModel` / `access_density` / `validate_swap_in_heat_config`，第 7.17 节）、
-> `code/python/sysperf/zram_compress.py`（zram 非线性压缩 / 解压耗时与按代价选换出对象 `ZramCompressConfig` / `ZramCompressModel` / `validate_zram_compress_config` / `validate_compressibility`，第 7.19 节）。
+> `code/python/sysperf/zram_compress.py`（zram 非线性压缩 / 解压耗时与按代价选换出对象 `ZramCompressConfig` / `ZramCompressModel` / `validate_zram_compress_config` / `validate_compressibility`，第 7.19 节；`some_per_compress_ms` + `cost_some` 把压缩 CPU 代价反馈成 PSI some 增量，第 7.21 节）。
 > 微基准：`code/python/benchmarks/bench_sim.py`（含策略模式回放 `sim_lmkd_strategy_cycle`）、
 > `code/python/benchmarks/bench_psi.py`（`psi_observe / psi_sim_rounds /
 > psi_direct_full_rounds / psi_backpressure_rounds / psi_backpressure_cost_helpers /
@@ -25,7 +25,8 @@
 > cost_benefit_swap_in / cost_benefit_queries / cost_benefit_swap_in_axes / cost_benefit_swap_in_heat_axes`，第 7.18 节）、
 > `code/python/benchmarks/bench_swapin_heat.py`（`swap_in_heat_model / swap_in_heat_sim`，第 7.17 节）、
 > `code/python/benchmarks/bench_zram_compress.py`（`zram_compress_model / zram_compress_sim / zram_cost_order_sim`，第 7.19 节）、
-> `code/python/benchmarks/bench_zram_compress_axes.py`（`zram_compress_axis_grid / zram_compress_cost_benefit`，第 7.20 节），
+> `code/python/benchmarks/bench_zram_compress_axes.py`（`zram_compress_axis_grid / zram_compress_cost_benefit`，第 7.20 节）、
+> `code/python/benchmarks/bench_zram_compress_some.py`（`zram_some_cost_helper / zram_some_feedback_sim / zram_some_escalation_scan / zram_some_backpressure_sim`，第 7.21 节），
 > GitHub Actions 运行，输出性能数据）。
 
 ## 1. 为什么单点模型不够，要做端到端仿真
@@ -2033,6 +2034,123 @@ zram_compress.compress_ms_per_mb → zram_compress.incompressible_ms_per_mb`（i
 - `zram_compress_order` 是 str 快照字段，不能作为 `pareto / score` 的数值指标（报 `指标 ... 不是数值`）；
 - 非线性系数仍是「可压缩 / 不可压缩」两档线性混合，未做真机标定。
 
+### 7.21 闭合 7.20 缺口：zram 非线性压缩 CPU 代价反馈成 PSI some（走查 BD~BI）
+
+7.20 节边界第 3 条写明「压缩 CPU 对 PSI 的反馈（some 抬升）仍未由 `zram_compress` 产生——`swap_cost.swap_cost_some_per_mb` 只管线性口径」。7.19 已经能把非线性压缩耗时算成 `zram_compress_ms`，但它只进账本、不进 PSI：换出再慢，`some` 也不动，`psi_backpressure` 与 `decide_kill_level` 两条下游路径都看不到压缩 CPU 的压力。本节补上这条边：`ZramCompressConfig.some_per_compress_ms` 把本步非线性压缩耗时折成 some avg10 增量，经 `PsiDynamics.add_some` 叠加，让「换出 → 压缩耗时 → some 抬升 → 反压 / psi_critical kill」成为可回放的反馈环。
+
+**对象与口径**
+
+| 对象 | 口径 |
+| --- | --- |
+| `ZramCompressConfig.some_per_compress_ms: float = 0.0` | 每 1 ms 非线性压缩耗时折算出的 some avg10 增量；写在 `order` 之后（位置参数兼容旧构造）；`validate_zram_compress_config` 只要求「不能为负」（NaN 同样拦） |
+| `ZramCompressModel.cost_some(compress_ms)` | `compress_ms <= 0` 或系数 `<= 0` → `0.0`；否则 `round(compress_ms × 系数, 3)` |
+| 构造前提（`reclaim_sim._validate_config`） | 系数 `> 0` 且 `psi is None` → `ValueError("zram_compress.some_per_compress_ms > 0 需要同时启用 psi（压缩代价的 some 增量经 PsiDynamics.add_some 叠加）")`；系数 0 不要求 psi |
+| 叠加时点（`step()`） | `psi.observe` → 换出代价 → 换入代价之后、策略 `decide` / `decide_kill_level` 之前：不改本步反压判定（反压判定在本步 `observe` 之后、代价叠加之前就已做出），但进入本步 `psi_level`、策略输入与下一步 `observe` 起点 |
+| 本步耗时口径 | 本步 `zram_compress_ms`（常规换出 + 反压换出的合计，7.19 口径）；换入侧的 `zram_decompress_ms` 不反馈（按 `SwapInConfig.cost_some_per_mb` 线性口径独立记账） |
+| 记账 | `StepResult.zram_compress_cost_some`（`summary()` 同名累计键，round 3）；系数 0 / 未设 `zram_compress` / 无 psi / 本步没换出 → **不调用 `add_some`**（不刷峰值） |
+| what-if | `lmkd_whatif.ZRAM_COMPRESS_FIELDS = frozenset(f.name for f in fields(ZramCompressConfig))` 自动多出第 6 个字段 → `zram_compress.some_per_compress_ms` 轴（`normalize_axis` / `make_config` 自动生效，不用手改字段清单）；`cost_benefit` / `memcg_cost_benefit` 本轮不动（第 15 轴会动 `OPTIONAL_AXES` / `COST_METRICS` 精确断言，留给后续轮） |
+
+**叠加顺序（`step()` 里的位置）**
+
+```text
+psi_some = psi.observe(action)            # kswapd +2.0 / direct +15.0 / ok 衰减 …
+psi_some = psi.add_some(swap_cost_some)   # 7.10 线性换出代价
+psi_some = psi.add_some(swap_in_some)     # 7.13 换入代价
+if zram_compress is not None and psi is not None and zram_compress_ms > 0:
+    zc = zram_compress.cost_some(zram_compress_ms)   # round(ms × 系数, 3)
+    if zc > 0:
+        psi_some = psi.add_some(zc)                   # 7.21 非线性压缩代价
+psi_level = decide_kill_level(free_kb, mem_total_kb, psi_some, psi_full_avg10=psi_full)
+```
+
+为什么放在 `observe` 之后：`add_some` 只做「累加 + 刷新峰值 + `some_max` 封顶」，不新开 `observe` 的 full 衰减 / direct 连续计数那一套；为什么放在反压判定之后：反压按本步 `observe` 的 some 决定换出量，压缩耗时是「换出完才知道」的代价，所以本轮让它影响本步 `psi_level`（走查 BF 直接 `critical`）与下一步的 `observe` 起点（走查 BH 第二步被第一步的反馈推过反压阈值），而不是回头改本步反压。
+
+**走查 BD（单进程 c=0.5 + 默认 PSI + 系数 4.0，`steps=[(0, 0), (1_000, 0)]`）**
+
+底座同 7.19 走查 AB，再开 `psi=PsiDynamicsConfig()`、`zram_compress.some_per_compress_ms=4.0`：
+
+- 步 1：kswapd 换出 300（zram 200、free 500）→ `zram_compress_ms = 2.25` → `cost_some = round(2.25×4, 3) = 9.0`；`observe(kswapd)` 得 some 2.0 → `add_some(9.0)` → **11.0**；`psi_level = "medium"`（free 500 / 20 000 = 0.025 ≤ 0.05 → MEDIUM，some 11 只到 LOW，取高）、`psi_triggered=False`、`kills=()`；
+- 步 2：换入 100（25 页、解压 0.275）→ free 466 → kswapd 再换出 102（zram 202、free 500）→ `zram_compress_ms = 0.765` → `cost_some = round(0.765×4, 3) = 3.06`；`observe` 11.0 + 2.0 = 13.0 → `add_some(3.06)` → **16.06**；
+- 汇总：`zram_compress_ms=3.015 / zram_compress_cost_some=12.06 / psi_some_avg10=16.06 / psi_peak_some_avg10=16.06 / psi_full_avg10=0.0 / swapped_kb=402 / zram_used_kb=202 / swap_in_kb=100 / min_free_kb=500 / kswapd_steps=2 / kills=0`；
+- 对照系数 0 基线：账本逐字段一致（402 / 202 / 3.015 / 100 / 25 页 / 500），只有 PSI 不同：some 2.0 → 4.0、峰值 4.0；**峰值抬升 12.06 == 累计代价**（代价叠加在当步 some 上并刷新峰值，最后一步就是峰值）。
+
+**走查 BE（同底座 c=1.0 全可压缩，系数 4.0）**
+
+- 步 1：换出 150（zram 50、free 500）→ compress 0.75 → cost 3.0；some 2.0 + 3.0 = **5.0**；
+- 步 2：换入 100（解压 0.5）→ free 433 → 再换出 101（free 501、zram 50）→ compress 0.505 → cost 2.02；`observe` 7.0 → **9.02**；
+- 汇总 `zram_compress_ms=1.255 / zram_compress_cost_some=5.02 / psi_peak_some_avg10=9.02 / swapped_kb=251 / zram_used_kb=50 / kills=0`；
+- 非线性对照：c=0.5（走查 BD）与 c=1.0 的压缩耗时（3.015 / 1.255）与 some 代价（12.06 / 5.02）比值都是约 **2.4**，而换出量是 402 vs 251（多 151）——半不可压缩页让同一个分配压力既多换出、又多花 CPU、还多抬 some。
+
+**走查 BF（系数 32.0、`mem_total_kb=4_000`、1 步：some 顶过 psi_critical 触发 kill）**
+
+- `free=500 / 4 000 = 0.125 > 0.10` → 比例不定级，等级全看 some；
+- 步 1：kswapd 换出 300（zram 200、free 500）→ compress 2.25 → `cost_some = round(2.25×32, 3) = 72.0`；`observe` 2.0 → `add_some(72.0)` → **74.0 ≥ psi_critical=70** → `psi_level="critical"`、`psi_triggered=True`；
+- 旧路径 `while free < min or (psi_triggered and first_attempt)` 拿到一次尝试：杀唯一进程（adj 900）→ `freed = anon 600 + zram 200 = 800` → free **1 300**、zram 0，`KillEvent(ts_ms=0, pid=100, name="com.example.mid", oom_score_adj=900, freed_kb=800, reason="psi_critical")`；`relieve()` → some `round(74×0.4, 3) = 29.6`；
+- 汇总 `kills=1 / psi_kills=1 / psi_triggered_steps=1 / psi_peak_some_avg10=74.0（峰值保留）/ psi_some_avg10=29.6 / zram_compress_cost_some=72.0 / zram_used_kb=0 / swapped_kb=300 / min_free_kb=1_300 / killed_names=["com.example.mid"]`；
+- 系数 0 对照：some 2.0 < 10、比例 0.125 无等级 → `psi_level="none"`、`psi_triggered=False`、不杀（free 500、zram 200、峰值 2.0）。**同一个内存场景，唯一区别是压缩 CPU 系数，杀 / 不杀就分岔了**。
+
+**走查 BG（`zram_compress.some_per_compress_ms` what-if 轴的升级阶梯，`mem_total_kb=4_000`，5 点）**
+
+轴取值 `(0.0, 4.0, 16.0, 17.0, 32.0)`，单步 `[(0, 0)]`、`free_kb=400`：
+
+| 系数 k | 步 1 compress | cost_some | some（observe 2.0 + 代价） | 等级（some 阈值 10 / 40 / 70） | kills |
+| --- | --- | --- | --- | --- | --- |
+| 0.0 | 2.25 | 0.0 | 2.0 | none | 0 |
+| 4.0 | 2.25 | 9.0 | 11.0 | low | 0 |
+| 16.0 | 2.25 | 36.0 | 38.0 | low | 0 |
+| 17.0 | 2.25 | 38.25 | 40.25 | medium | 0 |
+| 32.0 | 2.25 | 72.0 | 74.0 → relieve 29.6 | critical | 1 |
+
+- 账本与系数无关：`swapped_kb=[300]×5`、`zram_used_kb=[200, 200, 200, 200, 0]`、`zram_compress_ms=[2.25]×5`、`min_free_kb=[500, 500, 500, 500, 1_300]`；
+- `zram_compress_cost_some=[0.0, 9.0, 36.0, 38.25, 72.0]`、`psi_peak_some_avg10=[2.0, 11.0, 38.0, 40.25, 74.0]`、`psi_some_avg10=[2.0, 11.0, 38.0, 40.25, 29.6]`、`kills=[0, 0, 0, 0, 1]`、`[p.kill_steps for p in grid.points] == [(), (), (), (), (1,)]`；
+- `marginal("zram_compress.some_per_compress_ms", "zram_compress_cost_some")` 就是逐点线性取值 `{0.0: 0.0, 4.0: 9.0, 16.0: 36.0, 17.0: 38.25, 32.0: 72.0}`；`make_config(base, {"zram_compress.some_per_compress_ms": 17.0})` 只改这一个字段（compress / incompressible 仍是 base 的 5.12 / 10.24），`base` 不变（仍是 0.0）。
+
+**走查 BH（反馈把下一步推过反压阈值：`psi_backpressure` 再多换出 300）**
+
+BD 底座 + `psi_backpressure=PsiBackpressureConfig(some_threshold=10.0, full_threshold=100.0, target_margin_kb=100)`、k=4.0：
+
+- 步 1：`observe` 时 some 只有 2.0 < 10.0 → 判过不反压 → `backpressure=False`；本步代价 9.0 只把 some 抬到 11.0；
+- 步 2：换入 100 → free 466 → kswapd 换出 102 → free 500 → `observe` 11.0 + 2.0 = 13.0 ≥ 10.0 且 free < 600 → **反压**再换出 300（free 600、zram 402）→ 本步 `zram_compress_ms = 0.765 + 2.25 = 3.015` → `cost_some = round(3.015×4, 3) = 12.06` → some **25.06**；`backpressure=True / backpressure_swapped_kb=300 / backpressure_compress_ms=0.0`（线性反压系数未设，反压耗时只走非线性口径）；
+- 汇总：`swapped_kb=702 / zram_used_kb=402 / zram_peak_kb=402 / backpressure_steps=1 / zram_compress_ms=5.265 / zram_compress_cost_some=21.06 / psi_some_avg10=psi_peak_some_avg10=25.06 / min_free_kb=600 / kills=0`；
+- 系数 0 对照：some 只到 4.0 < 10.0 → 反压永不触发 → swapped 402 / zram 202 / `backpressure_steps=0` / some 峰值 4.0 / min_free 500。**反馈把「永不触发」变成了「触发一次反压」**。
+
+**走查 BI（线性 `swap_cost` 与非线性 zram 两套换出代价叠加）**
+
+BD 底座 + `swap_cost=SwapCostConfig(swap_cost_some_per_mb=2.0, compress_ms_per_mb=5.12, scope="all")`、k=4.0：
+
+- 步 1：线性 300 kB → `swap_compress_ms = round(300×5.12/1024, 3) = 1.5`、`swap_cost_some = round(300×2/1024, 3) = 0.586` → some `2.0 + 0.586 = 2.586`；再叠加非线性 `2.25 → 9.0` → some **11.586**；
+- 步 2：换入 100 → kswapd 换出 102 → 线性 `0.51 / 0.199` → `observe` 13.586 + 0.199 = 13.785 → 非线性 `0.765 → 3.06` → some **16.845**；
+- 汇总：`swap_compress_ms=2.01 / swap_cost_some=0.785 / zram_compress_ms=3.015 / zram_compress_cost_some=12.06 / psi_peak_some_avg10=16.845 / kills=0 / swapped_kb=402 / zram_used_kb=202`；
+- 两套口径互不覆盖、各自累计后在同一步叠加：只开线性（k=0）时 some 峰值 `4.0 + 0.785 = 4.785`、`zram_compress_cost_some=0.0`；同系数 5.12 ms/MB 下非线性（3.015 ms）比线性（2.01 ms）更贵——不可压缩页的 `h=10.24` 让压缩耗时随 c 下降放大。
+
+**校验与回归（不改旧行为）**
+
+- `some_per_compress_ms ∈ {-0.1, NaN}` → `ValueError("some_per_compress_ms 不能为负")`（构造 `ZramCompressModel` 与 `validate_zram_compress_config` 同样拦）；
+- 系数 > 0 且 `psi=None` → 构造 `MemorySimulator` 报 `zram_compress.some_per_compress_ms > 0 需要同时启用 psi（压缩代价的 some 增量经 PsiDynamics.add_some 叠加）`；
+- 系数 0 且 `psi=None` → 构造成功，两步 `zram_compress_cost_some` 与 summary 恒 0.0，账本（402 / 3.015 / 202）与 7.19 走查 AB 一致：默认值不改旧行为；
+- 开了 psi + 系数 4.0 但本步 ok（free 600、没有换出）→ 不调用 `add_some`：`action="ok" / zram_compress_ms=0.0 / zram_compress_cost_some=0.0 / psi_some_avg10=0.0 / psi_peak_some_avg10=0.0`；
+- `run_grid` 非法取值：`参数组合 {zram_compress.some_per_compress_ms=-1.0} 非法: some_per_compress_ms 不能为负`（`__cause__` 为原 ValueError）；缺 psi 的 base + 轴 4.0 → `参数组合 {zram_compress.some_per_compress_ms=4.0} 非法: zram_compress.some_per_compress_ms > 0 需要同时启用 psi ...`；
+- `ZRAM_COMPRESS_FIELDS` 5 → 6（`fields()` 自动推导，多 `some_per_compress_ms`）：`tests/test_zram_compress_axes.py` 的字段集合 / normalize 循环断言同步加字段；`tests/test_reclaim_sim.py` 的精确 `summary()` 断言加 `zram_compress_cost_some=0.0`。
+
+**微基准 `bench_zram_compress_some.py`（ci.yml 微基准 23 → 24 个脚本）**
+
+- `zram_some_cost_helper`（预算 `ZRAM_SOME_HELPER_BUDGET_MS = 2000.0`）：2000 轮 × 64 进程 `cost_some(compress_ms(300, c))`（k=4.0，c = `(1.0, 0.75, 0.5)[i % 3]`）：1.5→6.0（22 个）、1.875→7.5（21 个）、2.25→9.0（21 个）→ 每轮 `478.5`、累计 `957 000`（`abs(acc − 478.5×2000) < 1e-3`）；
+- `zram_some_feedback_sim`（预算 `ZRAM_SOME_FEEDBACK_SIM_BUDGET_MS = 2500.0`）：200 轮 × 走查 BD 2 步，逐轮断言两步 `cost 9.0 / 3.06`、some `11.0 / 16.06` 与汇总 `cost_some=12.06 / psi_peak=16.06`，累计换出 `402×200`、代价 `12.06×200`（round 3）、末态 some `16.06×200`；
+- `zram_some_escalation_scan`（预算 `ZRAM_SOME_ESCALATION_SCAN_BUDGET_MS = 3000.0`）：100 轮 × 走查 BG 5 点，逐轮断言 `cost_some / psi_peak / psi_some / kills / kill_steps`，累计代价 `155.25×100`、kills `1×100`；
+- `zram_some_backpressure_sim`（预算 `ZRAM_SOME_BACKPRESSURE_SIM_BUDGET_MS = 2500.0`）：200 轮 × 走查 BH 2 步，逐轮断言反压步与 some 25.06，累计换出 `702×200`、代价 `21.06×200`；实测耗时见 `tests-reports/` 当轮报告。
+
+**测试**
+
+新增 `code/python/tests/test_zram_compress_some_feedback.py` 8 例：纯折算与校验 1 例、走查 BD 1 例、走查 BE 1 例、走查 BF 1 例、走查 BG 1 例、走查 BH 1 例、走查 BI 1 例、psi 前提 / 系数 0 回归 / ok 步 / `run_grid` 报错包装 1 例；并改 2 处旧断言：`tests/test_zram_compress_axes.py` 的字段集合 5 → 6（加 `some_per_compress_ms` 与 normalize 循环）、`tests/test_reclaim_sim.py` 的精确 `summary()` 字典加 `zram_compress_cost_some=0.0`。
+
+**边界与教学简化（本节）**：
+
+- 系数是**线性标量**：`some 增量 = round(压缩耗时 × k, 3)`，不分进程、不分页、也不随 c 变化（真机里压缩 CPU 的 stall 贡献与负载 / 调度延迟相关，非线性在 k 之外没有建模）；一步 `add_some` 只叠加（刷新峰值、`some_max=100` 封顶），不产生 full、不改 direct 连续计数；
+- 只在本步 `zram_compress_ms > 0` 时反馈（常规换出 + 反压换出的合计）：`swap_in` 的解压耗时仍走 `SwapInConfig.cost_some_per_mb` 线性口径，`zram_decompress_ms` 不进 some（留给后续轮）；
+- 反馈时点在反压判定**之后**、策略 `decide` / `decide_kill_level` 之前：不改本步反压（BH 里体现为「第 2 步才触发」），但会进本步 `psi_level`（BF 直接 `critical` 触发杀进程）；
+- `cost_benefit` / `memcg_cost_benefit` 未加 `zram_compress.some_per_compress_ms` 轴（加上会动 `OPTIONAL_AXES` / `COST_METRICS` 精确断言，留给后续轮），目前只能通过 `lmkd_whatif.run_grid` 的 `zram_compress.*` 轴或直接构造 `SimConfig` 扫描；
+- 没有 zram 写回、也不模拟并发压缩队列；「压缩 CPU 压力」只用 some 体现，不折算成吞吐 / CPU 利用率，系数仍需真机样本标定。
+
 ## 8. 与真实内核 / LMKD 的差距
 
 1. **kswapd 是异步的**：模型里 kswapd 步把空闲补到 low 是"瞬时完成"，现实里回收速度跟不上
@@ -2346,6 +2464,16 @@ zram_compress.compress_ms_per_mb → zram_compress.incompressible_ms_per_mb`（i
    换成 `pareto(("zram_compress_ms", "swapped_kb"))` 时 p3（cost + b=0）支配全部；`maximize=("swapped_kb",)` 才留下
    p1 / p3 —— 因为「少换出」既是收益侧（省 zram）也是代价侧（换入缺页的原料），要看你在优化什么。
    面试要点：**同一物理量有线性 / 非线性两套口径时，指标命名要带口径前缀，别互相覆盖**；成本-收益表先问「我在最小化什么」。
+30. **`zram_compress.some_per_compress_ms` 为什么放在反压判定之后、`decide_kill_level` 之前叠加？系数 > 0 为什么要强制开 `psi`？**
+   这一条是「反馈环」的因果方向问题。本步反压（`psi_backpressure`）是按 `observe(action)` 得到的 some 判的，那一刻换出还没发生、
+   压缩耗时还不存在；压缩代价是「换出完才知道」的结果，所以本轮把它放在换出代价 / 换入代价之后叠加，只影响**本步 `psi_level`**
+   （走查 BF：some 74.0 ≥ `psi_critical=70` → 直接 `psi_critical` 杀进程、`relieve` 后 29.6、峰值保留 74.0）与**下一步 `observe` 的起点**
+   （走查 BH：步 1 的 9.0 把 some 抬到 11.0，步 2 `observe` 到 13.0 才越过 `some_threshold=10.0` → 反压再换出 300）。若反过来放在反压前，
+   就得在同一帧里循环解「反压 → 耗时代价 → 更高 some → 更多反压」，模型会变成不动点求解、也失去确定性。
+   强制开 `psi` 的理由同 7.10 / 7.13：`add_some` 是 `PsiDynamics` 的方法，没有 psi 就无处叠加——与其悄悄把代价扔掉（账上说省了 some、
+   实际没人看），不如构造期直接报 `zram_compress.some_per_compress_ms > 0 需要同时启用 psi（压缩代价的 some 增量经 PsiDynamics.add_some 叠加）`。
+   面试要点：**反馈边要写清时点（进本步判定还是下一步起点）与前提（下游没开就报错，不要静默丢代价）**；同一场景「杀 / 不杀」因
+   一个 CPU 系数分岔（BF：k=0 `none` 不杀、k=32 `critical` 杀），就是 compression CPU 这个物理量真的进了 LMKD 决策的证据。
 
 ## 10. 自查清单
 
@@ -2434,3 +2562,11 @@ zram_compress.compress_ms_per_mb → zram_compress.incompressible_ms_per_mb`（i
 - [ ] 能手算走查 AF 的 4 行：`zram_compress_ms [1.5, 2.25, 0.0, 0.75]`、`swapped_kb [300, 300, 150, 150]`、`zram_peak_kb [200, 200, 50, 50]`、`peak_some` 恒 8.0、`compress_ms` 恒 0.0（swap_cost 系数全 0）、`kills` 0；快照 `order [adj, adj, cost, cost]`、`b [0.0, 5.12, 0.0, 5.12]`、h 10.24 / d 5.12 / k 0.512；并解释 `score({"zram_compress_order": 1.0})` 为什么报 `不是数值`（7.20 节）
 - [ ] 能手算走查 AG 的 8 点顺序（`order × compress × incompressible`）与 `zram_compress_ms = [0.0, 1.5, 0.75, 2.25, 0.0, 0.0, 0.75, 0.75]`、`swapped_kb = [300, 300, 300, 300, 300, 150, 300, 150]`、`pivot_n` 四格 `0.375 / 1.875 / 0.375 / 0.375`、`pareto(("zram_compress_ms", "swapped_kb")) == [rows[5]]`；能解释 `(cost, 0.0, 0.0)` 与 `(cost, 5.12, 0.0)` 为什么 swapped 仍是 300（前者 b=h=0 → 两进程代价同为 0；后者 h=0 → 代价 `b/(1024×(1−1/R))` 与 c 无关 → costly 0.0075 == cheap 0.0075 → 同价回退 `(-adj, pid)` 先换 costly；h=0 整列 cost 序退化成 adj 序）；并说出未扫 zram 轴的两条回退断言（无 base：默认 `"adj"` / 0.0 × 4、耗时 0.0、swapped 150；base order=cost：快照取 base、`zram_compress_ms = 0.75`、`report` 轴元组为 `()`）（7.20 节）
 - [ ] 能说清新增性能基准 `bench_zram_compress_axes.py` 的 2 项：`zram_compress_axis_grid`（200 轮 × 走查 AD 4 点、每轮换出 900 kB / 压缩 4.5 ms、预算 3 000 ms）与 `zram_compress_cost_benefit`（100 轮 × 走查 AF 4 行、每轮 4.5 ms / 900 kB、预算 4 000 ms），ci.yml 微基准 19 → 20 个脚本（7.20 节）
+- [ ] 能手算 `cost_some(compress_ms) = round(compress_ms × some_per_compress_ms, 3)`（≤ 0 或系数 0 → 0.0；负数 / NaN 报 `some_per_compress_ms 不能为负`），并说清系数 > 0 且 `psi=None` 报 `zram_compress.some_per_compress_ms > 0 需要同时启用 psi（压缩代价的 some 增量经 PsiDynamics.add_some 叠加）`、系数 0 不要求 psi（7.21 节）
+- [ ] 能手算走查 BD（c=0.5、k=4.0）：步 1 compress 2.25 → 9.0、some 2.0 → 11.0；步 2 换入 100（解压 0.275）→ 换出 102（0.765 → 3.06）、some 13.0 → 16.06；汇总 `zram_compress_ms=3.015 / zram_compress_cost_some=12.06 / psi_peak_some_avg10=16.06 / psi_full=0.0 / swapped_kb=402 / zram_used_kb=202 / min_free_kb=500 / kills=0`，k=0 基线账本逐字段一致、some 2.0 → 4.0、峰值抬升 12.06 == 累计代价（7.21 节）
+- [ ] 能手算走查 BE（c=1.0、k=4.0）：步 1 换出 150（compress 0.75 → 3.0、some 5.0）；步 2 换入 100（解压 0.5）→ 换出 101（0.505 → 2.02、some 9.02）；汇总 `zram_compress_ms=1.255 / cost_some=5.02 / psi_peak=9.02 / swapped_kb=251 / zram_used_kb=50`，并说出 BD / BE 的耗时与 some 代价都比约 2.4 倍（非线性）、换出量 402 vs 251（7.21 节）
+- [ ] 能手算走查 BF（k=32、`mem_total_kb=4_000`）：some 74.0 ≥ `psi_critical=70` → `psi_level="critical"`、`psi_triggered=True` → 旧路径杀唯一进程 `freed=800 → free=1_300`、`relieve → 29.6`、峰值保留 74.0、`reason="psi_critical"`；k=0 对照 `none` 不杀（free 500、zram 200、峰值 2.0）（7.21 节）
+- [ ] 能手算走查 BG 的 5 点（k=0/4/16/17/32、`mem_total_kb=4_000`）：`cost_some=[0.0, 9.0, 36.0, 38.25, 72.0]`、`psi_peak=[2.0, 11.0, 38.0, 40.25, 74.0]`、`psi_some=[2.0, 11.0, 38.0, 40.25, 29.6]`、`kills=[0, 0, 0, 0, 1]`、`kill_steps=[(), (), (), (), (1,)]`，并说清 `zram_compress.*` 轴集合 5 → 6 由 `fields()` 自动推导（7.21 节）
+- [ ] 能手算走查 BH（`some_threshold=10.0`、余量 100、k=4.0）：步 1 `observe` 2.0 < 10 不反压、代价 9.0 抬到 11.0；步 2 `observe` 13.0 ≥ 10 → 反压再换出 300（free 600、zram 402）→ 本步 compress 3.015 → 代价 12.06 → some 25.06；汇总 `swapped_kb=702 / backpressure_steps=1 / zram_compress_ms=5.265 / cost_some=21.06 / psi_peak=25.06 / min_free_kb=600`；k=0 反压永不触发（swapped 402 / some 4.0 / min_free 500）（7.21 节）
+- [ ] 能手算走查 BI（`swap_cost = 2.0 / 5.12 / scope=all` + k=4.0）：步 1 线性 `0.586` + 非线性 `9.0` → some 11.586（`swap_compress_ms=1.5`）；步 2 `0.199 + 3.06` → some 16.845（`swap_compress_ms=0.51`）；汇总 `swap_cost_some=0.785 / zram_compress_cost_some=12.06 / swap_compress_ms=2.01 / psi_peak=16.845`，只开线性时峰值 `4.0 + 0.785 = 4.785`（7.21 节）
+- [ ] 能说清 ok 步（free 600、没换出）不调用 `add_some`（cost 0.0、峰值 0.0）、`run_grid` 把非法取值 / 缺 psi 包成 `参数组合 {zram_compress.some_per_compress_ms=-1.0} 非法: some_per_compress_ms 不能为负`、以及新增性能基准 `bench_zram_compress_some.py` 的 4 项（helper 2000 轮 × 64 进程每轮 478.5、BD 200 轮、BG 100 轮 × 5 点、BH 200 轮，预算 2 000 / 2 500 / 3 000 / 2 500 ms），ci.yml 微基准 23 → 24 个脚本（7.21 节）

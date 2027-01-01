@@ -86,6 +86,11 @@
   `StepResult.zram_compress_ms`（含反压换出），换入解压 + 拷贝耗时记 `StepResult.zram_decompress_ms`，
   `summary()` 另出同名合计键；`order="cost"` 时换出候选按每净释放 kB 的压缩代价升序重排（同价
   `(-adj, pid)`），`order="adj"` 保持旧顺序。`swap_cost` / `swap_in` 的线性耗时口径不变（分开记账）。
+  压缩 CPU 对 PSI 的反馈（见 knowledge/12 第 7.21 节）：`ZramCompressConfig.some_per_compress_ms > 0`
+  时，本步 `zram_compress_ms`（常规 + 反压换出的非线性压缩耗时合计）经 `zram_compress.cost_some`
+  折成 some avg10 增量 `round(zram_compress_ms × 系数, 3)`，在换出代价 / 换入代价之后、策略 decide
+  之前用 `PsiDynamics.add_some` 叠加，记 `StepResult.zram_compress_cost_some` 与
+  `summary()["zram_compress_cost_some"]`；系数 0（默认）不调用 `add_some`，与旧版逐字段一致。
 
 模型假设（与现实的差距见 knowledge/12 第 8 节）：
 - 只模拟"内存分配导致空闲下降"这一条主线，不模拟释放、kswapd 异步延迟；zram 换入已由 `SimConfig.swap_in`
@@ -241,11 +246,15 @@ class SimConfig:
       kB；热度模式下 `swap_in.fault_kb_per_step` 被忽略（事件驱动换入率替代全局固定预算）。
       None（默认）= 不走热度模式，行为与旧版完全一致。
     - zram_compress：`zram_compress.ZramCompressConfig`（`compress_ms_per_mb / incompressible_ms_per_mb /
-      decompress_ms_per_mb / copy_ms_per_mb / order`）；设置后启用**非线性压缩 / 解压耗时**（按
+      decompress_ms_per_mb / copy_ms_per_mb / order / some_per_compress_ms`）；设置后启用**非线性压缩 / 解压耗时**（按
       `SimProcess.compressibility` 区分可压缩与不可压缩页，等效压缩比 `r_eff = R / (R − c·(R − 1))`，
       压缩耗时记 `zram_compress_ms`、换入解压 + 拷贝耗时记 `zram_decompress_ms`）与**按代价选换出对象**
       （`order="cost"` 按每净释放 kB 的压缩代价升序排换出候选），见 knowledge/12 第 7.19 节。
       None（默认）= 全局 `compress_ratio` + adj 排序 + 不计非线性耗时，行为与旧版完全一致。
+      `some_per_compress_ms > 0` 时再把本步 `zram_compress_ms`（含反压换出）折成 some avg10 增量
+      （`zram_compress.cost_some`）经 `PsiDynamics.add_some` 叠加并记入 `StepResult.zram_compress_cost_some`
+      / `summary()["zram_compress_cost_some"]`，见 knowledge/12 第 7.21 节（> 0 时要求同时启用 `psi`，
+      否则构造时报 ValueError；默认 0.0 = 不反馈，与旧版逐字段一致）。
     """
 
     mem_total_kb: int = 8 * 1024 * 1024
@@ -341,6 +350,7 @@ class StepResult:
     swap_in_cost_some: float = 0.0  # 本步因换入解压经 add_some 叠加到 some 的增量（按 cost_some_per_mb）
     zram_compress_ms: float = 0.0  # 7.19：本步换出（含反压换出）的非线性压缩耗时 ms（round 3；未设 zram_compress 恒 0.0）
     zram_decompress_ms: float = 0.0  # 7.19：本步换入（固定预算或热度事件）的解压 + 拷贝耗时 ms（round 3；未设 zram_compress 恒 0.0）
+    zram_compress_cost_some: float = 0.0  # 7.21：本步非线性压缩耗时经 add_some 叠加到 some 的增量（some_per_compress_ms 折算；系数 0 / 未设 zram_compress / 无 psi 恒 0.0）
 
 
 def _validate_config(config: SimConfig) -> None:
@@ -403,6 +413,11 @@ def _validate_config(config: SimConfig) -> None:
         validate_swap_in_heat_config(config.swap_in_heat)
     if config.zram_compress is not None:
         validate_zram_compress_config(config.zram_compress)
+        # 7.21：非线性压缩 CPU 代价反馈成 some 增量需要 PsiDynamics.add_some
+        if config.zram_compress.some_per_compress_ms > 0.0 and config.psi is None:
+            raise ValueError(
+                "zram_compress.some_per_compress_ms > 0 需要同时启用 psi（压缩代价的 some 增量经 PsiDynamics.add_some 叠加）"
+            )
 
 
 class MemorySimulator:
@@ -969,6 +984,22 @@ class MemorySimulator:
                 psi_some = self.psi.add_some(swap_in_some)
                 swap_in_cost_some_applied = swap_in_some
 
+        # zram 非线性压缩 CPU 代价反馈（knowledge/12 7.21）：本步全部换出（常规 + 反压）的非线性压缩耗时
+        # zram_compress_ms 按系数 some_per_compress_ms 折成 some avg10 增量（zram_compress.cost_some），经
+        # add_some 叠加。叠加点在换出代价 / 换入代价之后、策略 decide 之前——不改本步反压判定，但会进入
+        # 本步 psi_level、策略输入与下一步的 observe 起点；系数 0 / 未设 zram_compress / 无 psi / 本步没换出
+        # 时恒 0.0 且不调用 add_some（不刷峰值）。
+        zram_compress_cost_some_applied = 0.0
+        if (
+            self.zram_compress is not None
+            and self.psi is not None
+            and zram_compress_ms > 0.0
+        ):
+            zc_some = self.zram_compress.cost_some(zram_compress_ms)
+            if zc_some > 0.0:
+                psi_some = self.psi.add_some(zc_some)
+                zram_compress_cost_some_applied = zc_some
+
         # vmstat 近似累计（策略模式读，非策略模式只记账不影响行为）
         self._update_vmstat(action, reclaimed_file_kb, swapped_kb, alloc_kb)
         # 连续 direct reclaim 卡顿时长（策略模式传给 MemorySample.direct_reclaim_ms）
@@ -1146,6 +1177,7 @@ class MemorySimulator:
             swap_in_cost_some=swap_in_cost_some_applied,
             zram_compress_ms=zram_compress_ms,
             zram_decompress_ms=zram_decompress_ms,
+            zram_compress_cost_some=zram_compress_cost_some_applied,
         )
         self.history.append(result)
         return result
@@ -1249,4 +1281,7 @@ class MemorySimulator:
             "swap_in_heat_peak": round(self.heat_peak, 6),
             "zram_compress_ms": round(sum(r.zram_compress_ms for r in results), 3),
             "zram_decompress_ms": round(sum(r.zram_decompress_ms for r in results), 3),
+            "zram_compress_cost_some": round(
+                sum(r.zram_compress_cost_some for r in results), 3
+            ),
         }

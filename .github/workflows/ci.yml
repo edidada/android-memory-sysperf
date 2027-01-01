@@ -50,6 +50,7 @@ jobs:
           python benchmarks/bench_swapin_heat.py
           python benchmarks/bench_zram_compress.py
           python benchmarks/bench_zram_compress_axes.py
+          python benchmarks/bench_zram_compress_some.py
 
   c-tests:
     name: C PSI 解析器 (gcc)
