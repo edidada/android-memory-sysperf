@@ -323,7 +323,7 @@ def test_walkthrough_z_marginal_pivot_pareto_score_find():
     )
     # score：swap_in_ms 与 swap_in_kb 严格线性（0.005 ms/kB）→ minimize 两指标时分数 = 2 × 归一化换入量
     ranked = result.score({"swap_in_kb": 1.0, "swap_in_ms": 1.0})
-    assert [(p.params["swap_in_heat_decay"], p.params["swap_in_heat_fault_rate"], s) for p, s in ranked] == [
+    assert [(p.params["swap_in_heat.decay"], p.params["swap_in_heat.fault_rate"], s) for p, s in ranked] == [
         (0.5, 0.25, 0.0),
         (1.0, 0.25, 0.4),
         (0.5, 0.5, 1.676596),
@@ -331,7 +331,7 @@ def test_walkthrough_z_marginal_pivot_pareto_score_find():
     ]
     # maximize 换入量：kb 收益与耗时代价是同一因子（严格线性）→ 归一化互补，四点得分并列 1.0（稳定排序保持网格顺序）
     ranked_max = result.score({"swap_in_kb": 1.0, "swap_in_ms": 1.0}, maximize=("swap_in_kb",))
-    assert [(p.params["swap_in_heat_decay"], p.params["swap_in_heat_fault_rate"], s) for p, s in ranked_max] == [
+    assert [(p.params["swap_in_heat.decay"], p.params["swap_in_heat.fault_rate"], s) for p, s in ranked_max] == [
         (0.5, 0.25, 1.0),
         (0.5, 0.5, 1.0),
         (1.0, 0.25, 1.0),
