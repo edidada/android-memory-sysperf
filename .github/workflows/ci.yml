@@ -44,6 +44,7 @@ jobs:
           python benchmarks/bench_memcg_whatif.py
           python benchmarks/bench_memcg_cost_benefit.py
           python benchmarks/bench_memcg_global.py
+          python benchmarks/bench_memcg_global_whatif.py
           python benchmarks/bench_whatif_query.py
           python benchmarks/bench_swapin_heat.py
           python benchmarks/bench_zram_compress.py

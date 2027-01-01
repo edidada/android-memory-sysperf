@@ -1,0 +1,415 @@
+"""整机水位 × cgroup 限额联动层的 what-if 扫描（`link.min_kb / link.low_kb / link.protect_low / group.<组名>.low_kb` → 指标表 / 主效应 / 交互表 / 帕累托前沿 / 评分）。
+
+对应知识点：`knowledge/04-cgroup-v1-v2.md` 第 4.9 节（4.8 的联调模型 + 4.3 的 what-if 方法）。
+
+`memcg_global.MemcgGlobalLink` 只能一次回放一组整机联动配置（走查 AH ~ AN 手算）；真机调参时更常问的是
+「整机 low 水位设 400 还是 500 还是 600？」「`memory.low` 保护开 / 关对每组各挨多少刀的影响？」「把后台组的
+`memory.low` 从 0 调到 600 能不能让整机回收转去找前台组？」本模块把这类问题做成可单测的笛卡尔积扫描
+（内核仍是 `MemcgGlobalLink`，`run_memcg_global_grid` 逐点新建成员账本后回放同一 `steps`）：
+
+- 轴（axis）是「参数名 → 取值序列」，支持两种写法：
+  - `link.<GlobalLinkConfig 字段>`：`min_kb`（整机 min 水位）、`low_kb`（整机 low 水位，要求 `low_kb >= min_kb`）、
+    `protect_low`（bool 轴：`True` = 全局回收遵守各组 `memory.low`；`False` = 忽略各组 low_kb）；
+  - `group.<组名>.low_kb`：某组的 `memory.low` 软保护线（默认 0）；组名必须出现在 `base_groups` 里，否则 `ValueError`。
+    组内限额 `high_kb / max_kb / oom_group` 不是本模块的轴（它们属于 `memcg_whatif.py`；组内回收对整机水位的影响
+    已经体现在整机回收前的 `sim.free_kb` 里，要看它们请用 `memcg_whatif`）。
+- `run_memcg_global_grid(base_groups, members_factory, steps, axes, *, config=None, link=None, free_kb=0, max_points=256)`
+  对每个组合：`apply_global_axes`（frozen `replace`，不改原对象）→ `members_factory()` 新建一份 `MemcgMember`
+  账本 → `MemcgGlobalLink(...).run(steps)` → 把 `summary()` 扁平化成指标字典（`flatten_global_link_summary`）并补
+  3 个派生指标 `free_floor_kb`（全程宿主空闲最低点）/ `under_min_peak_kb`（全程 `under_min_kb` 最大值）/
+  `protected_steps_total`（全程受保护组的「组·步」数 = Σ 每步 `len(protected_groups)`），同时记录 `under_min_kb > 0`
+  的步序号（`MemcgGlobalWhatIfPoint.under_min_steps`，1-based）；
+- `MemcgGlobalWhatIfPoint` 的指标命名（在 `flatten_memcg_summary` 的 `steps / free_kb / zram_used_kb / zram_peak_kb /
+  group.<组名>.<组内字段> / *_total` 之上追加整机联动的键）：
+  - 整机累计：`global_reclaimed_file_kb / global_swapped_kb / global_ok_steps / global_kswapd_steps /
+    global_direct_steps / under_min_steps / global_min_kb / global_low_kb / protect_low`；
+  - 整机 PSI：`sys_psi_some_avg10 / sys_psi_full_avg10 / sys_psi_peak_some_avg10 / sys_psi_peak_full_avg10`；
+  - 供体计数：`global_donor_steps.<组名>`（该组被整机回收动过的步数）与 `global_donor_steps_total`（Σ 各组）；
+  - 派生：`free_floor_kb / under_min_peak_kb / protected_steps_total`，以及 `first_under_min_step`（首次
+    `under_min_kb > 0` 的 1-based 步号，没有则 None——与 `memcg_whatif` 的 `first_oom_kill_step` 同口径）；
+  - 注意 `swapped_kb_total / reclaimed_file_kb_total` 等 `*_total` 仍是**组内**回收的合计（来自 `sim.summary()`），
+    整机回收的账看 `global_*` 键；整机回收不回写组快照与组 PSI（见 knowledge/04 4.8 边界）；
+- `MemcgGlobalWhatIfResult` 提供 `find / values / best / marginal / pivot / pivot3 / pivot_n / pareto / score / rows`，
+  实现全部委托公共模块 `whatif_query.py`（与 `memcg_whatif` / `lmkd_whatif` 共用同一份实现，见 knowledge/12 7.15 节）。
+
+约束（都会抛 `ValueError`，信息里带出错的轴或组合）：
+- `axes` 不能为空；每个轴的取值不能为空；轴名归一后不能重复；总点数不能超过 `max_points`（默认 256）；
+- 轴名无法识别、`GlobalLinkConfig` 字段名不认识、组名不在 `base_groups` 里、组轴字段不是 `low_kb`；
+- 某个组合本身非法（如 `link.low_kb < link.min_kb`、`link.min_kb=-1`、`link.protect_low=1`、`group.bg.low_kb=-1`）时，
+  异常信息以 `参数组合 {...} 非法:` 开头，保留原始 `ValueError` 说明作为 `__cause__`。
+
+所有数值都是教学模型的确定性回放结果，不是真机标定。
+"""
+from __future__ import annotations
+
+import itertools
+from dataclasses import dataclass, replace
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+
+from .memcg import MemcgCharge, MemcgConfig, MemcgGroupConfig, MemcgMember
+from .memcg_global import GlobalLinkConfig, MemcgGlobalLink
+from .memcg_whatif import flatten_memcg_summary
+from .whatif_query import (
+    best_point,
+    find_point,
+    format_params,
+    marginal as marginal_query,
+    pareto as pareto_query,
+    pivot as pivot_query,
+    pivot3 as pivot3_query,
+    pivot_n as pivot_n_query,
+    rows as rows_query,
+    score as score_query,
+    values as values_query,
+)
+
+LINK_AXIS_PREFIX = "link."
+GROUP_AXIS_PREFIX = "group."
+
+# GlobalLinkConfig 中可作为轴的字段（嵌套的 psi 配置不是轴）
+LINK_AXIS_FIELDS = frozenset({"min_kb", "low_kb", "protect_low"})
+# 组轴只扫 memory.low：组内 high_kb / max_kb / oom_group 归 memcg_whatif 管
+GLOBAL_GROUP_FIELDS = frozenset({"low_kb"})
+
+# MemcgGlobalLink.summary() 里 sim.summary() 之外的整机联动键（原样搬进扁平化指标）
+GLOBAL_SUMMARY_KEYS = (
+    "global_reclaimed_file_kb",
+    "global_swapped_kb",
+    "global_ok_steps",
+    "global_kswapd_steps",
+    "global_direct_steps",
+    "under_min_steps",
+    "global_min_kb",
+    "global_low_kb",
+    "protect_low",
+    "sys_psi_some_avg10",
+    "sys_psi_full_avg10",
+    "sys_psi_peak_some_avg10",
+    "sys_psi_peak_full_avg10",
+)
+
+# 派生指标（不在扁平化 summary 里）
+DERIVED_METRICS = ("first_under_min_step",)
+
+DEFAULT_MAX_POINTS = 256
+
+
+def parse_global_axis(name: str) -> Tuple[str, str, str]:
+    """解析整机联动轴名，返回 `(kind, group, field)`。
+
+    - `link.<字段>` → `("link", "", <min_kb|low_kb|protect_low>)`；
+    - `group.<组名>.low_kb` → `("group", <组名>, "low_kb")`；
+    - 其他写法 → `ValueError`。
+    """
+    if not isinstance(name, str) or not name:
+        raise ValueError(f"轴名必须是非空字符串，收到 {name!r}")
+    if name.startswith(LINK_AXIS_PREFIX):
+        field = name[len(LINK_AXIS_PREFIX):]
+        if field not in LINK_AXIS_FIELDS:
+            raise ValueError(
+                f"未知的 GlobalLinkConfig 轴字段: {name}（支持 link.min_kb、low_kb 或 protect_low）"
+            )
+        return "link", "", field
+    if name.startswith(GROUP_AXIS_PREFIX):
+        rest = name[len(GROUP_AXIS_PREFIX):]
+        group, sep, field = rest.rpartition(".")
+        if not sep or not group or field not in GLOBAL_GROUP_FIELDS:
+            raise ValueError(
+                f"未知的组轴: {name}（本模块只扫 memory.low，写法 group.<组名>.low_kb）"
+            )
+        return "group", group, field
+    raise ValueError(
+        f"无法识别的轴名 {name!r}（支持 link.min_kb|low_kb|protect_low、group.<组名>.low_kb）"
+    )
+
+
+def canonical_global_axis_name(name: str) -> str:
+    """轴名的规范写法：`link.<字段>` 或 `group.<组名>.low_kb`。"""
+    kind, group, field = parse_global_axis(name)
+    if kind == "link":
+        return f"{LINK_AXIS_PREFIX}{field}"
+    return f"{GROUP_AXIS_PREFIX}{group}.{field}"
+
+
+def apply_global_axes(
+    groups: Sequence[MemcgGroupConfig],
+    link: GlobalLinkConfig,
+    params: Mapping[str, Any],
+) -> Tuple[Tuple[MemcgGroupConfig, ...], GlobalLinkConfig]:
+    """按 `params`（轴名 → 值）替换整机联动配置与各组 `low_kb`，返回新的 `(groups, link)`，原对象不被修改。
+
+    - `link.*` 轴写进 `GlobalLinkConfig`（`dataclasses.replace`，`__post_init__` 立即校验：`min_kb` / `low_kb` 为负、
+      `low_kb < min_kb`、`protect_low` 非 bool 都会 `ValueError`）；
+    - `group.<组名>.low_kb` 只替换该组的 `low_kb`（为负 → `MemcgGroupConfig` 校验 `ValueError`）；组名不在
+      `groups` 里 → `ValueError`。
+    """
+    base_names = [g.name for g in groups]
+    link_updates: Dict[str, Any] = {}
+    group_updates: Dict[str, Dict[str, Any]] = {}
+    for name, value in params.items():
+        kind, group, field = parse_global_axis(name)
+        if kind == "link":
+            link_updates[field] = value
+        else:
+            if group not in base_names:
+                raise ValueError(f"未知的组: {group!r}（可用的组: {', '.join(base_names)}）")
+            group_updates.setdefault(group, {})[field] = value
+    lk = replace(link, **link_updates) if link_updates else link
+    out: List[MemcgGroupConfig] = []
+    for g in groups:
+        updates = group_updates.get(g.name)
+        out.append(replace(g, **updates) if updates else g)
+    return tuple(out), lk
+
+
+def flatten_global_link_summary(summary: Mapping[str, Any]) -> Dict[str, Any]:
+    """把 `MemcgGlobalLink.summary()` 扁平化成 `指标名 → 值` 字典（供 what-if 查询 / 评分 / 帕累托使用）。
+
+    - 先复用 `memcg_whatif.flatten_memcg_summary`：`steps / free_kb / zram_used_kb / zram_peak_kb`、
+      `group.<组名>.<组内字段>`（组内回收 / 组内 PSI，不含整机回收）、`*_total`（组内合计）；
+    - 再搬入 `GLOBAL_SUMMARY_KEYS` 的 13 个整机联动键（`global_* / under_min_steps / global_min_kb /
+      global_low_kb / protect_low / sys_psi_*` 四项）；
+    - 供体计数拆成 `global_donor_steps.<组名>` 与合计 `global_donor_steps_total`。
+    """
+    flat: Dict[str, Any] = flatten_memcg_summary(summary)
+    for key in GLOBAL_SUMMARY_KEYS:
+        flat[key] = summary[key]
+    donor_steps = summary.get("global_donor_steps", {})
+    donor_total = 0
+    for name, count in donor_steps.items():
+        flat[f"global_donor_steps.{name}"] = count
+        donor_total += count
+    flat["global_donor_steps_total"] = donor_total
+    return flat
+
+
+@dataclass(frozen=True)
+class MemcgGlobalWhatIfPoint:
+    """网格里的一个整机联动参数组合及其回放结果。"""
+
+    params: Dict[str, Any]  # 规范轴名 → 本点取值
+    summary: Dict[str, Any]  # 扁平化指标（flatten_global_link_summary）+ free_floor_kb / under_min_peak_kb / protected_steps_total
+    under_min_steps: Tuple[int, ...] = ()  # 整机回收后 free < min_kb（under_min_kb > 0）的步序号（1-based）
+
+    @property
+    def first_under_min_step(self) -> Optional[int]:
+        """首次整机回收后仍低于 min 水位的步序号（1-based）；全程没有缺口为 None。"""
+        return self.under_min_steps[0] if self.under_min_steps else None
+
+
+def metric_value(point: MemcgGlobalWhatIfPoint, name: str) -> Any:
+    """取指标值：扁平化 summary 字段（含 `group.<组>.*` / `*_total` / `global_*` / `sys_psi_*` / `global_donor_steps.*` /
+    `free_floor_kb` / `under_min_peak_kb` / `protected_steps_total`），或派生指标 `first_under_min_step`。"""
+    if name == "first_under_min_step":
+        return point.first_under_min_step
+    if name in point.summary:
+        return point.summary[name]
+    raise ValueError(
+        f"未知指标 {name!r}（可用扁平化 summary 字段、first_under_min_step）"
+    )
+
+
+@dataclass(frozen=True)
+class MemcgGlobalWhatIfResult:
+    """`run_memcg_global_grid` 的返回值：轴定义 + 每个组合的点 + 若干汇总查询（实现委托 `whatif_query.py` 公共层）。"""
+
+    axis_names: Tuple[str, ...]
+    axis_values: Dict[str, Tuple[Any, ...]]
+    points: Tuple[MemcgGlobalWhatIfPoint, ...]
+
+    def __len__(self) -> int:
+        return len(self.points)
+
+    def find(self, params: Mapping[str, Any]) -> MemcgGlobalWhatIfPoint:
+        """按参数查唯一的点（可只给部分轴）。
+
+        - 给了不属于本网格的轴 → `ValueError`；
+        - 没有点匹配 → `KeyError`；
+        - 匹配到多个点（部分匹配不唯一）→ `ValueError`，提示补全剩余轴。
+        """
+        return find_point(
+            self.points, self.axis_names, params, canonicalize=canonical_global_axis_name
+        )
+
+    def values(self, metric: str) -> List[Any]:
+        """按 `points` 顺序列出各点的指标值（见 `metric_value`）。"""
+        return values_query(self.points, metric, metric_value=metric_value)
+
+    def best(self, metric: str, *, minimize: bool = True) -> MemcgGlobalWhatIfPoint:
+        """按数值指标找最优（最小 / 最大）的点；指标为 None 或非数值时 `ValueError`（并列取先出现的点）。"""
+        return best_point(
+            self.points, metric, minimize=minimize, metric_value=metric_value
+        )
+
+    def marginal(self, axis: str, metric: str) -> Dict[Any, float]:
+        """单轴主效应：该轴每个取值下指标的算术均值（在其余所有轴的取值上平均）。"""
+        return marginal_query(
+            self.axis_names,
+            self.axis_values,
+            self.points,
+            axis,
+            metric,
+            canonicalize=canonical_global_axis_name,
+            metric_value=metric_value,
+        )
+
+    def pivot(self, axis_a: str, axis_b: str, metric: str) -> Dict[Tuple[Any, Any], float]:
+        """两轴交互表：`(axis_a 取值, axis_b 取值) → 指标均值`（按 `axis_values` 的顺序展开）。"""
+        return pivot_query(
+            self.axis_names,
+            self.axis_values,
+            self.points,
+            axis_a,
+            axis_b,
+            metric,
+            canonicalize=canonical_global_axis_name,
+            metric_value=metric_value,
+        )
+
+    def pivot3(
+        self, axis_a: str, axis_b: str, axis_c: str, metric: str
+    ) -> Dict[Tuple[Any, Any, Any], float]:
+        """三轴交叉表：`(a 取值, b 取值, c 取值) → 指标均值`（其余轴取均值；键按 `axis_values` 顺序展开）。"""
+        return pivot3_query(
+            self.axis_names,
+            self.axis_values,
+            self.points,
+            axis_a,
+            axis_b,
+            axis_c,
+            metric,
+            canonicalize=canonical_global_axis_name,
+            metric_value=metric_value,
+        )
+
+    def pivot_n(
+        self, axes: Sequence[str], metric: str
+    ) -> Dict[Tuple[Any, ...], float]:
+        """通用 N 轴交叉表：`(a 取值, …, n 取值) → 指标均值`（未选中的轴取均值；键按 `axis_values` 顺序展开）。
+
+        `axes` 为非空轴名序列（1 个轴等价 `marginal`、2 个等价 `pivot`、3 个等价 `pivot3`）；轴须属于本网格且
+        归一后不重复，否则 `ValueError`；未知指标 / 非数值指标同样 `ValueError`。
+        """
+        return pivot_n_query(
+            self.axis_names,
+            self.axis_values,
+            self.points,
+            axes,
+            metric,
+            canonicalize=canonical_global_axis_name,
+            metric_value=metric_value,
+        )
+
+    def pareto(
+        self, metrics: Sequence[str], *, maximize: Sequence[str] = ()
+    ) -> List[MemcgGlobalWhatIfPoint]:
+        """多指标帕累托前沿（默认所有指标越小越好，`maximize` 里的指标越大越好），保持网格顺序。
+
+        定义与边界同 `memcg_whatif.MemcgWhatIfResult.pareto`（支配 = 所有指标不差且至少一个严格更优；
+        指标向量完全相同的点只保留网格里最先出现的）。
+        """
+        return pareto_query(
+            self.points, metrics, maximize=maximize, metric_value=metric_value
+        )
+
+    def score(
+        self,
+        weights: Mapping[str, float],
+        *,
+        maximize: Sequence[str] = (),
+    ) -> List[Tuple[MemcgGlobalWhatIfPoint, float]]:
+        """多指标加权评分：每个指标先在网格内做 min–max 归一化到 `[0, 1]`，再按 `weights` 加权求和（越小越好）。"""
+        return score_query(
+            self.points, weights, maximize=maximize, metric_value=metric_value
+        )
+
+    def rows(self, metrics: Sequence[str]) -> List[Dict[str, Any]]:
+        """展开成表格行：每行 = 各轴取值 + 指定指标（按 `points` 顺序）。"""
+        return rows_query(self.points, metrics, metric_value=metric_value)
+
+
+def run_memcg_global_grid(
+    base_groups: Sequence[MemcgGroupConfig],
+    members_factory: Callable[[], Iterable[MemcgMember]],
+    steps: Iterable[Tuple[int, Sequence[MemcgCharge]]],
+    axes: Mapping[str, Sequence[Any]],
+    *,
+    config: Optional[MemcgConfig] = None,
+    link: Optional[GlobalLinkConfig] = None,
+    free_kb: int = 0,
+    max_points: int = DEFAULT_MAX_POINTS,
+) -> MemcgGlobalWhatIfResult:
+    """对 `axes` 的笛卡尔积逐点回放 `MemcgGlobalLink`，返回 `MemcgGlobalWhatIfResult`。
+
+    - `base_groups`：基准组限额（每个点由 `apply_global_axes` 在其上替换，不被修改）；
+    - `members_factory`：每个点调用一次，返回该次回放用的全新 `MemcgMember` 列表（成员账本会被仿真改写，
+      不能跨点复用同一个对象）；
+    - `steps`：`(ts_ms, charges)` 序列（与 `MemcgGlobalLink.run` 同序），先物化成 list 供每个点复用
+      （`MemcgCharge` 是 frozen 的，可安全共享）；
+    - `config`：基准 `MemcgConfig`（None = 默认配置）；`link`：基准 `GlobalLinkConfig`（None = 默认 min 0 / low 0，
+      即不启用整机联动）；`free_kb`：初始宿主空闲（透传）；
+    - `max_points`：点数上限（防止轴 / 取值过多把 CI 拖垮）。
+    """
+    if not axes:
+        raise ValueError("axes 不能为空（至少给一个参数轴）")
+    if max_points < 1:
+        raise ValueError("max_points 必须 >= 1")
+    base_link = link if link is not None else GlobalLinkConfig()
+    base_names = [g.name for g in base_groups]
+    canonical_axes: Dict[str, Tuple[str, str, str]] = {}
+    axis_values: Dict[str, Tuple[Any, ...]] = {}
+    for raw_name, raw_values in axes.items():
+        canon = canonical_global_axis_name(raw_name)
+        if canon in canonical_axes:
+            raise ValueError(f"轴名归一后重复: {raw_name!r} 与已有轴都指向 {canon}")
+        parsed = parse_global_axis(raw_name)
+        if parsed[0] == "group" and parsed[1] not in base_names:
+            raise ValueError(
+                f"未知的组: {parsed[1]!r}（可用的组: {', '.join(base_names)}）"
+            )
+        values = tuple(raw_values)
+        if not values:
+            raise ValueError(f"轴 {raw_name!r} 的取值不能为空")
+        canonical_axes[canon] = parsed
+        axis_values[canon] = values
+    axis_names = tuple(canonical_axes)
+    total = 1
+    for vals in axis_values.values():
+        total *= len(vals)
+    if total > max_points:
+        raise ValueError(f"参数网格共 {total} 个点，超过 max_points={max_points}")
+    step_list = [(int(ts_ms), list(charges)) for ts_ms, charges in steps]
+    points: List[MemcgGlobalWhatIfPoint] = []
+    for combo in itertools.product(*(axis_values[n] for n in axis_names)):
+        params = dict(zip(axis_names, combo))
+        try:
+            groups, lk = apply_global_axes(base_groups, base_link, params)
+            link_obj = MemcgGlobalLink(
+                groups, members_factory(), config=config, link=lk, free_kb=free_kb
+            )
+            link_obj.run(step_list)
+        except ValueError as exc:
+            raise ValueError(f"参数组合 {format_params(params)} 非法: {exc}") from exc
+        flat = flatten_global_link_summary(link_obj.summary())
+        flat["free_floor_kb"] = min(
+            (r.free_kb for r in link_obj.history), default=link_obj.sim.free_kb
+        )
+        flat["under_min_peak_kb"] = max(
+            (r.under_min_kb for r in link_obj.history), default=0
+        )
+        flat["protected_steps_total"] = sum(
+            len(r.protected_groups) for r in link_obj.history
+        )
+        under_min_steps = tuple(
+            idx + 1
+            for idx, result in enumerate(link_obj.history)
+            if result.under_min_kb > 0
+        )
+        points.append(
+            MemcgGlobalWhatIfPoint(
+                params=params, summary=flat, under_min_steps=under_min_steps
+            )
+        )
+    return MemcgGlobalWhatIfResult(
+        axis_names=axis_names, axis_values=axis_values, points=tuple(points)
+    )

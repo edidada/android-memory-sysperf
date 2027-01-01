@@ -829,6 +829,163 @@ full 恒 0.0，`global_ok_steps=6`、`sys_psi_peak_some_avg10=2.0`。
 - 所有默认值（水位、zram 上限、压缩比、PSI 增益）都是教学取值，不是真机标定；真机对齐用 `cat /sys/fs/cgroup/<path>/memory.low`、`memory.current`、`memory.events`、`memory.pressure` 与 `cat /proc/pressure/memory` 做同一套口径的对照；
 - 测试与基准：`tests/test_memcg_global.py` 14 例（含 `test_memcg_whatif.py` 的 `GROUP_FIELDS` 断言同步加上 `low_kb`）+ `benchmarks/bench_memcg_global.py` 两项（`memcg_global_low_protection`：走查 AH 保护开 / 关各一次 × 200 轮；`memcg_global_psi_steps`：走查 AJ 5 步 × 200 轮），预算 3 000 ms / 3 000 ms，由 GitHub Actions 运行。
 
+### 4.9 整机联动的 what-if 扫描：`link.min_kb / link.low_kb / link.protect_low` × `group.<组名>.low_kb`（`memcg_global_whatif.py`，走查 AO ~ AV）
+
+4.8 的 `MemcgGlobalLink` 只能一次回放一组整机联动配置（走查 AH ~ AN 手算）；4.3 的 `memcg_whatif` 只扫 `MemcgSimulator`（**纯组内**，`group.<组名>.low_kb` 在那里不改变任何指标）。
+`memcg_global_whatif.py` 把 4.3 的 what-if 方法原样套到 4.8 的整机联动层上：`run_memcg_global_grid(base_groups, members_factory, steps, axes, *,
+config=None, link=None, free_kb=0, max_points=256)` 对 `axes` 的笛卡尔积逐点 `apply_global_axes`（frozen `replace`）→ `members_factory()` 新建成员账本 →
+`MemcgGlobalLink(...).run(steps)` → `flatten_global_link_summary(link.summary())`。
+
+**轴写法**（`parse_global_axis` / `canonical_global_axis_name`）：
+
+| 轴 | 取值 | 说明 |
+| --- | --- | --- |
+| `link.min_kb` | 整数 ≥ 0 | 整机 min 水位（`GlobalLinkConfig.min_kb`）；与 `link.low_kb` 组合须满足 `low_kb >= min_kb`，否则该点报 `参数组合 {...} 非法: low_kb 不能小于 min_kb` |
+| `link.low_kb` | 整数 ≥ 0 | 整机 low 水位（全局回收目标 = 它） |
+| `link.protect_low` | bool | True = 全局回收遵守各组 `memory.low`；False = 忽略各组 low_kb（0 / 1 会报 `protect_low 必须是 bool`） |
+| `group.<组名>.low_kb` | 整数 ≥ 0 | 某组的 `memory.low`（`MemcgGroupConfig.low_kb`）；组名必须出现在 `base_groups` 里（否则 `未知的组: ...`）；组内 `high_kb / max_kb / oom_group` 与 `memcg.*` **不是**本模块的轴（仍归 `memcg_whatif`） |
+
+其他写法（`link.psi`、`group.bg.high_kb`、`group.low_kb`、`memcg.zram_limit_kb`）分别报 `未知的 GlobalLinkConfig 轴字段` / `未知的组轴` / `无法识别的轴名`。
+
+**扁平化指标**（`flatten_global_link_summary` = `flatten_memcg_summary(summary)` + 下列键）：
+
+| 组 | 键 |
+| --- | --- |
+| 组内口径（沿用 4.3） | `steps / free_kb / zram_used_kb / zram_peak_kb`、`group.<组名>.<组内字段>`（含 `usage_kb / swapped_kb / psi_*` 等）、`*_total`（`swapped_kb_total / reclaimed_file_kb_total / ...` 仍是**组内**回收合计） |
+| 整机累计（13 键） | `global_reclaimed_file_kb / global_swapped_kb / global_ok_steps / global_kswapd_steps / global_direct_steps / under_min_steps / global_min_kb / global_low_kb / protect_low / sys_psi_some_avg10 / sys_psi_full_avg10 / sys_psi_peak_some_avg10 / sys_psi_peak_full_avg10` |
+| 供体计数 | `global_donor_steps.<组名>`（该组被整机回收动过的步数）+ `global_donor_steps_total`（Σ 各组） |
+| 派生（每点现算） | `free_floor_kb`（全程宿主空闲最低点）、`under_min_peak_kb`（全程 `under_min_kb` 最大值）、`protected_steps_total`（Σ 每步 `len(protected_groups)`）、`first_under_min_step`（首次 `under_min_kb > 0` 的 1-based 步号，没有则 None——与 `first_oom_kill_step` 同口径） |
+
+注意 `group.<组名>.usage_kb` 是 `summary()` 时点（**整机回收之后**）的组用量（成员账本已被整机回收改写），而 `step.groups` 快照是整机回收**前**的时点（4.8 边界）；
+`group.<组名>.swapped_kb / psi_*` 仍只记组内回收（整机回收不进组账）。`MemcgGlobalWhatIfResult` 的 `find / values / best / marginal / pivot / pivot3 / pivot_n /
+pareto / score / rows` 全部委托 `whatif_query.py`（与 4.3 同一份实现、同一套报错文案）。
+
+**走查 AO：`link.protect_low` 单轴 [True, False] = 走查 AH 的保护开 / 关两版（`test_grid_protect_low_axis_on_ah`）**
+
+场景同走查 AH：bg `low_kb=600`、bg_worker ad 900 anon 600 CACHED；fg_cached adj 500 anon 300 CACHED、fg_app adj 0 anon 100 ACTIVE；`MemcgConfig(zram_limit_kb=1 000, compress_ratio=2.0)`、
+`free_kb=800`、`link=GlobalLinkConfig(min_kb=200, low_kb=500)`；步 1 charge `MemcgCharge(302, anon_kb=500)`：
+
+| `link.protect_low` | `global_swapped_kb` | `free_kb` | `zram_used_kb` | `global_donor_steps.fg / .bg / total` | `protected_steps_total` | `sys_psi_some_avg10` | `group.bg.usage_kb` | `group.fg.usage_kb` |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| True | 300 | 450 | 150 | 1 / 0 / 1 | 1 | 2.0 | 600 | 600 |
+| False | 399 | 500 | 199 | 1 / 1 / 2 | 0 | 2.0 | 501 | 600 |
+
+两点的 `swapped_kb_total`（组内口径）都是 0、`under_min_steps` 都是 0、`first_under_min_step` 都是 None；`best("global_swapped_kb")` 取 protect True（300 < 399），
+`best("free_kb", minimize=False)` 取 protect False（500 > 450）。
+
+**走查 AP：`group.bg.low_kb` [0, 600] 与保护开关等价（`test_grid_group_low_kb_axis_equals_protect_toggle_on_ah`）**：同一 AH 场景（`protect_low` 默认 True）：
+
+| `group.bg.low_kb` | bg 余量 / 是否受保护 | `global_swapped_kb` | `free_kb` | `zram_used_kb` | `global_donor_steps.bg` | total | `protected_steps_total` | `group.bg.usage_kb` |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 0 | 余量 600、不保护（low=0 不算受保护） | 399 | 500 | 199 | 1 | 2 | 0 | 501 |
+| 600 | usage 600 ≤ 600 → 受保护 | 300 | 450 | 150 | 0 | 1 | 1 | 600 |
+
+读表：`group.bg.low_kb=0` 与走查 AO 的 `protect_low=False` 逐字段一致，`group.bg.low_kb=600` 与 `protect_low=True` 逐字段一致——**「组的 low 线」和「整机是否遵守 low」是同一件事的两个旋钮**；
+`protect_low=False` 时即使组设了 low 600 也无效（走查 AO / AR 的 False 列）。
+
+**走查 AQ：`link.low_kb` [400, 500, 600]（AH 场景、protect 开、bg low 600 受保护）（`test_grid_link_low_kb_axis_on_ah`）**
+
+fg 可回收的只有 `fg_cached` 的 300 kB（`fg_app` 是 ACTIVE 不参与）；入口 free 300（≥ min 200 → 三点都是 kswapd）：
+
+| `link.low_kb` | `gap = low − free` | `x_need`（回退后） | 实际换出 | `free_kb` | `zram_used_kb` | `group.fg.usage_kb`（整机回收后） |
+| --- | --- | --- | --- | --- | --- | --- |
+| 400 | 100 | 200 → 199（199 − 99 = 100） | 199（`fg_cached` 被换 199） | 400 | 99 | 701（fg_cached 101 + fg_app 600） |
+| 500 | 200 | 400 → 399（399 − 199 = 200） | 300（`fg_cached` 上限，budget 399 只拿到 300） | 450 | 150 | 600 |
+| 600 | 300 | 600 → 599（599 − 299 = 300） | 300（同样被上限卡住） | 450 | 150 | 600 |
+
+三点 `global_kswapd_steps` 都是 1、`global_ok_steps` 都是 0、`protected_steps_total` 都是 1（bg 受保护）、`under_min_steps` 都是 0、`sys_psi_some_avg10` 都是 2.0；
+`best("global_swapped_kb")` 取 low 400。读表：把整机 low 从 600 降到 400 少换 101 kB 原始页、多留 101 kB 在 `fg_cached`（`free_kb` 450 → 400 恰好等于 low）。
+
+**走查 AR：`link.low_kb` [400, 500] × `link.protect_low` [True, False] 4 点 + `marginal` / `pivot` / `pivot_n`（`test_grid_two_axes_pivot_and_marginal_on_ah`）**
+
+点序 = `itertools.product(low_kb, protect_low)` = `(400, T) (400, F) (500, T) (500, F)`：
+
+| 点 | `global_swapped_kb` | `free_kb` | `protected_steps_total` | `global_donor_steps_total` |
+| --- | --- | --- | --- | --- |
+| (400, True) | 199 | 400 | 1 | 1 |
+| (400, False) | 199 | 400 | 0 | 1 |
+| (500, True) | 300 | 450 | 1 | 1 |
+| (500, False) | 399 | 500 | 0 | 2 |
+
+- `marginal("link.protect_low", "global_swapped_kb")` = `{True: 249.5, False: 299.0}`（(199+300)/2、(199+399)/2）；`marginal("link.low_kb", "global_swapped_kb")` = `{400: 199.0, 500: 349.5}`；
+  `marginal("link.protect_low", "free_kb")` = `{True: 425.0, False: 450.0}`；
+- `pivot("link.low_kb", "link.protect_low", "global_swapped_kb")` = `{(400, True): 199.0, (400, False): 199.0, (500, True): 300.0, (500, False): 399.0}`；`pivot(..., "free_kb")` = `{(400, True): 400.0, (400, False): 400.0, (500, True): 450.0, (500, False): 500.0}`；
+- `pivot_n(["link.low_kb"], "free_kb")` = `{400: 400.0, 500: 475.0}`（等价 `marginal("link.low_kb", "free_kb")`）；`pivot_n(["link.low_kb", "link.protect_low"], "free_kb") == pivot(...)`。
+
+读表：**low 400 时保护开 / 关的换出量与空闲完全相同（199 / 400）**——此时 fg 是被动用的第一供体且刚好够补 gap，bg 只是「被记为受保护」而没轮上；只有 `protected_steps_total`（1 vs 0）能区分两点。
+low 500 时保护关让步数多 99 kB（399 vs 300）、free 高 50 kB（500 vs 450）——**保护开是用更低的 free 换「不牺牲受保护组」**；做 what-if 时 `global_swapped_kb` 与 `free_kb` 不是同向指标，不能只看一个。
+
+**走查 AS：走查 AI 场景上 `group.gamma.low_kb` [0, 400] 改供体顺序与换出对象（`test_grid_group_low_kb_on_ai_changes_donor_order`）**
+
+场景同走查 AI（alpha / beta / gamma 三组，`free_kb=700`、`link=GlobalLinkConfig(min_kb=200, low_kb=600)`、`MemcgConfig(zram_limit_kb=1 000, compress_ratio=2.0)`，步 1 charge 101 anon 400 → gamma usage 700、free 300、gap 300）：
+
+| `group.gamma.low_kb` | 余量（降序） | 阶梯一（文件页） | 阶梯二（匿名页） | `global_swapped_kb` / `free_kb` / `zram` | `global_donor_steps` alpha / beta / gamma | `group.*.usage_kb`（整机回收后） |
+| --- | --- | --- | --- | --- | --- | --- |
+| 0 | gamma 700 → beta 500 → alpha 200 | gamma 0；beta 100（余 400）；alpha 100（余 100）→ free 500 | gap 100 → gamma `x_need` 199 → `gamma_big` 换出 199（cost 99）→ free 600 | 199 / 600 / 99 | 1 / 1 / 1（total 3） | gamma 501、beta 400、alpha 100 |
+| 400 | beta 500 → gamma 300 → alpha 200 | beta 100（余 400）；gamma 0；alpha 100（余 100）→ free 500 | gap 100 → beta `x_need` 199 → `beta_cache` 换出 199（cost 99）→ free 600 | 199 / 600 / 99 | 1 / 1 / 0（total 2） | gamma 700、beta 201、alpha 100 |
+
+读表：两点 `global_reclaimed_file_kb` 都是 200、换出量都是 199、free 都是 600、zram 都是 99——**只看总量完全看不出 gamma 的 low 起了作用**；差别在「谁被换出」（gamma 501 vs 700、beta 400 vs 201）与
+`global_donor_steps.gamma`（1 → 0）、`global_donor_steps_total`（3 → 2）。这就是「`memory.low` 是组间相对保护」的直接量化：gamma 的 low 从 0 抬到 400 后，它从「最肥的第一供体」退到第二供体，
+剩下 100 kB 的 gap 由 beta 承担（阶梯一 beta / alpha 仍先收文件页，与 low 无关）。
+
+**走查 AT：非法组合的报错带 `参数组合 {...} 非法:` 与 `__cause__`（`test_grid_invalid_combo_raises_with_params`）**
+
+| 轴 | 首个非法组合 | 报错（`str(e)` 开头 / `__cause__`） |
+| --- | --- | --- |
+| `link.min_kb: [200, 500]` × `link.low_kb: [400, 500]` | 第 3 点 `{link.min_kb=500, link.low_kb=400}` | `参数组合 {link.min_kb=500, link.low_kb=400} 非法: low_kb 不能小于 min_kb`，`__cause__` 是 `ValueError("low_kb 不能小于 min_kb")`（来自 `GlobalLinkConfig.__post_init__`） |
+| `group.bg.low_kb: [-1, 0]` | `{group.bg.low_kb=-1}` | `参数组合 {group.bg.low_kb=-1} 非法: low_kb 不能为负`（来自 `MemcgGroupConfig` 校验） |
+| `link.protect_low: [1]` | `{link.protect_low=1}` | `参数组合 {link.protect_low=1} 非法: protect_low 必须是 bool` |
+
+与 `memcg_whatif` 同口径：前两个点合法就先算完、遇到非法点即抛（不吞掉、不产半点结果）。网格级校验另有：`axes 不能为空`、`max_points 必须 >= 1`、
+`轴 'link.low_kb' 的取值不能为空`、`未知的组: 'nope'`、`未知的 GlobalLinkConfig 轴字段`、`参数网格共 6 个点，超过 max_points=4`（`test_grid_validation_errors`）。
+
+**走查 AU：走查 AL 场景上 `link.min_kb` [200, 300] → `under_min_*` 指标与整机 PSI（`test_under_min_metrics_on_al_min_kb_axis`）**
+
+场景同走查 AL：1 组 app、`app_cache`（101，adj 500，anon 1 000，CACHED）、`MemcgConfig(zram_limit_kb=100, compress_ratio=2.0)`、`free_kb=400`、`link=GlobalLinkConfig(min_kb=300, low_kb=500)`；
+2 步：步 1 charge 101 anon 300、步 2 空：
+
+| `link.min_kb` | 步 1（free 100） | 步 2（free 200） | `global_swapped_kb` / `free_kb` / `zram_peak_kb` | `global_direct_steps` / `global_kswapd_steps` | `under_min_steps` / `under_min_peak_kb` / `first_under_min_step` | 整机 some / full 末态（峰） |
+| --- | --- | --- | --- | --- | --- | --- |
+| 200 | 100 < 200 → direct；gap 400 → `x_need` 799，zram 剩 100 kB → `orig_capacity` 200 → 换出 200（cost 100）→ free 200；`under_min` 0；some 15.0 | 200 ≥ 200 且 < 500 → kswapd；zram 满 → 换出 0；free 200；some 17.0 | 200 / 200 / 100 | 1 / 1 | 0 / 0 / None | 17.0 / 0.0（峰 17.0 / 0.0） |
+| 300 | 100 < 300 → direct；同上换出 200 → free 200；`under_min` = 300 − 200 = **100**；some 15.0 | 200 < 300 → direct（连续第 2 步）；换出 0；`under_min` 100；some 30.0 / full 12.0 | 200 / 200 / 100 | 2 / 0 | 2 / 100 / **1** | 30.0 / 12.0（峰 30.0 / 12.0） |
+
+两点 `global_donor_steps.app` 都是 1（只有步 1 动过账本，步 2 换出 0 不算动）、`free_floor_kb` 都是 200、`zram_peak_kb` 都是 100。
+读表：`under_min_steps` 数「有缺口的步数」（0 vs 2）、`under_min_peak_kb` 记最深的缺口（0 vs 100）、`first_under_min_step` 记首次出现的步号（None vs 1）；
+min 从 300 降到 200 后步 2 的 action 从 direct 变 kswapd（同一份场景、同一份 zram 满状态），整机 some 末态 30.0 → 17.0、full 12.0 → 0.0。
+`first_under_min_step` 在 min 200 点为 None，所以 `best("first_under_min_step")` 抛 `指标 'first_under_min_step' 在该点为 None…`（与 `first_oom_kill_step` 同口径）。
+
+**走查 AV：`pareto` / `score` 与 `maximize` 方向（`test_pareto_and_score_on_group_low_kb_grid`）**
+
+用走查 AP 的两点（`group.bg.low_kb` [0, 600] → `(399, 500)` 与 `(300, 450)`）：
+
+| 调用 | 结果 |
+| --- | --- |
+| `pareto(["global_swapped_kb", "free_kb"])`（默认越小越好） | 只留 `group.bg.low_kb=600`：`(300, 450)` 两项都 ≤ `(399, 500)`，支配保护关点 |
+| `pareto(["global_swapped_kb", "free_kb"], maximize=["free_kb"])` | `[0, 600]` 两点都在前沿：保护关换出更多但空闲更高，互不支配 |
+| `score({"global_swapped_kb": 1.0, "free_kb": 1.0})` | `[(600, 0.0), (0, 2.0)]`（保护开两点归一化都是 0，保护关都是 1） |
+| `score({"global_swapped_kb": 1.0, "free_kb": 1.0}, maximize=["free_kb"])` | `[(0, 1.0), (600, 1.0)]`（各得 1 分，并列按网格顺序） |
+
+读表：**「free_kb 越小越好」在整机联动里是反的**——真机上 free 变低不是收益（走查 AP / AQ 里保护开总把 free 压得更低）。评估整机联动的收益时要把 `free_kb` 标 `maximize`，
+或直接用 `under_min_steps / under_min_peak_kb / sys_psi_peak_some_avg10 / sys_psi_peak_full_avg10` 这类「压力越小越好」的指标做默认口径。`pareto(["nope"])` 抛 `未知指标`。
+
+**确定性、校验与边界（`test_grid_rows_len_and_find_partial` / `test_grid_determinism_and_default_link_passthrough` / `test_apply_global_axes_and_validation` / `test_parse_global_axis_and_canonical_names`）**
+
+- 同一网格跑两次 `MemcgGlobalWhatIfResult` 逐字段相等（含 `params` / `summary` / `under_min_steps`）；`axis_values` 是取值元组，点序是 `itertools.product` 按 `axis_names` 顺序；
+- 默认 `link=None`（`GlobalLinkConfig()`，min 0 / low 0）= 不启用整机联动：单点网格的 `group.*` / `*_total` / `steps / free_kb / zram_*` 与裸 `MemcgSimulator.summary()` 扁平化逐键相等，
+  `global_swapped_kb=0`、`global_ok_steps=1`、`sys_psi_*=0.0`、`global_donor_steps={每组: 0}`、`global_donor_steps_total=0`、`protected_steps_total=0`、`under_min_peak_kb=0`、`free_floor_kb=300`、`first_under_min_step=None`；
+- `find`：可只给部分轴（唯一才返回，否则 `匹配到 2 个点，请补全其余轴`）；无匹配 `KeyError("没有参数组合 …")`；不属于本网格的轴（如 `group.bg.low_kb` 不在只扫 `link.*` 的网格里）→ `未知轴`；`values("nope")` → `未知指标`；
+- `best("protect_low")` 抛 `不是数值`（bool 指标不是数值指标，与 `numeric_metric` 同口径）；
+- `apply_global_axes` 用 frozen `replace`：原 `groups` / `link` 不被修改；`link.min_kb` 超 `low_kb`、`group.*.low_kb` 为负、`protect_low=1` 都在 `apply_global_axes` 当场报错；
+- 教学简化 / 边界：本模块只扫 `link.min_kb / low_kb / protect_low` 与 `group.<组名>.low_kb`；组内限额轴（`high_kb / max_kb / oom_group / memcg.*`）请用 4.3 的 `memcg_whatif`；两点之间的组内 high / max 结算仍会通过 `sim.free_kb` 影响整机回收，但本模块不把组内轴做成网格维度；
+  `*_total` / `group.*.swapped_kb` / `group.*.psi_*` 仍是组内口径（整机回收不看它们，看 `global_*` 与 `global_donor_steps.*`）；`group.*.usage_kb` 是整机回收**后**的时点（与 `step.groups` 的快照时点不同，见 4.8）；
+  `pareto` 仍是 `whatif_query` 的 O(N²) 两两比较、无剪枝；`max_points` 默认 256 只防呆不防大网格耗时；所有取值都是教学取值（水位 200 / 400 / 500 / 600、zram 1 000、ratio 2.0），不是真机标定；
+- 测试与基准：`tests/test_memcg_global_whatif.py` 14 例（轴解析 / 替换 / 扁平化 + 走查 AO ~ AV + 确定性 / 默认透传 / rows / find）+ `benchmarks/bench_memcg_global_whatif.py` 两项
+  （`memcg_global_grid_scan`：走查 AH 场景 18 点三轴网格 `link.low_kb [400, 500, 600]` × `link.protect_low [True, False]` × `group.bg.low_kb [0, 300, 600]` × 200 轮，
+  每轮 18 点、换出合计 6 784 kB、空闲合计 8 800 kB，并断言 6 个代表点（如 `(400, True, 600) → 199 / 400`、`(500, True, 600) → 300 / 450`、`(600, False, 300) → 599 / 600`）；
+  `memcg_global_psi_grid`：走查 AJ 5 步场景 4 点网格 `link.min_kb [200, 300]` × `link.low_kb [400, 500]` × 200 轮，断言 `global_swapped_kb = [2 196, 2 300, 2 196, 2 300]`、`free_kb = [400, 452, 400, 452]`、
+  `sys_psi_some_avg10 = [17.0, 36.0, 23.5, 49.0]`、`sys_psi_full_avg10 = [3.0, 3.0, 6.0, 6.0]`、`sys_psi_peak_full_avg10 = [12.0, 12.0, 24.0, 24.0]`、`global_kswapd_steps = [2, 3, 1, 2]`、`global_direct_steps = [2, 2, 3, 3]`、
+  `free_floor_kb = [400, 452, 400, 452]`，每轮换出合计 8 992 kB、some 末态合计 125.5、some 峰合计 166.0），预算 3 000 ms / 3 000 ms，由 GitHub Actions 运行。
+
 ## 5. 实操
 
 ```bash
@@ -858,6 +1015,9 @@ adb shell cat /proc/cgroups                       # 查看各控制器启用情�
 
 14. 整机空闲跌破 low 水位触发 kswapd 全局回收时，`memory.low` 起什么作用？`memory.low` 能不能保护一个组不被它自己的 `memory.high` / `memory.max` 回收？（答：`memory.low` 是**组间相对保护**——整机回收时若某组 `usage <= memory.low` 就不再从它拿页，本模型的供体计划把这类组记进 `protected_groups` 并跳过，其余组最多被回收 `usage − low`；它**不能**保护一个组不被自己的 `high` / `max` 回收（那是组内限额触发的回收，与 low 无关），也不保护组不被自己的 OOM 杀。见 knowledge/04 4.8 走查 AH：bg `low_kb=600` 而 usage 600（`== low` 也算受保护）→ 保护开时 bg 一页不动、fg 换出 300 后 free 450 就停；`protect_low=False` 时 bg 再被拿走 99 原始页才把 free 补到 low 500。整机回收与组内回收共用同一份 zram 台账（走查 AM：组内 high 先换出 800，整机再从 fg 补 199）；整机 PSI 与组 `memory.pressure` 是两份独立的账——组内 OOM kill 不会推高整机 some（走查 AK：组 PSI 6.0 而整机 0.0），整机回收也不记组 PSI（走查 AM：fg 组 PSI 仍 0.0）；全局回收后仍低于整机 min 的缺口记 `under_min_kb`（走查 AL：共享 zram 只有 100 kB → 只能换出 200 → free 200 < min 300 → 缺口 100，连续两步 direct 把整机 full 推到 12.0））
 
+
+15. 整机联动层做 what-if 扫描时，「整机保护开关 / 整机 low 水位 / 某组 low」三类轴各怎么读？为什么 `free_kb` 在整机联动里不能默认按「越小越好」？（答：见 knowledge/04 4.9 走查 AO ~ AV：`link.protect_low` 单轴读出保护开 300 / 450、保护关 399 / 500 与 `protected_steps_total` 1 vs 0；`group.bg.low_kb` 0 / 600 与 `protect_low` 关 / 开逐字段等价；`link.low_kb` 400 / 500 / 600 → 换出 199 / 300 / 300、free 400 / 450 / 450（被 fg_cached 300 上限卡住）；走查 AS 中 gamma low 0 → 400 换出量与 free 都不变、只有 `global_donor_steps.gamma` 1 → 0 与 `group.*.usage_kb` 变了；走查 AU 中 min 200 vs 300 → `under_min_steps` 0 vs 2、`first_under_min_step` None vs 1、some 17.0 vs 30.0 / full 0.0 vs 12.0；走查 AV 中 `free_kb` 默认越小越好会让保护开点 `(300, 450)` 支配保护关 `(399, 500)`，标 `maximize=["free_kb"]` 后两点都在前沿——整机联动要把 free_kb 标 maximize 或改用 `under_min_* / sys_psi_*` 压力指标）
+
 ## 7. 自查清单
 
 - [ ] 能用 `/proc/<pid>/cgroup` 判断一个 App 进程落在哪个组
@@ -881,3 +1041,5 @@ adb shell cat /proc/cgroups                       # 查看各控制器启用情�
 - [ ] 能说清 `memory.low`（`MemcgGroupConfig.low_kb`）的口径：组内 high / max 回收不看它、只被整机回收的供体计划读；`MemcgGlobalLink` 单步四段（组内结算 → `reclaim_action(free, {min, low})` → 全局回收（供体按 `(−excess, 组顺序)`、`usage <= low` 进 `protected_groups`、文件页阶梯一 → 匿名页换出阶梯二）→ 整机 PSI），且整机回收与组内回收共用同一份共享 zram / free 账本
 - [ ] 能复述走查 AH（保护开：bg 一页不动、swapped 300 / free 450 / donors `(fg,)` / protected `(bg,)`；保护关：swapped 399 / free 500 / donors `(fg, bg)`）、AI（余量降序 gamma → beta → alpha；文件页 200 + 换出 199 → free 600）、AJ（5 步整机 PSI：some 2.0 → 17.0 → 32.0 / full 12.0 → 34.0 / 6.0 → 36.0 / 3.0，kswapd 3 / direct 2）、AK（组内 OOM 释放 500 → 整机 ok、组 PSI 6.0 而整机 0.0）、AL（zram 满 `under_min_kb=100` 连续 2 步 → some 30.0 / full 12.0）、AM（组内 high 先换出 800、整机再补 199 → free 600 / zram 499，`step.groups` 是整机回收前的快照）与 AN（压缩比 2.5：`x_need` 500 回退 499 → cost 199 / free 500）
 - [ ] 知道 `x_need = ceil(gap × r / (r − 1))` 为什么只是连续近似、为什么要回退到满足 `x − int(x / r) >= gap` 的最小整数，以及 `_reclaim = _reclaim_files + _swap_out` 两个原语为什么拆出来（整机回收两段阶梯直接复用，且旧行为逐字段不变）
+- [ ] 能用 `memcg_global_whatif.run_memcg_global_grid`（`code/python/sysperf/memcg_global_whatif.py`）扫整机联动层：说出 4 类轴写法（`link.min_kb / link.low_kb / link.protect_low` 与 `group.<组名>.low_kb`，组内 high / max / oom_group 归 `memcg_whatif`）、派生指标 `free_floor_kb / under_min_peak_kb / protected_steps_total / first_under_min_step`、`global_donor_steps.<组名>` / `global_donor_steps_total` 与 `*_total`（仍是组内口径）的区别，以及非法组合报 `参数组合 {...} 非法: ...` 带 `__cause__`
+- [ ] 能复述走查 AO ~ AV：AO（`protect_low` True → 300 / 450 / 150 / protected 1，False → 399 / 500 / 199 / 0）、AP（`group.bg.low_kb` 0 / 600 与 `protect_low` 关 / 开逐字段等价）、AQ（`link.low_kb` 400 / 500 / 600 → 换出 199 / 300 / 300、free 400 / 450 / 450、`group.fg.usage_kb` 701 / 600 / 600）、AR（`marginal("link.protect_low", "global_swapped_kb") = {True: 249.5, False: 299.0}`；low 400 时保护开 / 关 swapped 都是 199、只有 `protected_steps_total` 区分）、AS（gamma low 0 → 400：换出 199 / free 600 / 文件页 200 全相同，但供体从 gamma 换成 beta，`global_donor_steps.gamma` 1 → 0）、AU（走查 AL 上 min 200 vs 300：`under_min_steps` 0 vs 2、`under_min_peak_kb` 0 vs 100、`first_under_min_step` None vs 1、some 17.0 vs 30.0 / full 0.0 vs 12.0）、AV（`free_kb` 必须标 `maximize=["free_kb"]`，否则 `pareto(["global_swapped_kb", "free_kb"])` 只剩 `group.bg.low_kb=600`）
