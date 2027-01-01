@@ -1,7 +1,7 @@
 # 04 Cgroup v1 / v2 与内存控制
 
 > JD 能力点：理解 cgroup v1/v2，结合 PSI 做进程组内存治理。
-> 对应代码验证：`code/python/sysperf/cgroup.py`（解析 `memory.events` 与 `/proc/<pid>/cgroup`）；`code/python/sysperf/memcg.py`（per-group 内存控制模型：`memory.high` 节流 / `memory.max` 组内 OOM / 按组 PSI，见第 4.2 节）；`code/python/sysperf/memcg_whatif.py`（限额调参 what-if 扫描：`memory.high` / `memory.max` / 共享 zram 上限 / 压缩比，见第 4.3 节）；`code/python/sysperf/whatif_query.py`（what-if 查询层公共实现，与 `lmkd_whatif` 共用，见 knowledge/12 第 7.15 节）。
+> 对应代码验证：`code/python/sysperf/cgroup.py`（解析 `memory.events` 与 `/proc/<pid>/cgroup`）；`code/python/sysperf/memcg.py`（per-group 内存控制模型：`memory.high` 节流 / `memory.max` 组内 OOM / 按组 PSI / 换出代价 `compress_ms` · `swap_cost_some`，见第 4.2 节）；`code/python/sysperf/memcg_whatif.py`（限额调参 what-if 扫描：`memory.high` / `memory.max` / 共享 zram 上限 / 压缩比 / 换出代价系数，见第 4.3 节）；`code/python/sysperf/memcg_cost_benefit.py`（限额的代价-收益预设扫描与帕累托 / 评分，见第 4.4 节）；`code/python/sysperf/whatif_query.py`（what-if 查询层公共实现，与 `lmkd_whatif` 共用，见 knowledge/12 第 7.15 节）。
 
 ## 1. cgroup 是什么
 
@@ -262,6 +262,121 @@ killed_pids=[302] / psi_peak_some=45.0 / psi_peak_full=24.0`；宿主 `free_kb=3
 - 轴值不做类型转换：`compress_ratio` 传整数 2 也能跑，但 `find` 用 `==` 匹配，轴值与查询值请用同一种数值类型；
 - 点数由 `max_points`（默认 256）守住，避免轴 / 取值过多把 CI 拖垮；所有数值是教学取值下的确定性回放，不是真机标定。
 
+### 4.4 限额的代价-收益账本：换出压缩耗时 + some 代价 + `memcg_cost_benefit.py`（走查 Q / R）
+
+4.3 只回答「换一个限额取值会怎样」，没有给"代价"定价。把后台组 `memory.high` 压到 1 000：宿主 `free` 多 650、组峰值从 2 400
+降到 1 500，但这不是免费的——更多的节流步数（`throttled_steps`，分配被放慢）和更多的 zram 换出（`swapped_kb` → 压缩 CPU 耗时
+`compress_ms`、换出推高的该组 some `swap_cost_some`）。4.2 的 `MemcgConfig` 新增两个换出代价系数（默认 0.0 = 不计代价，旧行为逐字段不变），
+4.4 在其上做「限额 × zram 上限（× 压缩代价 / 压缩比）」的代价-收益预设扫描。
+
+**对象与口径**
+
+| 对象 | 口径 |
+| --- | --- |
+| `MemcgConfig.compress_ms_per_mb` / `swap_cost_some_per_mb` | 换出代价系数（默认 0.0）；`compress_ms(kb) = swap_cost_some(kb) = round(kb × 系数 / 1024, 3)`，`kb <= 0` 或系数为 0 → 0.0；负值 / NaN → `ValueError`（`not (x >= 0.0)`） |
+| 结算时机（`MemcgSimulator._enforce`） | 组内 `_reclaim`（high / max 两段**各自**结算一次）换出 `s` kB 原始匿名页 → 本步 `compress_ms += compress_ms(s)`、`swap_cost_some += swap_cost_some(s)`；PSI 顺序：`observe(direct/ok)` → 若 `swap_cost_some > 0` 则 `add_some(swap_cost_some)` → 若本步有 kill 则 `relieve()`（与 `reclaim_sim` 的 swap_cost 顺序同口径，kill 后折扣把叠加的代价一起 ×`relief_factor`） |
+| `MemcgGroupStep.compress_ms` / `.swap_cost_some` | 本步该组换出代价（未收到 charge 的组为 0.0） |
+| `summary()["groups"][组]["compress_ms" / "swap_cost_some"]` | 该组累计换出代价；`flatten_memcg_summary` 原样进 `group.<组名>.compress_ms` / `group.<组名>.swap_cost_some`，并新增跨组 `compress_ms_total` / `swap_cost_some_total`（逐组累加后 `round(…, 3)`） |
+| `memcg.<字段>` 轴 | 新增可扫字段 `compress_ms_per_mb` / `swap_cost_some_per_mb`（`MEMCG_CONFIG_FIELDS` 现有 5 个：`zram_limit_kb / compress_ratio / kill_adj / compress_ms_per_mb / swap_cost_some_per_mb`） |
+| `run_memcg_cost_benefit_scan(base_groups, members_factory, steps, *, group, high_kb=(0,1 000,1 600), zram_limit_kb=(0,1 000), compress_ms_per_mb=None, compress_ratio=None, config=None, free_kb=0, max_points=256)` | 固定扫 `group.<组>.high_kb × memcg.zram_limit_kb`，`None` 的可选轴不扫（行里取 `config` 的基准值）；空序列 → `ValueError("<轴名> 不能为空")`，`group` 不在 `base_groups` → `ValueError("未知的组: ...")`；其余交给 `run_memcg_grid`（非法组合 `参数组合 {...} 非法: ...`、超 `max_points`） |
+| `MemcgCostBenefitRow` | 轴快照 `high_kb / zram_limit_kb / compress_ms_per_mb / compress_ratio`；收益 `group_peak_usage_kb / free_floor_kb / reclaimed_file_kb / swapped_kb / total_reclaimed_kb`（= 文件页 + 换出）；代价 `throttled_steps / high_events / compress_ms / swap_cost_some / oom_kills`（`oom_kills_total`）；体验 `psi_peak_some_avg10 / zram_peak_kb` |
+| `MemcgCostBenefitReport` | `find(high_kb, zram_limit_kb, *, compress_ms_per_mb=None, compress_ratio=None)`（无匹配 `KeyError`；没给齐可选轴且多行匹配 → `ValueError` 提示补全）、`pareto(metrics=PARETO_METRICS, maximize=())`（默认 `group_peak_usage_kb / throttled_steps / compress_ms`）、`score(weights, maximize=())`、`grid`（底层 `MemcgWhatIfResult`，可继续 `marginal / pivot / pivot_n`）；`pareto / score` 委托 `whatif_query.py`（未知指标报 `未知的 MemcgCostBenefitRow 指标 ...`） |
+
+**走查 Q：走查 O 6 点 × `compress_ms_per_mb ∈ {0.0, 5.12}`（12 点代价-收益表）**
+
+底：同走查 O（组 `bg` high 被轴替换、`fg` 无限额；`MemcgConfig(zram_limit_kb=1 000, compress_ratio=2.0)`、`free_kb=5 000`；成员与 5 步 charge 同走查 M）。
+系数 `5.12 ms/MB` = `0.005 ms/kB`（`round(kb × 5.12 / 1024, 3)`：500→2.5、300→1.5、200→1.0、100→0.5、400→2.0）。本走查只扫系数，
+`swap_cost_some_per_mb` 保持 0.0，所以 PSI 与走查 O 逐点相同。行顺序 = `high_kb 外层 × zram 中层 × coef 内层`：
+
+| 行 | high_kb | zram | coef | bg 峰值 | free 底 | 节流步 | high 事件 | 回收文件页 | 换出 | `compress_ms` | bg PSI 峰值 some | zram_peak |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | 0 | 0 | 0.0 | 2 400 | 2 700 | 0 | 0 | 0 | 0 | 0.0 | 0.0 | 0 |
+| 2 | 0 | 0 | 5.12 | 2 400 | 2 700 | 0 | 0 | 0 | 0 | 0.0 | 0.0 | 0 |
+| 3 | 0 | 1 000 | 0.0 | 2 400 | 2 700 | 0 | 0 | 0 | 0 | 0.0 | 0.0 | 0 |
+| 4 | 0 | 1 000 | 5.12 | 2 400 | 2 700 | 0 | 0 | 0 | 0 | 0.0 | 0.0 | 0 |
+| 5 | 1 000 | 0 | 0.0 | 2 200 | 2 900 | 3 | 4 | 200 | 0 | 0.0 | 60.0 | 0 |
+| 6 | 1 000 | 0 | 5.12 | 2 200 | 2 900 | 3 | 4 | 200 | 0 | 0.0 | 60.0 | 0 |
+| 7 | 1 000 | 1 000 | 0.0 | 1 500 | 3 350 | 1 | 4 | 200 | 900 | 0.0 | 60.0 | 450 |
+| 8 | 1 000 | 1 000 | 5.12 | 1 500 | 3 350 | 1 | 4 | 200 | 900 | 4.5 | 60.0 | 450 |
+| 9 | 1 600 | 0 | 0.0 | 2 200 | 2 900 | 2 | 3 | 200 | 0 | 0.0 | 45.0 | 0 |
+| 10 | 1 600 | 0 | 5.12 | 2 200 | 2 900 | 2 | 3 | 200 | 0 | 0.0 | 45.0 | 0 |
+| 11 | 1 600 | 1 000 | 0.0 | 2 000 | 3 200 | 0 | 3 | 200 | 600 | 0.0 | 45.0 | 300 |
+| 12 | 1 600 | 1 000 | 5.12 | 2 000 | 3 200 | 0 | 3 | 200 | 600 | 3.0 | 45.0 | 300 |
+
+读表：
+
+- 没有换出就没有压缩代价：行 1–6、9–10 的 `compress_ms` 恒 0（不设 high 不触发回收；zram=0 无处换出）；
+- 行 8 = 走查 M 的换出 900（步 2/3/4 = 500/300/100）→ `2.5 + 1.5 + 0.5 = 4.5 ms`；行 12 = 走查 O 第 6 行的换出 600
+  （步 3/4 = 200/400）→ `1.0 + 2.0 = 3.0 ms`；`total_reclaimed_kb` 行 8 = 200 + 900 = 1 100；
+- 代价系数不影响内存账面：同一 `(high, zram)` 的 0.0 档与 5.12 档峰值 / free 底 / 节流 / 换出 / zram_peak 逐字段相同，只多出 `compress_ms`。
+
+查询（`tests/test_memcg_cost_benefit.py` 断言）：
+
+- `pareto()` 默认三指标前沿 = 行 7、行 11：`(1 000, 1 000, 0.0)`（峰值 1 500、节流 1、压缩 0）与 `(1 600, 1 000, 0.0)`
+  （峰值 2 000、节流 0、压缩 0）——行 8 / 12 与各自 0.0 档同峰值同节流但压缩 4.5 / 3.0 ms 被支配；无 zram 的 5 / 6 / 9 / 10 被行 11
+  （峰值 2 000 < 2 200、节流 0 < 2 / 3、压缩 0）支配；不设 high 的 1–4 也被行 11 支配（峰值 2 400 更差、节流同为 0、free 底 2 700 更差）；
+- `pareto(("free_floor_kb", "group_peak_usage_kb"), maximize=("free_floor_kb",))` → 只剩行 7（free 最高 3 350 且峰值最低 1 500）；
+- `pareto(("psi_peak_some_avg10", "free_floor_kb"), maximize=("free_floor_kb",))` → 三档权衡：行 1 `(0, 0, 0.0)`（some 0.0、free 2 700）、
+  行 7 `(1 000, 1 000, 0.0)`（some 60.0、free 3 350）、行 11 `(1 600, 1 000, 0.0)`（some 45.0、free 3 200）；行 12 与行 11 同 some 但 free 低 150 被支配；
+- `score({"group_peak_usage_kb": 1.0, "throttled_steps": 1.0})`（span 峰值 900、节流 3）→ 分数 `[0.333333×2, 0.555556×2, 1.0×4, 1.444444×2, 1.777778×2]`，
+  前两行是行 7 / 8（`(1 000, 1 000)` 两档，不关心压缩时 `high=1 000 + zram` 最优），最差两行是行 5 / 6（`(1 000, 0)`：峰值 2 200 且节流 3）；
+- `score({"free_floor_kb": 1.0}, maximize=("free_floor_kb",))`（span 650）→ `0.0`（行 7 / 8）、`0.230769`（行 11 / 12）、`0.692308`（行 5 / 6 / 9 / 10）、`1.0`（行 1–4）；
+- `grid.marginal("memcg.compress_ms_per_mb", "compress_ms_total")` = `{0.0: 0.0, 5.12: 1.25}`（5.12 档 6 行合计 7.5 ÷ 6）；
+  `grid.pivot("group.bg.high_kb", "memcg.zram_limit_kb", "group.bg.compress_ms")` 在 `(1 000, 1 000)` 为 2.25、`(1 600, 1 000)` 为 1.5、其余 0.0。
+
+**走查 R：走查 M + 换出代价（`compress_ms_per_mb=5.12`、`swap_cost_some_per_mb=2.56`）**
+
+系数 `2.56 点/MB` = `0.0025 点/kB`（500→1.25、300→0.75、100→0.25）。PSI 顺序 `observe(DIRECT)` → `add_some(本步代价)`（无 kill，不 `relieve`）：
+
+| 步 | 本步换出 | `compress_ms` | `swap_cost_some` | 该组 PSI 末态 some / full | 说明 |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 0 | 0.0 | 0.0 | 15.0 / 0.0 | 回收文件页 200，direct 15.0 |
+| 2 | 500 | 2.5 | 1.25 | 31.25 / 12.0 | direct 30.0、连续 2 步 full 12.0 → +1.25 |
+| 3 | 300 | 1.5 | 0.75 | 47.0 / 24.0 | 46.25 → 47.0 / 24.0 |
+| 4 | 100 | 0.5 | 0.25 | 62.25 / 36.0 | 62.0 → 62.25 / 36.0 |
+| 5 | 0 | 0.0 | 0.0 | 31.125 / 18.0 | ok 步 ×0.5 |
+
+合计：`compress_ms=4.5`、`swap_cost_some=2.25`、`swapped_kb=900`、`free=3 350`、`zram_used=450`（与零代价走查 M 逐字节一致，代价只动 PSI）；
+some 峰值 60.0 → 62.25、末态 30.0 → 31.125，full 峰值 36.0 / 末态 18.0 不变（`add_some` 不改 full 与连续 direct 计数）；
+`fg` 组没有被回收，`compress_ms / swap_cost_some` 与 PSI 全程 0.0。
+
+**走查 N + 代价（kill 后 `relieve` 把叠加的换出代价一起 ×0.4 打折）**
+
+底同走查 N（`app` high=1 000、max=1 300；`zram_limit_kb=400`、`compress_ratio=2.0`、`free_kb=4 000`），系数 5.12 / 2.56：
+
+| 步 | 本步换出 | `compress_ms` | `swap_cost_some` | 该组 PSI 末态 some / full | 说明 |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 0 | 0.0 | 0.0 | 15.0 / 0.0 | 回收文件页 300 |
+| 2 | 400 | 2.0 | 1.0 | 31.0 / 12.0 | 文件页 100 + 换出 400（cost 200）；direct 30.0 → +1.0 |
+| 3 | 100 | 0.5 | 0.25 | 18.5 / 9.6 | high 段换出 100 → 1 400 节流；max 段回收 0 → OOM 杀 `app_cache`（302）；46.25 / 24.0 后 relieve ×0.4 |
+| 4 | 0 | 0.0 | 0.0 | 33.5 / 9.6 | 18.5 + 15.0；连续 direct 1 步，full 仍 9.6 |
+| 5 | 0 | 0.0 | 0.0 | 16.75 / 4.8 | ok 步 ×0.5 |
+
+合计：`compress_ms=2.5`、`swap_cost_some=1.25`、`swapped_kb=500`、`free=3 450`、`zram_used=50`、`killed_pids=[302]`；
+some 峰值 45.0 → 46.25（full 峰值 24.0 不变）、末态 16.5 → 16.75（full 4.8 不变）；内存账面无变化。
+
+**压缩比轴：`high_kb ∈ {1 000, 1 600}` × `compress_ratio ∈ {2.0, 4.0}`（zram 上限 1 000，4 点）**
+
+| high_kb | compress_ratio | bg 峰值 | free 底 | 节流步 | 回收文件页 | 换出 | zram_peak | `compress_ms` / `swap_cost_some` |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 000 | 2.0 | 1 500 | 3 350 | 1 | 200 | 900 | 450 | 0.0 / 0.0 |
+| 1 000 | 4.0 | 1 500 | 3 575 | 1 | 200 | 900 | 225 | 0.0 / 0.0 |
+| 1 600 | 2.0 | 2 000 | 3 200 | 0 | 200 | 600 | 300 | 0.0 / 0.0 |
+| 1 600 | 4.0 | 2 000 | 3 350 | 0 | 200 | 600 | 150 | 0.0 / 0.0 |
+
+读表：压缩比 4.0 下换出量不变（900 / 600），压缩块占 `int(x / 4)` 减半（450 → 225、300 → 150），宿主 `free` 底各 +225 / +150；
+`grid.marginal("memcg.compress_ratio", "group.bg.swapped_kb") = {2.0: 750.0, 4.0: 750.0}`（压缩比不改变换出量，只改变 zram 占用与 free 底）。
+`compress_ms` 按**原始换出量**线性折算，与压缩比无关（解压 / 压缩耗时随算法和数据可压缩性变化，这里不做二阶建模）。
+
+**边界与教学简化**
+
+- 压缩耗时按原始换出量线性折算、每次 `_reclaim` 单独结算并 `round(…, 3)`，不建模 zram 压缩算法（lz4 / lzo-rle / zstd）、并发与 CPU 争抢；
+  `swap_cost_some` 经 `add_some` 线性叠加并受 `some_max` 封顶，不改变 full 与连续 direct 计数；
+- 与 `reclaim_sim` 的 `SwapCostModel` / `SwapInModel` 同公式同顺序，但对象不同：这里叠加在**该组**的 per-cgroup PSI 上，不是全机 `/proc/pressure/memory`，
+  也没有换入（swap-in）路径；换入代价仍只在 `reclaim_sim`（`SimConfig.swap_in`，knowledge/12 7.13）里建模；
+- `pareto / score` 仍在本网格内做支配比较 / min–max 归一化（跨网格不可比），`pareto` 为 O(n²·d) 暴力、无剪枝；`max_points=256` 护栏同 4.3；
+- 系数 5.12 ms/MB、2.56 点/MB 与 knowledge/12 走查 H / L 同口径，都是教学取值，不是真机标定。
+
 ## 5. 实操
 
 ```bash
@@ -284,6 +399,7 @@ adb shell cat /proc/cgroups                       # 查看各控制器启用情�
 7. 为什么整机 `/proc/pressure/memory` 看不出问题、某个 App 却明显卡顿？per-cgroup PSI 怎么帮你定位？（答：一个组被 `memory.high` 节流时 stall 记在该组的 `memory.pressure`，全机 PSI 被其他空闲任务稀释；逐组读 `memory.pressure` 的 some 找贡献最大的组，再对照该组 `memory.events` 的 `high` / `max` 判断是节流还是触顶回收）
 8. 给后台组设 `memory.high=1 000` 和 `1 600` 各自换来什么？共享 zram 上限加不加、`memory.max` 卡在 1 300 还是留到 1 600 怎么取舍？（答：见 knowledge/04 4.3 走查 O / P：high=1 000 只回收文件页时停在 2 200、节流 3 步，配 zram 1 000 后钉在 1 300、节流 1 步、宿主 free 3 350；high=1 600 零节流但要换出 600、入口峰值反而到 2 000；`max=1 300` 会在 high 稳不住的 1 500 上触发组内 OOM 杀 `app_cache`，把组内 PSI 峰值从 60/36 打到 45/24，`max=1 600` 与不设等价）
 9. 做 cgroup 限额调参评估时，除了单点对比还会看哪三类汇总？（答：主效应 `marginal` 看每个参数平均把指标推向哪边；两轴 / 三轴交互 `pivot` / `pivot3` 看参数之间是否互相抵消（如 high=1 600 只在 zram 上限够用时才零节流）；多指标 `pareto` / `score` 把「宿主 free 越高越好」「节流 / OOM kill 越少越好」放在一起取舍，避免只盯单指标把另一个搞坏）
+10. 把后台组 `memory.high` 压到 1 000 换来宿主 free 多 650、组峰值从 2 400 降到 1 500，代价是什么？怎么给代价定价？（答：见 knowledge/04 4.4 走查 Q / R：代价是节流步数（走查 O 中 high=1 000 无 zram 3 步、high=1 600 0 步）和换出量（900 vs 600 kB）带来的压缩 CPU 耗时 `compress_ms` 与叠加到该组 some 的 `swap_cost_some`；按 `round(kb × 系数 / 1024, 3)` 把换出量折成毫秒 / 百分点（5.12 ms/MB、2.56 点/MB 时走查 M 的 900 kB 换出 = 4.5 ms + 2.25 点，some 峰值 60.0 → 62.25、末态 30.0 → 31.125，有 kill 时 relieve 再 ×0.4）；用 `memcg_cost_benefit` 的 `pareto` / `score` 在「组峰值 / 节流 / 压缩耗时」之间取舍，例如走查 Q 默认前沿是 `(1 000, 1 000, 0.0)` 与 `(1 600, 1 000, 0.0)`，计代价的 5.12 档被同档 0.0 支配）
 
 ## 7. 自查清单
 
@@ -297,3 +413,5 @@ adb shell cat /proc/cgroups                       # 查看各控制器启用情�
 - [ ] 能用 `memcg_whatif.run_memcg_grid`（`code/python/sysperf/memcg_whatif.py`）复现走查 O / P：`group.bg.high_kb` × `memcg.zram_limit_kb` 6 点、`group.app.max_kb` × `memcg.compress_ratio` 6 点，并说出 `marginal` 主效应、`pivot` / `pivot3` 交互与 `pareto` / `score` 的用法
 - [ ] 能说清 `apply_axes` 为什么用 frozen `replace` 不改基准对象、`members_factory` 为什么每个点都要新建成员账本
 - [ ] 知道 `free_floor_kb`（全程宿主空闲最低点）与末态 `free_kb`、入口 `peak_usage_kb` 与回收后 usage 的区别，以及 what-if 的 `max_points` 护栏
+- [ ] 能说清 `compress_ms_per_mb` / `swap_cost_some_per_mb` 在 `MemcgSimulator` 里的结算口径（每次 `_reclaim` 结算、`observe` → `add_some` → `relieve` 的顺序、不改 full 与内存台账），并复述走查 R（900 kB 换出 = 4.5 ms + 2.25 点，some 峰值 60.0 → 62.25）与走查 N + 代价（峰值 45.0 → 46.25、末态 16.5 → 16.75）
+- [ ] 能用 `memcg_cost_benefit.run_memcg_cost_benefit_scan` 复现走查 Q 12 点：默认 `pareto` 前沿 `(1 000, 1 000, 0.0)` / `(1 600, 1 000, 0.0)`、体验-收益前沿三档、`score` 分数序列与 `grid.marginal("memcg.compress_ms_per_mb", "compress_ms_total") = {0.0: 0.0, 5.12: 1.25}`，并说出压缩比 4.0 只省 zram 占用 / free 底而不改变换出量与压缩耗时的原因

@@ -42,6 +42,7 @@ jobs:
           python benchmarks/bench_cost_benefit.py
           python benchmarks/bench_memcg.py
           python benchmarks/bench_memcg_whatif.py
+          python benchmarks/bench_memcg_cost_benefit.py
           python benchmarks/bench_whatif_query.py
 
   c-tests:

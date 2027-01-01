@@ -115,13 +115,25 @@ def _walk_p_grid():
 
 
 def test_parse_axis_and_fields():
-    assert MEMCG_CONFIG_FIELDS == {"zram_limit_kb", "compress_ratio", "kill_adj"}
+    assert MEMCG_CONFIG_FIELDS == {
+        "zram_limit_kb",
+        "compress_ratio",
+        "kill_adj",
+        "compress_ms_per_mb",
+        "swap_cost_some_per_mb",
+    }
     assert GROUP_FIELDS == {"high_kb", "max_kb"}
     assert DERIVED_METRICS == ("first_oom_kill_step", "oom_kill_steps")
 
     assert parse_axis("memcg.zram_limit_kb") == ("memcg", "", "zram_limit_kb")
     assert parse_axis("memcg.compress_ratio") == ("memcg", "", "compress_ratio")
     assert parse_axis("memcg.kill_adj") == ("memcg", "", "kill_adj")
+    assert parse_axis("memcg.compress_ms_per_mb") == ("memcg", "", "compress_ms_per_mb")
+    assert parse_axis("memcg.swap_cost_some_per_mb") == (
+        "memcg",
+        "",
+        "swap_cost_some_per_mb",
+    )
     assert parse_axis("group.bg.high_kb") == ("group", "bg", "high_kb")
     assert parse_axis("group.app_0.max_kb") == ("group", "app_0", "max_kb")
 

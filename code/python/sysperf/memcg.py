@@ -35,8 +35,15 @@
 5. per-cgroup PSI 直接复用 `psi_dynamics.PsiDynamics`（每组一个实例）：本步触发过 high 或 max 回收 →
    记一次 direct reclaim（some +`some_gain_direct`，连续 `full_after_consecutive_direct` 步起 full
    开始累加）；本步发生了组内 OOM kill → 在 direct 之后再 `relieve()` 折扣；本步未触发任何限额 →
-   记一次 ok 步（指数衰减）。每组每步恰好 observe 一次；
-6. 宿主空闲 `free_kb` 只做台账（charge 扣减并触底钳制为 0；组内回收释放 `file + (x − int(x / ratio))`；
+   记一次 ok 步（指数衰减）。每组每步恰好 observe 一次；本步如果发生了换出且
+   `swap_cost_some_per_mb > 0`，换出代价经 `add_some` 叠加到**该组** some（在 observe 之后、
+   `relieve` 之前，与 `reclaim_sim` 的 swap_cost 顺序同口径）；
+6. 换出代价账本（默认 0.0 = 不计代价，旧行为逐字段不变）：每次组内 `_reclaim`（high / max 两段各自
+   结算）换出 `s` kB 原始匿名页时，按 `compress_ms(kb) = round(kb × compress_ms_per_mb / 1024, 3)`
+   累计压缩 CPU 耗时 `compress_ms`，按 `swap_cost_some(kb) = round(kb × swap_cost_some_per_mb / 1024, 3)`
+   累计 some 增量 `swap_cost_some`；两者都进 `MemcgGroupStep`、`summary()` 每组累计
+   （`compress_ms` / `swap_cost_some`）与 `memcg_whatif.flatten_memcg_summary` 的跨组总额；
+7. 宿主空闲 `free_kb` 只做台账（charge 扣减并触底钳制为 0；组内回收释放 `file + (x − int(x / ratio))`；
    kill 释放常驻页与 zram 压缩块），**不建模整机水位 / 全局 kswapd / LMKD**——全局回收仍是
    `reclaim_sim` 的职责；`memory.low` 的「父组 / 全局回收时对兄弟组的相对保护」也不在本模块范围内。
    台账不变量：`free_kb + Σ存活成员(anon_kb + file_kb) + zram_used_kb` 全程守恒（charge 只是把空闲
@@ -114,7 +121,11 @@ class MemcgConfig:
     - compress_ratio：压缩比（原始页 kB / 压缩后 kB，必须 > 1）；
     - psi：per-cgroup PSI 动态模型配置（每个组各持有一份 `PsiDynamics` 实例）；
     - kill_adj：组内 OOM 只杀 `oom_score_adj >= kill_adj` 的成员（默认 900，同 LMKD 缓存类阈值口径）；
-    - kill_heaviest：同 adj 时是否优先杀 rss 最大的（透传给 `lmkd.select_victim`）。
+    - kill_heaviest：同 adj 时是否优先杀 rss 最大的（透传给 `lmkd.select_victim`）；
+    - compress_ms_per_mb：换出代价系数（默认 0.0 = 不计代价）——每换出 1 MB（1024 kB）原始匿名页的
+      zram 压缩 CPU 耗时（毫秒），累计到 `MemcgGroupStep.compress_ms` / `summary()` 每组 `compress_ms`；
+    - swap_cost_some_per_mb：换出代价系数（默认 0.0 = 不计代价）——每换出 1 MB 额外叠加到**该组**
+      `memory.pressure` some avg10 的百分点，经 `PsiDynamics.add_some` 叠加。
     """
 
     zram_limit_kb: int = 0
@@ -122,6 +133,8 @@ class MemcgConfig:
     psi: PsiDynamicsConfig = field(default_factory=PsiDynamicsConfig)
     kill_adj: int = 900
     kill_heaviest: bool = True
+    compress_ms_per_mb: float = 0.0
+    swap_cost_some_per_mb: float = 0.0
 
     def __post_init__(self) -> None:
         if self.zram_limit_kb < 0:
@@ -131,6 +144,29 @@ class MemcgConfig:
             raise ValueError("compress_ratio 必须 > 1")
         if not (0 <= self.kill_adj <= 1000):
             raise ValueError("kill_adj 必须在 [0, 1000] 之间")
+        # 用 `not (x >= 0.0)` 同时拦住负数与 NaN
+        if not (self.compress_ms_per_mb >= 0.0):
+            raise ValueError("compress_ms_per_mb 不能为负")
+        if not (self.swap_cost_some_per_mb >= 0.0):
+            raise ValueError("swap_cost_some_per_mb 不能为负")
+
+    def compress_ms(self, swapped_kb: int) -> float:
+        """组内换出 `swapped_kb` kB 原始匿名页的 zram 压缩 CPU 耗时（ms）。
+
+        `swapped_kb <= 0` 或系数为 0 → 0.0；否则 `round(swapped_kb × 系数 / 1024, 3)`。
+        """
+        if swapped_kb <= 0 or self.compress_ms_per_mb <= 0.0:
+            return 0.0
+        return round(swapped_kb * self.compress_ms_per_mb / 1024.0, 3)
+
+    def swap_cost_some(self, swapped_kb: int) -> float:
+        """组内换出 `swapped_kb` kB 原始匿名页带来的该组 some avg10 额外增量（百分点）。
+
+        `swapped_kb <= 0` 或系数为 0 → 0.0；否则 `round(swapped_kb × 系数 / 1024, 3)`。
+        """
+        if swapped_kb <= 0 or self.swap_cost_some_per_mb <= 0.0:
+            return 0.0
+        return round(swapped_kb * self.swap_cost_some_per_mb / 1024.0, 3)
 
 
 @dataclass(frozen=True)
@@ -178,6 +214,8 @@ class MemcgGroupStep:
     oom_killed: Optional[MemcgOomKill]
     psi_some_avg10: float  # 本步结束该组 memory.pressure some avg10
     psi_full_avg10: float  # 本步结束该组 memory.pressure full avg10
+    compress_ms: float = 0.0  # 本步该组换出压缩 CPU 耗时（ms，按 compress_ms_per_mb 折算）
+    swap_cost_some: float = 0.0  # 本步该组换出叠加到 some avg10 的增量（百分点）
 
 
 @dataclass(frozen=True)
@@ -237,6 +275,8 @@ class MemcgSimulator:
         }
         self._reclaimed_file_kb: Dict[str, int] = {name: 0 for name in self._groups}
         self._swapped_kb: Dict[str, int] = {name: 0 for name in self._groups}
+        self._compress_ms: Dict[str, float] = {name: 0.0 for name in self._groups}
+        self._swap_cost_some: Dict[str, float] = {name: 0.0 for name in self._groups}
         self._throttled_steps: Dict[str, int] = {name: 0 for name in self._groups}
         self._peak_usage_kb: Dict[str, int] = {
             name: self.usage_kb(name) for name in self._groups
@@ -387,6 +427,8 @@ class MemcgSimulator:
             self._peak_usage_kb[group] = usage
         reclaimed_file = 0
         swapped = 0
+        compress_ms = 0.0
+        swap_cost_some = 0.0
         high_hit = False
         high_throttled = False
         max_hit = False
@@ -399,6 +441,8 @@ class MemcgSimulator:
             f, s = self._reclaim(group, usage - cfg.high_kb)
             reclaimed_file += f
             swapped += s
+            compress_ms = round(compress_ms + self.config.compress_ms(s), 3)
+            swap_cost_some = round(swap_cost_some + self.config.swap_cost_some(s), 3)
             usage = self.usage_kb(group)
             if usage > cfg.high_kb:
                 high_throttled = True
@@ -410,6 +454,8 @@ class MemcgSimulator:
             f, s = self._reclaim(group, usage - cfg.max_kb)
             reclaimed_file += f
             swapped += s
+            compress_ms = round(compress_ms + self.config.compress_ms(s), 3)
+            swap_cost_some = round(swap_cost_some + self.config.swap_cost_some(s), 3)
             usage = self.usage_kb(group)
             if usage > cfg.max_kb:
                 ev["oom"] += 1
@@ -429,11 +475,17 @@ class MemcgSimulator:
                     usage = self.usage_kb(group)
         self._reclaimed_file_kb[group] += reclaimed_file
         self._swapped_kb[group] += swapped
+        self._compress_ms[group] = round(self._compress_ms[group] + compress_ms, 3)
+        self._swap_cost_some[group] = round(
+            self._swap_cost_some[group] + swap_cost_some, 3
+        )
         psi = self._psi[group]
         if high_hit or max_hit:
             psi.observe(DIRECT_RECLAIM)
         else:
             psi.observe(OK)
+        if swap_cost_some > 0.0:
+            psi.add_some(swap_cost_some)
         if killed is not None:
             psi.relieve()
         return MemcgGroupStep(
@@ -447,6 +499,8 @@ class MemcgSimulator:
             oom_killed=killed,
             psi_some_avg10=psi.some_avg10,
             psi_full_avg10=psi.full_avg10,
+            compress_ms=compress_ms,
+            swap_cost_some=swap_cost_some,
         )
 
     def step(self, charges: Iterable[MemcgCharge], ts_ms: int) -> MemcgStepResult:
@@ -510,7 +564,7 @@ class MemcgSimulator:
         return results
 
     def summary(self) -> Dict[str, object]:
-        """汇总：步数、宿主 free / zram 与每组累计（事件、回收量、PSI 峰值、被杀 pid）。"""
+        """汇总：步数、宿主 free / zram 与每组累计（事件、回收量、换出代价 compress_ms / swap_cost_some、PSI 峰值、被杀 pid）。"""
         groups: Dict[str, Dict[str, object]] = {}
         for name in self._groups:
             ev = self._events[name]
@@ -525,6 +579,8 @@ class MemcgSimulator:
                 "throttled_steps": self._throttled_steps[name],
                 "reclaimed_file_kb": self._reclaimed_file_kb[name],
                 "swapped_kb": self._swapped_kb[name],
+                "compress_ms": self._compress_ms[name],
+                "swap_cost_some": self._swap_cost_some[name],
                 "psi_some_avg10": psi.some_avg10,
                 "psi_full_avg10": psi.full_avg10,
                 "psi_peak_some_avg10": psi.peak_some_avg10,
