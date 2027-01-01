@@ -24,8 +24,10 @@
   KeyError）、`pareto` / `score`（含 `zram_compress_order` 非数值报错）；
 - 走查 AG（cost_benefit 三轴 `order × compress_ms_per_mb × incompressible_ms_per_mb` 8 点）：轴顺序
   （order 最外、incompressible 最快）与 `zram_compress_ms = [0.0, 1.5, 0.75, 2.25, 0.0, 0.0, 0.75, 0.75]`
-  （不可压缩系数只在 c < 1 的 costly 换出里花钱；`(cost, 0.0, 0.0)` 时两进程代价同为 0 → 同价回退
-  `(-adj, pid)` → 先换 costly → swapped 300，其余 cost 点先换 cheap → swapped 150），两次扫描结果逐字段一致；
+  （不可压缩系数只在 c < 1 的 costly 换出里花钱）；cost 块里 `(cost, 0.0, 0.0)` 与 `(cost, 5.12, 0.0)` 是同价回退
+  边界（b=h=0，或 h=0 时每净释放 kB 代价 `b/(1024×(1−1/R))` 与 c 无关 → costly 0.0075 == cheap 0.0075）
+  → 回退 `(-adj, pid)` 先换 costly → swapped 300；`(cost, 0.0, 10.24)` 与 `(cost, 5.12, 10.24)` 才先换 cheap →
+  swapped 150，两次扫描结果逐字段一致；
 - 未扫 zram 轴时行快照取 `base.zram_compress` 的值、`base.zram_compress is None` 时取 `ZramCompressConfig()`
   默认值（`"adj"` / 0.0 × 4），且两个耗时键在未设 `zram_compress` 时恒 0.0。
 """
@@ -660,13 +662,15 @@ def test_walkthrough_ag_cost_benefit_three_zram_axes():
 
     # adj 块：先换 costly（c=0.5，x=300、cost=200）→ swapped 300 / zram 200；
     #   compress_ms = (0.5×300·b + 0.5×300·h)/1024 = (150b + 150h)/1024 → 0.0 / 1.5 / 0.75 / 2.25
-    # cost 块：(cost, 5.12, *) 时 cheap 每净释放 kB 代价 0.0075 < costly 0.015 / 0.0225 → 先换 cheap
-    #   （c=1.0 全是可压缩页 → h 不起作用，x=150、cost=50）→ swapped 150 / zram 50、150b/1024 → 0.75；
-    #   (cost, 0.0, 10.24)：cheap 代价 0.0 < costly（(0.5×10.24)/(1024×0.5×(1−1/3)) = 0.03）→ 仍先换 cheap → 0.0；
-    #   (cost, 0.0, 0.0)：b=h=0 → 两进程代价都是 0.0 → 同价回退 (-adj, pid) → 先换 costly（adj 950）→
-    #   swapped 300 / zram 200、compress_ms = 0.0（这是「系数全零时 cost 序退化成 adj 序」的边界点）
-    assert report.grid.values("swapped_kb") == [300, 300, 300, 300, 300, 150, 150, 150]
-    assert report.grid.values("zram_used_kb") == [200, 200, 200, 200, 200, 50, 50, 50]
+    # cost 块（每净释放 kB 代价 = (c·b + (1−c)·h) / (1024·c·(1−1/R))，R=3）：
+    #   (cost, 0.0, 0.0)：b=h=0 → 两进程代价都是 0.0 → 同价回退 (-adj, pid) → costly 先 → swapped 300、compress 0.0；
+    #   (cost, 0.0, 10.24)：cheap 0.0 < costly (0.5×10.24)/(1024×0.5×2/3) = 0.015 → 先换 cheap → swapped 150、compress 0.0；
+    #   (cost, 5.12, 0.0)：h=0 时代价 = b/(1024×(1−1/R)) = 0.0075，**与 c 无关** → costly 0.0075 == cheap 0.0075
+    #     → 同价回退 (-adj, pid) → costly 先 → swapped 300、compress = (0.5×300×5.12)/1024 = 0.75（与 cheap 路径同值）；
+    #   (cost, 5.12, 10.24)：cheap 0.0075 < costly 0.0225 → 先换 cheap → swapped 150、compress = 150×5.12/1024 = 0.75；
+    # 即 cost 序下 h=0 的列全是「同价回退」边界：cost 函数对 c 退化时必须有稳定的二级排序 (-adj, pid)。
+    assert report.grid.values("swapped_kb") == [300, 300, 300, 300, 300, 150, 300, 150]
+    assert report.grid.values("zram_used_kb") == [200, 200, 200, 200, 200, 50, 200, 50]
     assert report.grid.values("zram_compress_ms") == [0.0, 1.5, 0.75, 2.25, 0.0, 0.0, 0.75, 0.75]
     assert report.grid.values("zram_decompress_ms") == [0.0] * 8
     assert report.grid.values("psi_peak_some_avg10") == [8.0] * 8
