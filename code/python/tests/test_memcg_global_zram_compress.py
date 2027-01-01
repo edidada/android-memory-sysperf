@@ -204,8 +204,11 @@ def test_walkthrough_bn_single_group_compressibility_half():
     assert sm["groups"]["fg"]["compress_ms"] == 0.0
     assert sm["groups"]["fg"]["psi_some_avg10"] == 0.0
     assert sm["groups"]["bg"]["psi_some_avg10"] == 0.0
-    # 整机回收后的组用量：bg 600 受保护不动；fg 600（298 申请只换出 300 → 900 − 300 = 600）
-    assert (step.groups[0].usage_kb, step.groups[1].usage_kb) == (600, 600)
+    # 组快照是组内结算后、整机回收前时点（4.8 边界，整机回收不回写 step.groups）：
+    # bg 600（bg_worker anon 600 受保护不动）；fg 900（fg_cached 300 + fg_app 100 + 本步 charge 500）
+    assert (step.groups[0].usage_kb, step.groups[1].usage_kb) == (600, 900)
+    # 整机回收后 fg 用量 900 − 300 = 600（读 summary 的组用量，走查 BS 也记 free_floor 400）
+    assert sm["groups"]["fg"]["usage_kb"] == 600
 
 
 def test_walkthrough_bn_compressibility_one_matches_no_zram():
