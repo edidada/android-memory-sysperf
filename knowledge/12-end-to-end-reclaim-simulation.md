@@ -1282,7 +1282,7 @@ direct_reclaim_steps=1`（第 1 步 direct 换出 500、zram 250；第 2/3 步�
 - `pareto(("swapped_kb", "zram_used_kb"), maximize=("zram_used_kb",))` → 4 点
   `[p0 (40,20), p2 (200,100), p3 (400,200), p6 (134,33)]`：`p6` 换出比 `p0` 多但 zram 也更大，二者互不支配；
   `p7 (267,66)` 被 `p2 (200,100)` 支配；`p4/p5` 被 `p0` 支配；
-- `pareto(("swapped_kb",), maximize=("swapped_kb",))` → `[(4.0, 1 024, 600)]`（swapped 267）；
+- `pareto(("swapped_kb",), maximize=("swapped_kb",))` → `[(2.0, 1 024, 600)]`（swapped 400，8 点里最大；`(4.0, 1 024, 600)` 的 267 次之）；
 - `pareto(("first_kill_step",))` → `ValueError`（走查 H 全程无 kill，`None` 不能进 pareto）。
 
 **边界与教学简化**：
@@ -1550,4 +1550,4 @@ direct_reclaim_steps=1`（第 1 步 direct 换出 500、zram 250；第 2/3 步�
 - [ ] 能手算走查 L 的有 / 无 `swap_in` 对比：换入 200 净吃 100 kB → 第 2 步 kswapd 变 direct，`peak_some` 25.93 → 33.418、`swapped_kb` 1 200 → 1 400、`compress_ms` 5.859 → 6.836、`total_reclaimed_kb` 1 400 → 1 600、`swap_in_kb=200 / swap_in_pages=50 / swap_in_ms=1.0 / swap_in_steps=1`；`cost_some_per_mb=2.56` 时 `swap_in_cost_some=0.5`、峰值 33.918
 - [ ] 能说清 `COST_METRICS` 追加了 `swap_in_ms / swap_in_cost_some`、`CostBenefitRow` 追加的 5 个 swap-in 字段默认值，以及为什么开启换入时要同时看收益侧与代价侧（用 `pareto(("peak_some", "swap_in_ms", "kills"))` 而不是只看 `total_reclaimed_kb`）
 - [ ] 能手算 4 轴合成网格（`y = 1 + a + 10b + 100c + 1000d`）上 `pivot_n(["a"], "y") = {(0,): 556.0, (1,): 557.0}`、`pivot_n(["a","b"], "y")` 四格 `551 / 561 / 552 / 562`、`pivot_n(["d","c"], "y")` 四格 `6.5 / 106.5 / 1006.5 / 1106.5`，并解释 `pivot_n` 的 1 / 2 / 3 轴分别等价 `marginal` / `pivot` / `pivot3` 与四个校验（空 axes、单字符串、重复轴、未知轴）（7.15 节）
-- [ ] 能手算合成网格 `pareto(("y", "k"), maximize=("k",))` 三档前沿 `(y, k) = (1,0)/(2,1)/(12,2)` 与 `score({"y": 1.0, "k": 1.0}, maximize=("k",))` 的最优 0.009901 / 最差 1.990099；并说出 `lmkd_whatif.WhatIfResult.pareto` 在走查 H 上的四个断言（双指标前沿只剩 `p0 (40,20)`、`maximize=("zram_used_kb",)` 四点 `[40/20, 200/100, 400/200, 134/33]`、`maximize=("swapped_kb",)` 只剩 `(4.0,1024,600)`、`first_kill_step` 为 None 报错）（7.15 节）
+- [ ] 能手算合成网格 `pareto(("y", "k"), maximize=("k",))` 三档前沿 `(y, k) = (1,0)/(2,1)/(12,2)` 与 `score({"y": 1.0, "k": 1.0}, maximize=("k",))` 的最优 0.009901 / 最差 1.990099；并说出 `lmkd_whatif.WhatIfResult.pareto` 在走查 H 上的四个断言（双指标前沿只剩 `p0 (40,20)`、`maximize=("zram_used_kb",)` 四点 `[40/20, 200/100, 400/200, 134/33]`、`maximize=("swapped_kb",)` 只剩 `(2.0,1024,600)`（swapped 400）、`first_kill_step` 为 None 报错）（7.15 节）

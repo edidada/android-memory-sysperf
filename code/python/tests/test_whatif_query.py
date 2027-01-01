@@ -551,12 +551,12 @@ def test_lmkd_whatif_result_uses_shared_query_layer():
         maximize=("zram_used_kb",),
         metric_value=lmkd_metric,
     )
-    # maximize swapped_kb：换出最多（267）的 (4.0, 1024, 600)
+    # maximize swapped_kb：换出最多（400，ratio 2.0 装得下）的 (2.0, 1024, 600)
     front_max = result.pareto(("swapped_kb",), maximize=("swapped_kb",))
     assert [p.params for p in front_max] == [
-        {"sim.compress_ratio": 4.0, "sim.zram_limit_kb": 1024, "sim.low_watermark_kb": 600}
+        {"sim.compress_ratio": 2.0, "sim.zram_limit_kb": 1024, "sim.low_watermark_kb": 600}
     ]
-    assert front_max[0].summary["swapped_kb"] == 267
+    assert front_max[0].summary["swapped_kb"] == 400
 
     # pareto 校验（走查 H 全程无 kill → first_kill_step 为 None 不能进 pareto）
     with pytest.raises(ValueError, match="metrics 不能为空"):
