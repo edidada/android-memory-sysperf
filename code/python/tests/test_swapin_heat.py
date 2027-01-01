@@ -196,26 +196,24 @@ def test_walkthrough_m_heat_driven_swap_in_single_process():
     assert r1.swap_in_kb == 150 and r1.swap_in_pages == 38 and r1.swap_in_ms == 0.75
     assert r1.swap_in_cost_some == 0.0
     assert r1.free_kb == 925 and r1.zram_used_kb == 225 and r1.swapped_kb == 0
-    assert sim.heat_by_pid[100] == 0.5
 
     # 第 2 步：访问 450 / 已换出 450 → 密度 1.0 → heat = 0.5×0.5 + 1.0 = 1.25 → 1.0；
     #   cap = floor(450 × 0.5 × 1.0) = 225，c = int(225/2) = 112
     assert r2.action == OK
     assert r2.swap_in_kb == 225 and r2.swap_in_pages == 95 and r2.swap_in_ms == 1.125
     assert r2.free_kb == 812 and r2.zram_used_kb == 113 and r2.swapped_kb == 0
-    assert sim.heat_by_pid[100] == 1.0
 
     # 第 3 步：无访问 → heat 衰减到 0.5，不换入
     assert r3.action == OK
     assert r3.swap_in_kb == 0 and r3.swap_in_pages == 95 and r3.swap_in_ms == 0.0
     assert r3.free_kb == 812 and r3.zram_used_kb == 113
-    assert sim.heat_by_pid[100] == 0.5
 
-    # 第 4 步：访问 50 / 已换出 225 → 密度 0.222222 → heat = 0.25 + 0.222222 = 0.472222；
+    # 第 4 步：访问 50 / 已换出 225 → 密度 0.222222 → heat = 0.5×0.5 + 0.222222 = 0.472222；
     #   cap = floor(225 × 0.5 × 0.472222) = 53 > 访问 50 → x = 50（事件需求封顶），c = int(50/2) = 25
     assert r4.action == OK
     assert r4.swap_in_kb == 50 and r4.swap_in_pages == 108 and r4.swap_in_ms == 0.25
     assert r4.free_kb == 787 and r4.zram_used_kb == 88 and r4.swapped_kb == 0
+    # 注意 `_run_walkthrough_m` 已跑完 4 步：heat_by_pid 只能断终态（中途 heat 0.5 → 1.0 → 0.5 → 0.472222 由换入量间接体现）
     assert sim.heat_by_pid[100] == 0.472222
 
     p = sim.alive_processes()[0]
