@@ -17,7 +17,9 @@
   `make_config` → 新建 `MemorySimulator`（进程由 `processes_factory()` 每次重新构造）→ `run(steps)` →
   收集 `summary()` 与出现 kill 的步序号；
 - `WhatIfResult` 提供 `find` / `values` / `best` / `marginal`（单轴均值 = 主效应）/ `pivot`（两轴交叉表 = 交互）/
-  `pivot3`（三轴交叉表）/ `score`（多指标 min–max 归一化加权评分排名）/ `rows`。
+  `pivot3`（三轴交叉表）/ `pivot_n`（通用 N 轴交叉表）/ `pareto`（多指标帕累托前沿）/ `score`（多指标 min–max 归一化
+  加权评分排名）/ `rows`；这些查询方法的实现全部委托给公共模块 `whatif_query.py`（与 `memcg_whatif.MemcgWhatIfResult`
+  共用同一份实现，见 knowledge/12 7.15 节）。
 
 约束（都会抛 `ValueError`，信息里带出错的轴或组合）：
 - `axes` 不能为空；每个轴的取值不能为空；轴名归一后不能重复；总点数不能超过 `max_points`（默认 256）；
@@ -43,6 +45,19 @@ from .psi_dynamics import PsiBackpressureConfig
 from .reclaim_sim import MemorySimulator, SimConfig, SimProcess
 from .swap_cost import SwapCostConfig
 from .swapin import SwapInConfig
+from .whatif_query import (
+    best_point,
+    find_point,
+    format_params,
+    marginal as marginal_query,
+    pareto as pareto_query,
+    pivot as pivot_query,
+    pivot3 as pivot3_query,
+    pivot_n as pivot_n_query,
+    rows as rows_query,
+    score as score_query,
+    values as values_query,
+)
 
 # 可作为轴的配置类的字段名
 LMKD_FIELDS = frozenset(f.name for f in fields(LmkdConfig))
@@ -197,19 +212,9 @@ def metric_value(point: WhatIfPoint, name: str) -> Any:
     raise ValueError(f"未知指标 {name!r}（可用 summary 字段、first_kill_step、kill_steps）")
 
 
-def _numeric(value: Any, metric: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(f"指标 {metric!r} 不是数值: {value!r}")
-    return float(value)
-
-
-def _format_params(params: Dict[str, Any]) -> str:
-    return "{" + ", ".join(f"{k}={v!r}" for k, v in params.items()) + "}"
-
-
 @dataclass(frozen=True)
 class WhatIfResult:
-    """`run_grid` 的返回值：轴定义 + 每个组合的点 + 若干汇总查询。"""
+    """`run_grid` 的返回值：轴定义 + 每个组合的点 + 若干汇总查询（实现委托 `whatif_query.py` 公共层）。"""
 
     axis_names: Tuple[str, ...]
     axis_values: Dict[str, Tuple[Any, ...]]
@@ -218,12 +223,6 @@ class WhatIfResult:
     def __len__(self) -> int:
         return len(self.points)
 
-    def _require_axis(self, axis: str) -> str:
-        canon = canonical_axis_name(axis)
-        if canon not in self.axis_names:
-            raise ValueError(f"未知轴 {axis!r}（本网格的轴: {', '.join(self.axis_names)}）")
-        return canon
-
     def find(self, params: Dict[str, Any]) -> WhatIfPoint:
         """按参数查唯一的点（可只给部分轴；支持 `ro.lmk.*` 写法）。
 
@@ -231,88 +230,91 @@ class WhatIfResult:
         - 没有点匹配 → `KeyError`；
         - 匹配到多个点（部分匹配不唯一）→ `ValueError`，提示补全剩余轴。
         """
-        canon = {canonical_axis_name(k): v for k, v in params.items()}
-        for name in canon:
-            if name not in self.axis_names:
-                raise ValueError(f"未知轴 {name!r}（本网格的轴: {', '.join(self.axis_names)}）")
-        matched = [
-            p for p in self.points if all(p.params.get(n) == v for n, v in canon.items())
-        ]
-        if not matched:
-            raise KeyError(f"没有参数组合 {canon} 对应的点")
-        if len(matched) > 1:
-            rest = [n for n in self.axis_names if n not in canon]
-            raise ValueError(
-                f"参数 {canon} 匹配到 {len(matched)} 个点，请补全其余轴: {', '.join(rest)}"
-            )
-        return matched[0]
+        return find_point(
+            self.points, self.axis_names, params, canonicalize=canonical_axis_name
+        )
 
     def values(self, metric: str) -> List[Any]:
         """按 `points` 顺序列出各点的指标值（见 `metric_value`）。"""
-        return [metric_value(p, metric) for p in self.points]
+        return values_query(self.points, metric, metric_value=metric_value)
 
     def best(self, metric: str, *, minimize: bool = True) -> WhatIfPoint:
         """按数值指标找最优（最小 / 最大）的点；指标为 None 或非数值时 `ValueError`（并列取先出现的点）。"""
-        best_point: Optional[WhatIfPoint] = None
-        best_val: Optional[float] = None
-        for p in self.points:
-            v = metric_value(p, metric)
-            if v is None:
-                raise ValueError(
-                    f"指标 {metric!r} 在该点为 None（如无 kill 时 first_kill_step），无法比较"
-                )
-            num = _numeric(v, metric)
-            if best_val is None or (num < best_val if minimize else num > best_val):
-                best_val = num
-                best_point = p
-        assert best_point is not None
-        return best_point
+        return best_point(
+            self.points, metric, minimize=minimize, metric_value=metric_value
+        )
 
     def marginal(self, axis: str, metric: str) -> Dict[Any, float]:
         """单轴主效应：该轴每个取值下指标的算术均值（在其余所有轴的取值上平均）。"""
-        canon = self._require_axis(axis)
-        buckets: Dict[Any, List[float]] = {v: [] for v in self.axis_values[canon]}
-        for p in self.points:
-            buckets[p.params[canon]].append(_numeric(metric_value(p, metric), metric))
-        return {v: (sum(vals) / len(vals) if vals else 0.0) for v, vals in buckets.items()}
+        return marginal_query(
+            self.axis_names,
+            self.axis_values,
+            self.points,
+            axis,
+            metric,
+            canonicalize=canonical_axis_name,
+            metric_value=metric_value,
+        )
 
     def pivot(self, axis_a: str, axis_b: str, metric: str) -> Dict[Tuple[Any, Any], float]:
         """两轴交互表：`(axis_a 取值, axis_b 取值) → 指标均值`（按 `axis_values` 的顺序展开）。"""
-        ca = self._require_axis(axis_a)
-        cb = self._require_axis(axis_b)
-        if ca == cb:
-            raise ValueError("pivot 需要两个不同的轴")
-        cells: Dict[Tuple[Any, Any], List[float]] = {}
-        for p in self.points:
-            key = (p.params[ca], p.params[cb])
-            cells.setdefault(key, []).append(_numeric(metric_value(p, metric), metric))
-        out: Dict[Tuple[Any, Any], float] = {}
-        for va in self.axis_values[ca]:
-            for vb in self.axis_values[cb]:
-                vals = cells.get((va, vb), [])
-                out[(va, vb)] = sum(vals) / len(vals) if vals else 0.0
-        return out
+        return pivot_query(
+            self.axis_names,
+            self.axis_values,
+            self.points,
+            axis_a,
+            axis_b,
+            metric,
+            canonicalize=canonical_axis_name,
+            metric_value=metric_value,
+        )
 
     def pivot3(
         self, axis_a: str, axis_b: str, axis_c: str, metric: str
     ) -> Dict[Tuple[Any, Any, Any], float]:
         """三轴交叉表：`(a 取值, b 取值, c 取值) → 指标均值`（其余轴取均值；键按 `axis_values` 顺序展开）。"""
-        ca = self._require_axis(axis_a)
-        cb = self._require_axis(axis_b)
-        cc = self._require_axis(axis_c)
-        if len({ca, cb, cc}) != 3:
-            raise ValueError("pivot3 需要三个不同的轴")
-        cells: Dict[Tuple[Any, Any, Any], List[float]] = {}
-        for p in self.points:
-            key = (p.params[ca], p.params[cb], p.params[cc])
-            cells.setdefault(key, []).append(_numeric(metric_value(p, metric), metric))
-        out: Dict[Tuple[Any, Any, Any], float] = {}
-        for va in self.axis_values[ca]:
-            for vb in self.axis_values[cb]:
-                for vc in self.axis_values[cc]:
-                    vals = cells.get((va, vb, vc), [])
-                    out[(va, vb, vc)] = sum(vals) / len(vals) if vals else 0.0
-        return out
+        return pivot3_query(
+            self.axis_names,
+            self.axis_values,
+            self.points,
+            axis_a,
+            axis_b,
+            axis_c,
+            metric,
+            canonicalize=canonical_axis_name,
+            metric_value=metric_value,
+        )
+
+    def pivot_n(
+        self, axes: Sequence[str], metric: str
+    ) -> Dict[Tuple[Any, ...], float]:
+        """通用 N 轴交叉表：`(a 取值, …, n 取值) → 指标均值`（未选中的轴取均值；键按 `axis_values` 顺序展开）。
+
+        `axes` 为非空轴名序列（1 个轴等价 `marginal`、2 个等价 `pivot`、3 个等价 `pivot3`）；轴须属于本网格且
+        归一后不重复，否则 `ValueError`；未知指标 / 非数值指标同样 `ValueError`。
+        """
+        return pivot_n_query(
+            self.axis_names,
+            self.axis_values,
+            self.points,
+            axes,
+            metric,
+            canonicalize=canonical_axis_name,
+            metric_value=metric_value,
+        )
+
+    def pareto(
+        self, metrics: Sequence[str], *, maximize: Sequence[str] = ()
+    ) -> List[WhatIfPoint]:
+        """多指标帕累托前沿（默认所有指标越小越好，`maximize` 里的指标越大越好），保持网格顺序。
+
+        支配定义与 `memcg_whatif.MemcgWhatIfResult.pareto` 一致（同一份公开实现）：`a` 支配 `b` ⇔ 对每个指标
+        `a` 都不差于 `b` 且至少一个指标严格更优；指标向量完全相同的点只保留网格里最先出现的那个。
+        `metrics` 为空、`maximize` 含不在 `metrics` 里的指标、指标未知或为 None → `ValueError`。
+        """
+        return pareto_query(
+            self.points, metrics, maximize=maximize, metric_value=metric_value
+        )
 
     def score(
         self,
@@ -329,59 +331,13 @@ class WhatIfResult:
         - 校验：`weights` 为空、权重非数值 / 为负、`maximize` 含不在 `weights` 里的指标、指标未知或指标在
           某点为 `None`（如无 kill 时的 `first_kill_step`）→ `ValueError`。
         """
-        if not weights:
-            raise ValueError("weights 不能为空")
-        names = list(weights.keys())
-        w: Dict[str, float] = {}
-        for name in names:
-            val = weights[name]
-            if isinstance(val, bool) or not isinstance(val, (int, float)):
-                raise ValueError(f"权重 {name!r} 不是数值: {val!r}")
-            if val < 0:
-                raise ValueError(f"权重 {name!r} 不能为负: {val!r}")
-            w[name] = float(val)
-        max_set = set(maximize)
-        extra = sorted(max_set - set(names))
-        if extra:
-            raise ValueError(f"maximize 含有不在 weights 中的指标: {extra[0]!r}")
-        if not self.points:
-            return []
-        raw: Dict[str, List[float]] = {}
-        for name in names:
-            vals: List[float] = []
-            for p in self.points:
-                v = metric_value(p, name)
-                if v is None:
-                    raise ValueError(f"指标 {name!r} 在该点为 None，无法评分")
-                vals.append(_numeric(v, name))
-            raw[name] = vals
-        lo = {n: min(vs) for n, vs in raw.items()}
-        hi = {n: max(vs) for n, vs in raw.items()}
-        out: List[Tuple[WhatIfPoint, float]] = []
-        for i, p in enumerate(self.points):
-            total = 0.0
-            for name in names:
-                span = hi[name] - lo[name]
-                if span <= 0.0:
-                    norm = 0.0
-                elif name in max_set:
-                    norm = (hi[name] - raw[name][i]) / span
-                else:
-                    norm = (raw[name][i] - lo[name]) / span
-                total += w[name] * norm
-            out.append((p, round(total, 6)))
-        out.sort(key=lambda item: item[1])
-        return out
+        return score_query(
+            self.points, weights, maximize=maximize, metric_value=metric_value
+        )
 
     def rows(self, metrics: Sequence[str]) -> List[Dict[str, Any]]:
         """展开成表格行：每行 = 各轴取值 + 指定指标（按 `points` 顺序）。"""
-        out: List[Dict[str, Any]] = []
-        for p in self.points:
-            row: Dict[str, Any] = dict(p.params)
-            for m in metrics:
-                row[m] = metric_value(p, m)
-            out.append(row)
-        return out
+        return rows_query(self.points, metrics, metric_value=metric_value)
 
 
 def run_grid(
@@ -442,7 +398,7 @@ def run_grid(
             sim = MemorySimulator(cfg, processes_factory(), free_kb=free_kb)
             sim.run(step_list)
         except ValueError as exc:
-            raise ValueError(f"参数组合 {_format_params(params)} 非法: {exc}") from exc
+            raise ValueError(f"参数组合 {format_params(params)} 非法: {exc}") from exc
         kill_steps = tuple(
             idx + 1 for idx, result in enumerate(sim.history) if result.kills
         )

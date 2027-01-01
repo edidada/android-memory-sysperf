@@ -6,7 +6,8 @@
 - lmkd.py           LMKD 压力等级判定 + victim 选择（教学模型）
 - cgroup.py         解析 /proc/<pid>/cgroup 与 memory.events
 - memcg.py          cgroup v2 per-group 内存控制教学模型：memory.high 节流（组内回收文件页 → 换出到共享 zram，回收后仍超 high 记节流）、memory.max 组内 OOM kill（adj >= kill_adj 按 select_victim 选，一次 charge 最多杀一个）、每组一份 PsiDynamics（触发回收记 direct、kill 后 relieve、未触发记 ok）、memory.events 计数与 memory.pressure / memory.events 文本渲染（可与 cgroup.parse_memory_events / psi.parse_psi 对账，见 knowledge/04 4.2）
-- memcg_whatif.py   cgroup v2 限额调参 what-if 扫描：run_memcg_grid 在 MemcgSimulator 上对 `memcg.<MemcgConfig 字段>`（zram_limit_kb / compress_ratio / kill_adj）× `group.<组名>.<high_kb|max_kb>` 笛卡尔积逐点回放，summary 扁平化成 `group.<组名>.<字段>` / `*_total` / `free_floor_kb` 指标；MemcgWhatIfResult 提供 find/values/best/marginal/pivot/pivot3/pareto（可 maximize）/score/rows（走查 O：bg high × zram 上限 6 点；走查 P：app max × compress_ratio 6 点，见 knowledge/04 4.3）
+- memcg_whatif.py   cgroup v2 限额调参 what-if 扫描：run_memcg_grid 在 MemcgSimulator 上对 `memcg.<MemcgConfig 字段>`（zram_limit_kb / compress_ratio / kill_adj）× `group.<组名>.<high_kb|max_kb>` 笛卡尔积逐点回放，summary 扁平化成 `group.<组名>.<字段>` / `*_total` / `free_floor_kb` 指标；MemcgWhatIfResult 提供 find/values/best/marginal/pivot/pivot3/pivot_n/pareto（可 maximize）/score/rows（查询方法委托 whatif_query.py，走查 O：bg high × zram 上限 6 点；走查 P：app max × compress_ratio 6 点，见 knowledge/04 4.3）
+- whatif_query.py   what-if 查询层公共实现（lmkd_whatif / memcg_whatif 共用，纯函数不绑定点类型）：find_point / values / best_point / marginal / pivot / pivot3 / pivot_n（通用 N 轴交叉表：1 轴 == marginal、2 轴 == pivot、3 轴 == pivot3，键按 axes 顺序 product、未选轴取均值）/ pareto / score / rows；报错文案与边界一处定义（见 knowledge/12 7.15）
 - zram.py           解析 zram mm_stat 并估算压缩收益
 - freezer_model.py  缓存进程 -> 冻结 的状态机模型
 - keepalive_policy.py 前台服务/绑定/运行中作业保活下的冻结资格 + JobScheduler 配额与冻结唤醒约束模型
@@ -22,7 +23,7 @@
 - lmkd_policy.py    LMKD 高级策略状态机（PSI 等级滞回、thrashing（pgscan 默认 / refault 窗口口径可选）/swap 余量门槛、kill_timeout 冷却、按等级 adj 阈值、minfree 水位定级 / direct reclaim 卡死 / kill 后保护 / 内存极低兜底 / swap 压缩比折算）
 - lmkd_props.py     ro.lmk.* 系统属性解析/校验 → LmkdConfig 映射（18 个属性全覆盖）、getprop 反向渲染、两套属性的 A/B diff
 - lmkd_whatif.py    LmkdConfig（ro.lmk.* / lmkd.* 轴）× PsiBackpressureConfig（backpressure.* 轴）× SwapCostConfig（swap_cost.* 轴）× SimConfig 标量字段（sim.* 轴：zram_limit_kb / compress_ratio / low_watermark_kb 等）× SwapInConfig（swap_in.* 轴：page_kb / fault_kb_per_step / decompress_ms_per_mb / cost_some_per_mb，要求 base.swap_in 非 None）参数联合 what-if：
-                    run_grid 笛卡尔积逐点回放 MemorySimulator，WhatIfResult 提供 find/values/best/marginal（主效应）/pivot（两轴交叉表）/pivot3（三轴交叉表）/score（多指标 min–max 归一化加权评分排名）/rows
+                    run_grid 笛卡尔积逐点回放 MemorySimulator，WhatIfResult 提供 find/values/best/marginal（主效应）/pivot（两轴交叉表）/pivot3（三轴交叉表）/pivot_n（通用 N 轴交叉表）/pareto（多指标帕累托前沿）/score（多指标 min–max 归一化加权评分排名）/rows（查询方法委托 whatif_query.py，见 knowledge/12 7.15）
 - swap_cost.py       换出代价模型：SwapCostConfig（swap_cost_some_per_mb / compress_ms_per_mb / scope="all"|"backpressure"）与 SwapCostModel（charged_kb / swap_cost_some / compress_ms），把换出代价从仅反压推广到全部换出
 - swapin.py          zram swap-in（换入缺页）模型：SwapInConfig（page_kb / fault_kb_per_step / decompress_ms_per_mb / cost_some_per_mb）与 SwapInModel（decompress_ms / swap_in_some），换入账本回退 + 解压耗时 + some 反馈成环（经 SimConfig.swap_in 接入 reclaim_sim）
 - cost_benefit.py    代价-收益联合扫描预设：some_threshold × swap_cost_some_per_mb（可选追加 backpressure.target_margin_kb / sim.zram_limit_kb / sim.compress_ratio 轴）网格 + CostBenefitRow 展开（含 zram_peak_kb / zram_used_kb 与 swap_in_kb / swap_in_pages / swap_in_ms / swap_in_cost_some / swap_in_steps）+ pareto 多指标帕累托前沿 + score 多指标加权评分（COST_METRICS 含 swap_in_ms / swap_in_cost_some）

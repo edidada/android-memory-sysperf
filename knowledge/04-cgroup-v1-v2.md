@@ -1,7 +1,7 @@
 # 04 Cgroup v1 / v2 与内存控制
 
 > JD 能力点：理解 cgroup v1/v2，结合 PSI 做进程组内存治理。
-> 对应代码验证：`code/python/sysperf/cgroup.py`（解析 `memory.events` 与 `/proc/<pid>/cgroup`）；`code/python/sysperf/memcg.py`（per-group 内存控制模型：`memory.high` 节流 / `memory.max` 组内 OOM / 按组 PSI，见第 4.2 节）；`code/python/sysperf/memcg_whatif.py`（限额调参 what-if 扫描：`memory.high` / `memory.max` / 共享 zram 上限 / 压缩比，见第 4.3 节）。
+> 对应代码验证：`code/python/sysperf/cgroup.py`（解析 `memory.events` 与 `/proc/<pid>/cgroup`）；`code/python/sysperf/memcg.py`（per-group 内存控制模型：`memory.high` 节流 / `memory.max` 组内 OOM / 按组 PSI，见第 4.2 节）；`code/python/sysperf/memcg_whatif.py`（限额调参 what-if 扫描：`memory.high` / `memory.max` / 共享 zram 上限 / 压缩比，见第 4.3 节）；`code/python/sysperf/whatif_query.py`（what-if 查询层公共实现，与 `lmkd_whatif` 共用，见 knowledge/12 第 7.15 节）。
 
 ## 1. cgroup 是什么
 
@@ -192,7 +192,7 @@ killed_pids=[302] / psi_peak_some=45.0 / psi_peak_full=24.0`；宿主 `free_kb=3
 | `flatten_memcg_summary(summary)` | 把 `summary()` 扁平化成指标：`group.<组名>.<字段>`（usage / peak_usage / high·max·oom·oom_kills 事件 / throttled_steps / reclaimed_file_kb / swapped_kb / PSI 当前与峰值 / killed_pids）+ 跨组汇总 `oom_kills_total / throttled_steps_total / reclaimed_file_kb_total / swapped_kb_total` |
 | `run_memcg_grid(base_groups, members_factory, steps, axes, *, config=None, free_kb=0, max_points=256)` | 逐点 `apply_axes` → `members_factory()`（新成员账本）→ `MemcgSimulator(...).run(steps)` → 扁平指标 + 派生 `free_floor_kb`（全程宿主空闲最低点）+ `kill_steps`（出现组内 OOM kill 的 1-based 步号）；非法组合包成 `参数组合 {...} 非法: ...`；空轴 / 空取值 / 未知组 / 总点数超 `max_points` → `ValueError` |
 | `MemcgWhatIfPoint` | `params`（规范轴名 → 值）、`summary`（扁平指标）、`kill_steps`；派生 `first_oom_kill_step`（无 kill 为 None）/ `oom_kill_steps`（发生 kill 的步数） |
-| `MemcgWhatIfResult` | `find`（可只给部分轴；不唯一 / 无匹配 / 未知轴分别 `ValueError` / `KeyError` / `ValueError`）、`values`、`best(minimize=)`、`marginal`（单轴均值 = 主效应）、`pivot`（两轴交叉表）、`pivot3`（三轴交叉表，其余轴取均值）、`pareto(metrics, maximize=())`（多指标帕累托前沿：`a` 支配 `b` ⇔ 全部指标不差于 `b` 且至少一项严格更优，向量完全相同的只留先出现的）、`score(weights, maximize=())`（min–max 归一化加权评分、`round(…, 6)` 升序稳定排序）、`rows` |
+| `MemcgWhatIfResult` | `find`（可只给部分轴；不唯一 / 无匹配 / 未知轴分别 `ValueError` / `KeyError` / `ValueError`）、`values`、`best(minimize=)`、`marginal`（单轴均值 = 主效应）、`pivot`（两轴交叉表）、`pivot3`（三轴交叉表，其余轴取均值）、`pivot_n(axes, metric)`（通用 N 轴交叉表：1 轴 == `marginal`、2 轴 == `pivot`、3 轴 == `pivot3`；键按 `axes` 顺序做 product，未选轴取均值）、`pareto(metrics, maximize=())`（多指标帕累托前沿：`a` 支配 `b` ⇔ 全部指标不差于 `b` 且至少一项严格更优，向量完全相同的只留先出现的）、`score(weights, maximize=())`（min–max 归一化加权评分、`round(…, 6)` 升序稳定排序）、`rows`；这些方法都委托公共模块 `whatif_query.py`（与 `lmkd_whatif.WhatIfResult` 共用同一份实现与报错文案，见 knowledge/12 第 7.15 节） |
 
 **走查 O：`group.bg.high_kb × memcg.zram_limit_kb`（6 点全字段手算，底配置同走查 M）**
 

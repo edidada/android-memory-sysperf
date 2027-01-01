@@ -8,7 +8,8 @@
 > `code/python/sysperf/psi_dynamics.py`（PSI some/full 动态教学模型与反压判定器 `PsiBackpressure`，
 > 第 7 节的 PSI 触发路径、第 7.4 节的反压回收、第 7.9 节的反压换出代价系数）、
 > `code/python/sysperf/swap_cost.py`（换出代价模型 `SwapCostConfig` / `SwapCostModel`，第 7.10 节）、
-> `code/python/sysperf/lmkd_whatif.py`（参数联合 what-if 扫描 `run_grid` / `WhatIfResult`：`lmkd.*` / `backpressure.*` / `swap_cost.*` / `sim.*` 轴 + `pivot` / `pivot3` / `score`，第 7.8、7.11 节）、
+> `code/python/sysperf/lmkd_whatif.py`（参数联合 what-if 扫描 `run_grid` / `WhatIfResult`：`lmkd.*` / `backpressure.*` / `swap_cost.*` / `sim.*` 轴 + `pivot` / `pivot3` / `pivot_n` / `pareto` / `score`，第 7.8、7.11、7.15 节）、
+> `code/python/sysperf/whatif_query.py`（两个 what-if 结果共用的查询层公共实现：`find_point / values / best_point / marginal / pivot / pivot3 / pivot_n / pareto / score / rows`，第 7.15 节）、
 > `code/python/sysperf/cost_benefit.py`（代价-收益联合扫描预设 `run_cost_benefit_scan` / `CostBenefitRow` / `pareto`，第 7.10 节）。
 > 微基准：`code/python/benchmarks/bench_sim.py`（含策略模式回放 `sim_lmkd_strategy_cycle`）、
 > `code/python/benchmarks/bench_psi.py`（`psi_observe / psi_sim_rounds /
@@ -16,6 +17,8 @@
 > psi_backpressure_cost_rounds`）、
 > `code/python/benchmarks/bench_whatif.py`（`whatif_make_config / whatif_joint_grid /
 > whatif_sim_axis_grid / whatif_pivot3_score`）、
+> `code/python/benchmarks/bench_whatif_query.py`（`whatif_query_pivot_n / whatif_query_pareto_score /
+> whatif_query_shared_results`）、
 > `code/python/benchmarks/bench_cost_benefit.py`（`swap_cost_all_rounds / cost_benefit_grid`），
 > GitHub Actions 运行，输出性能数据）。
 
@@ -1199,6 +1202,108 @@ direct_reclaim_steps=1`（第 1 步 direct 换出 500、zram 250；第 2/3 步�
 `SwapInConfig` 字段，不同时改初始 `swapped_kb` 分布；`cost_benefit` 未把 `swap_in.*` 作为内置轴（多组换入参数需外层替换
 `base.swap_in`）；没有能耗 / 延迟真机数据，也没有 per-cgroup PSI 与 zram 写回；所有数值仍是教学模型确定性回放，不是真机标定。
 
+### 7.15 查询层公共化：`whatif_query.py` 与通用 N 轴交叉表 `pivot_n`（合成 4 轴网格 + 走查 O / H 复用）
+
+**为什么要抽公共层**：`lmkd_whatif.WhatIfResult`（7.8 / 7.11 节）与 `memcg_whatif.MemcgWhatIfResult`
+（knowledge/04 第 4.3 节）的查询方法 `find / values / best / marginal / pivot / pivot3 / pareto / score / rows`
+算法逐行同构——差别只在三处：轴名归一（`canonical_axis_name`：`ro.lmk.*`→`lmkd.*` / `memcg.*` / `group.<组>.*`）、
+指标读取（`metric_value`：summary 字段 + 派生指标）、点类型（`WhatIfPoint` / `MemcgWhatIfPoint`）。两份实现
+各写一遍会让口径漂移（例如 `pareto` 先在 `memcg_whatif` 落地，`lmkd_whatif` 一直缺），报错文案也要抄两遍。
+所以把查询算法抽成 `code/python/sysperf/whatif_query.py` 的**纯函数层**：只读 `point.params` 与回调
+`metric_value(point, name)`，不依赖具体点类；两个 Result 的同名方法只剩一行委托（`return pivot_query(...)`），
+报错文案与边界语义天然一处定义。
+
+| 公共函数（`whatif_query.py`） | 语义 | 关键校验 / 报错文案 |
+|---|---|---|
+| `numeric_metric(value, metric)` | 把指标值转 `float` | bool / str / None / list → `指标 ... 不是数值: ...` |
+| `format_params(params)` | `{轴=值, ...}` 字符串（给 `参数组合 {...} 非法` 用） | — |
+| `require_axis(axis_names, axis, canonicalize)` | 归一轴名并校验属于本网格 | `未知轴 ...（本网格的轴: ...）` |
+| `find_point(points, axis_names, params, canonicalize)` | 按（部分）轴查唯一点 | 未知轴 `ValueError` / 无匹配 `KeyError` / 多匹配 `参数 {...} 匹配到 N 个点` |
+| `values` / `rows` | 按 `points` 顺序取指标 / 展开表格行 | 未知指标由各模块 `metric_value` 抛 |
+| `best_point(points, metric, minimize, metric_value)` | 数值指标最小 / 最大（并列取先出现） | 指标为 None → `无法比较`；空点集 → `points 不能为空` |
+| `marginal(..., axis, metric, ...)` | 单轴主效应：该轴每档指标均值（其余轴平均） | 未知轴 `ValueError` |
+| `pivot` / `pivot3` | 2 轴 / 3 轴交叉表（键按 `axis_values` 顺序 product 展开，空格 0.0） | `pivot 需要两个不同的轴` / `pivot3 需要三个不同的轴` |
+| `pivot_n(..., axes, metric, ...)` | **通用 N 轴交叉表**：`(a 取值, …, n 取值) → 指标均值`（未选轴平均） | `pivot_n 至少需要一个轴` / 传单字符串 `axes 必须是轴名序列` / 重复轴 `pivot_n 需要 N 个不同的轴（... 重复）` / 未知轴 |
+| `pareto(points, metrics, maximize, metric_value)` | 多指标帕累托前沿（保持网格顺序；同向量只留先出现） | `metrics 不能为空` / `maximize 含有不在 metrics 中的指标` / 指标为 None → `无法比较` |
+| `score(points, weights, maximize, metric_value)` | min–max 归一化加权评分 `round(Σ w×norm, 6)`，稳定升序 | `weights 不能为空` / `权重 ... 不是数值` / `权重 ... 不能为负` / `maximize 含有不在 weights 中的指标` / 指标为 None → `无法评分` |
+
+**`pivot_n` 的语义（四个规则）**：
+
+1. `axes` 必须是非空**轴名序列**：传单个字符串 `"sim.compress_ratio"` 会报 `ValueError("axes 必须是轴名序列...")`
+   （否则 `for a in "sim.compress_ratio"` 会静默拆成 16 个单字符轴）；
+2. 每个轴先经 `canonicalize` 归一，再校验属于本网格轴，且归一后**不能重复**（重复报 `pivot_n 需要 N 个不同的轴`）；
+3. 键 = 所选轴按 `axes` 顺序做 `itertools.product`（第 1 个轴最外层，每个轴按 `axis_values` 的顺序展开）；
+   每格的值 = 落在该组合上的点的指标算术均值（未选中的轴在求均值时被平均掉），空格子填 `0.0`；
+4. 退化关系：**1 个轴 == `marginal`**（键包一层 1 元组）、**2 个轴 == `pivot`**、**3 个轴 == `pivot3`**；
+   k 个轴就是 k 维切片。内部共用同一个 `_pivot_cells` 内核，只是 `canon_axes` 长度不同。
+
+**手算网格（合成 4 轴 16 点，测试与基准共用）**：轴 `a, b, c, d ∈ {0, 1}`，
+`y = 1 + a + 10b + 100c + 1000d`、`k = a + b`（`b` 比 `a` 重 10 倍，`c` 比 `b` 重 10 倍，`d` 比 `c` 重 10 倍，
+这样每一维的均值贡献都能心算：`b` 平均 +5、`c` 平均 +50、`d` 平均 +500）。
+
+| `pivot_n` 调用 | 键数 | 手算结果（关键格） |
+|---|---|---|
+| `["a"]`，`y` | 2 | `(0,)=556.0`（1+0+5+50+500）、`(1,)=557.0`；与 `marginal("a","y") = {0: 556.0, 1: 557.0}` 同值（键包 1 元组） |
+| `["a","b"]`，`y` | 4 | `(0,0)=551.0`、`(0,1)=561.0`、`(1,0)=552.0`、`(1,1)=562.0`（= 1+a+10b+550）；与 `pivot("a","b","y")` 逐键相等 |
+| `["b","a"]`，`y` | 4 | `(0,0)=551.0`、`(0,1)=552.0`、`(1,0)=561.0`、`(1,1)=562.0`（键列顺序随 `axes` 反转） |
+| `["a","b","c"]`，`y` | 8 | `(0,0,0)=501.0`、`(0,1,1)=611.0`、`(1,1,1)=612.0`（只剩 `d` 平均 500）；与 `pivot3` 逐键相等 |
+| `["a","b","c","d"]`，`y` | 16 | 退化成逐点原值：`(0,0,0,0)=1.0`、`(1,0,1,0)=102.0`、`(1,1,1,1)=1112.0` |
+| `["d","c"]`，`y` | 4 | `(0,0)=6.5`、`(0,1)=106.5`、`(1,0)=1006.5`、`(1,1)=1106.5`（跳过外层 `a,b`，被平均成 0.5 + 5 = 5.5） |
+
+**合成网格上的 `pareto` 与 `score`（公共层直接手算）**：
+
+- `pareto(("y", "k"), maximize=("k",))` → 三档权衡前沿，`(y, k)` 依次为 `(1, 0) / (2, 1) / (12, 2)`，对应
+  `(a,b,c,d) = (0,0,0,0) / (1,0,0,0) / (1,1,0,0)`：同一 `k` 档内 `y` 最小的点支配其余（如 `k=1` 的 `(1,0,0,0)` y=2 支配
+  `(0,1,0,0)` y=11）；跨档则 `y` 与 `k` 反向（`k` 越大 `y` 越大），三点互不支配；
+  单指标 `pareto(("y",))` → `(0,0,0,0)`（y=1），`maximize=("y",)` → `(1,1,1,1)`（y=1112）；
+- `score({"y": 1.0, "k": 1.0}, maximize=("k",))`：`y` 范围 1..1112（span 1111）、`k` 范围 0..2（span 2，越大越好）；
+  最优 `(1,1,0,0)`：`y=12 → 11/1111 = 0.009900…` + `k` 归一 0 → **0.009901**；最差 `(0,0,1,1)`：
+  `y=1101 → 1100/1111 = 0.990099…` + `k=0` 归一 1.0 → **1.990099**；
+- `score({"y": 1.0})`：`(0,0,0,0) = 0.0`、`(1,0,0,0) = 1/1111 → 0.0009`、`(1,1,1,1) = 1.0`。
+
+**两个真实 what-if 结果复用同一份实现（`tests/test_whatif_query.py` 与 `benchmarks/bench_whatif_query.py` 断言）**：
+
+| 结果 | `pivot_n` 调用 | 断言（与手推 / 原 `pivot` / `marginal` / `pivot3` 闭包） |
+|---|---|---|
+| `memcg_whatif` 走查 O 6 点 | `["group.bg.high_kb","memcg.zram_limit_kb"]`，`free_kb` | `== pivot(...)`：`(0,0)=2 700`、`(0,1 000)=2 700`、`(1 000,0)=2 900`、`(1 000,1 000)=3 350`、`(1 600,0)=2 900`、`(1 600,1 000)=3 200` |
+| 同上 | `["group.bg.high_kb"]`，`free_kb` | `== marginal`：`(0,)=2 700.0`、`(1 000,)=3 125.0`、`(1 600,)=3 050.0` |
+| 同上（倒序轴） | `["memcg.zram_limit_kb","group.bg.high_kb"]`，`free_kb` | `{(z, h): v for (h, z), v in table.items()}`（键列互换、值对应） |
+| 同上 | `["memcg.zram_limit_kb"]`，`group.bg.throttled_steps` | `{(0,): 5/3, (1 000,): 1/3}`（非整数均值：zram=0 三点节流 0+3+2） |
+| 走查 O 3 轴 8 点（加 `group.fg.max_kb=0`） | 3 轴，`free_kb` | `== pivot3`：`(1 000,1 000,0)=3 350.0`、`(1 600,1 000,0)=3 200.0`；去掉第 3 轴仍得 `(1 000,1 000)=3 350.0` |
+| `lmkd_whatif` 走查 H 8 点 | `["sim.zram_limit_kb","sim.low_watermark_kb"]`，`swapped_kb` | `== pivot(...)`：`(20,500)=60.0`、`(20,600)=60.0`、`(1 024,500)=167.0`、`(1 024,600)=333.5` |
+| 同上 | `["sim.compress_ratio"]`，`swapped_kb` | `== marginal`：`(2.0,)=170.0`、`(4.0,)=140.25` |
+| 同上 | `["sim.compress_ratio","sim.zram_limit_kb","sim.low_watermark_kb"]`，`swapped_kb` | `== pivot3`：`(4.0,1 024,600)=267.0`、`(2.0,20,500)=40.0` |
+
+**`lmkd_whatif.WhatIfResult.pareto` 是本次新增能力**（此前只有 `memcg_whatif` 有），走查 H 8 点
+`swapped_kb = [40, 40, 200, 400, 80, 80, 134, 267]`、`zram_used_kb = [20, 20, 100, 200, 20, 20, 33, 66]`：
+
+- `pareto(("swapped_kb", "zram_used_kb"))`（都越小越好）→ 只剩 `p0 = (2.0, 20, 500)`：`(40, 20)` 支配其余 7 点
+  （`p1` 与 `p0` 向量完全相同、后出现被丢；`p4/p5 (80,20)`、`p6 (134,33)`、`p7 (267,66)`、`p2 (200,100)`、`p3 (400,200)` 都两项不优于 `p0`）；
+- `pareto(("swapped_kb", "zram_used_kb"), maximize=("zram_used_kb",))` → 4 点
+  `[p0 (40,20), p2 (200,100), p3 (400,200), p6 (134,33)]`：`p6` 换出比 `p0` 多但 zram 也更大，二者互不支配；
+  `p7 (267,66)` 被 `p2 (200,100)` 支配；`p4/p5` 被 `p0` 支配；
+- `pareto(("swapped_kb",), maximize=("swapped_kb",))` → `[(4.0, 1 024, 600)]`（swapped 267）；
+- `pareto(("first_kill_step",))` → `ValueError`（走查 H 全程无 kill，`None` 不能进 pareto）。
+
+**边界与教学简化**：
+
+- `pivot_n` / `pivot` / `pivot3` 都是「已回放好的网格点集上的内存均值」，网格必须事先由 `run_grid` /
+  `run_memcg_grid` 跑完（受 `max_points=256` 约束），没有惰性求值或按需补点；某轴组合缺测（空格子）填 `0.0`
+  而不是抛错或 NaN——所以 `pivot_n` 的键数 = `∏ 所选轴取值数`，与网格里实际有多少点无关；
+- `pareto` 是 O(n² d) 暴力两两比较、`score` 是 O(n d) 两遍扫描，n ≤ 256 时开销可忽略（基准里 16 点网格
+  2 000 轮 × (pareto + score) 仍在预算的一个数量级以内）；没有排序剪枝或分治；
+- `score` 的 min–max 归一化依赖「网格内 min / max」：加宽网格（多扫一档极端取值）会改变所有点得分的分母，
+  跨网格的 score 不可直接比较；权重为 0 的指标不贡献得分，但仍会先被求值并做 `None` 检查；
+- 公共层只解决「怎么查」（表头语义、均值口径、边界与文案），不解决「做什么实验」：`cost_benefit.py` 的
+  `CostBenefitReport.pareto` / `.score` 仍按 `CostBenefitRow` 属性口径自带一份实现，尚未迁移到 `whatif_query.py`；
+- 报错文案跨模块共用一份：`lmkd_whatif` 与 `memcg_whatif` 各自的测试里对 `未知轴` / `未知指标` / `不是数值` /
+  `pivot 需要两个不同的轴` 等的 `pytest.raises(match=...)` 同时约束这份公共实现，改文案会同时影响两边测试。
+
+**与真实内核的差距（针对本节）**：这一节是查询/报表层重构与 `pivot_n` 泛化，不新增内核行为模型；`pivot_n`
+只是把「扫完网格之后怎么切片」做成通用函数，网格本身仍受 `max_points=256` 与仿真步数限制；`pareto` 前沿、
+`score` 排名仍建立在教学模型的确定性回放数值上，不是真机数据；`cost_benefit` 的 `pareto` / `score` 与公共层
+尚未统一，两处边界处理（None 指标、重复向量）需要各看一份实现。
+
 ## 8. 与真实内核 / LMKD 的差距
 
 1. **kswapd 是异步的**：模型里 kswapd 步把空闲补到 low 是"瞬时完成"，现实里回收速度跟不上
@@ -1237,7 +1342,11 @@ direct_reclaim_steps=1`（第 1 步 direct 换出 500、zram 250；第 2/3 步�
    默认 0.0）建模，且第 7.10 节通过 `SimConfig.swap_cost`（`SwapCostConfig`，`scope="all"` / `"backpressure"`）把代价推广到全部换出，
    并给出 `some_threshold × swap_cost_some_per_mb` 的代价-收益联合扫描预设（`cost_benefit.run_cost_benefit_scan` + 帕累托前沿），
    但代价仍只是线性近似、`swap_cost.scope` 也只改计费不改回收节奏；
-   `SimConfig` 自身的标量数值字段（`compress_ratio` / `zram_limit_kb` / `low_watermark_kb` 等 11 个）已由第 7.11 节的 `sim.*` 轴纳入联合扫描（`pivot3` 三轴交叉表 + `score` 多指标 min–max 加权评分）；第 7.12 节进一步把 `backpressure.target_margin_kb` / `sim.zram_limit_kb` / `sim.compress_ratio` 三个轴接进代价-收益预设网格（5 轴），`CostBenefitRow` 补 `zram_peak_kb / zram_used_kb` 并新增 `CostBenefitReport.score`；第 7.13 节补上 zram **换入**（`SimConfig.swap_in` / `swapin.py`：换入 200 又把同批页换出 200、解压耗时与 some 反馈把压力推满触发 `psi_critical`），换出-换入反馈成环的数值已可回放，但换入缺页率仍是固定预算（`fault_kb_per_step`）而非按访问概率生成；第 7.14 节把 `swap_in.*` 4 个字段接成 what-if 第六种轴（走查 K：8 点网格 `fault × decompress × cost_some`，fault=0 四点退回旧基线 15.0、fault=200 四点 `swapped_kb=900 / swap_in_kb=400 / swap_in_ms=2.0`、`decompress` 只进耗时不入 some）并为 `CostBenefitRow` 补 `swap_in_kb / swap_in_pages / swap_in_ms / swap_in_cost_some / swap_in_steps`（`COST_METRICS` 追加 `swap_in_ms / swap_in_cost_some`；走查 L：换入 200 把第 2 步从 kswapd 打成 direct，`peak_some` 25.93 → 33.418、`swapped_kb` 1 200 → 1 400、`swap_in_ms=1.0`）。
+   `SimConfig` 自身的标量数值字段（`compress_ratio` / `zram_limit_kb` / `low_watermark_kb` 等 11 个）已由第 7.11 节的 `sim.*` 轴纳入联合扫描（`pivot3` 三轴交叉表 + `score` 多指标 min–max 加权评分）；第 7.12 节进一步把 `backpressure.target_margin_kb` / `sim.zram_limit_kb` / `sim.compress_ratio` 三个轴接进代价-收益预设网格（5 轴），`CostBenefitRow` 补 `zram_peak_kb / zram_used_kb` 并新增 `CostBenefitReport.score`；第 7.13 节补上 zram **换入**（`SimConfig.swap_in` / `swapin.py`：换入 200 又把同批页换出 200、解压耗时与 some 反馈把压力推满触发 `psi_critical`），换出-换入反馈成环的数值已可回放，但换入缺页率仍是固定预算（`fault_kb_per_step`）而非按访问概率生成；第 7.14 节把 `swap_in.*` 4 个字段接成 what-if 第六种轴（走查 K：8 点网格 `fault × decompress × cost_some`，fault=0 四点退回旧基线 15.0、fault=200 四点 `swapped_kb=900 / swap_in_kb=400 / swap_in_ms=2.0`、`decompress` 只进耗时不入 some）并为 `CostBenefitRow` 补 `swap_in_kb / swap_in_pages / swap_in_ms / swap_in_cost_some / swap_in_steps`（`COST_METRICS` 追加 `swap_in_ms / swap_in_cost_some`；走查 L：换入 200 把第 2 步从 kswapd 打成 direct，`peak_some` 25.93 → 33.418、`swapped_kb` 1 200 → 1 400、`swap_in_ms=1.0`）；第 7.15 节把两个 what-if 结果
+（`lmkd_whatif.WhatIfResult` / `memcg_whatif.MemcgWhatIfResult`）同构的查询方法抽成公共模块 `whatif_query.py`
+（`find / values / best / marginal / pivot / pivot3 / pivot_n / pareto / score / rows`，报错文案与边界一处定义），新增
+通用 N 轴交叉表 `pivot_n`（1 轴 == `marginal`、2 轴 == `pivot`、3 轴 == `pivot3`）并给 `lmkd_whatif.WhatIfResult`
+补齐 `pareto`，但网格仍须事先回放（`max_points=256`）、`cost_benefit` 的 `pareto / score` 尚未迁到公共层。
 
 ## 9. 面试问答
 
@@ -1378,6 +1487,17 @@ direct_reclaim_steps=1`（第 1 步 direct 换出 500、zram 250；第 2/3 步�
     1 400 → 1 600、`swap_in_ms=1.0`；`cost_some_per_mb=2.56` 时峰值再到 33.918。面试要点：**换入是「把之前换出的收益退回去」**，
     账本上总回收变大只是同一批页被搬了两次，代价侧（some 峰值 / 压缩与解压耗时）必须同表展示，帕累托要用
     `pareto(("peak_some", "swap_in_ms", "kills"))` 这类组合，不能只看 `total_reclaimed_kb`。
+20. **`lmkd_whatif` 和 `memcg_whatif` 的查询方法为什么抽到 `whatif_query.py`？`pivot_n` 和 `pivot` / `pivot3` 是什么关系？**
+    两个 Result 的 `find / values / best / marginal / pivot / pivot3 / pareto / score / rows` 算法逐行同构，差别只在轴名归一
+    （`canonical_axis_name`）与指标读取（`metric_value`）两个回调；两套实现会让口径漂移（`pareto` 先在 `memcg_whatif` 落地、
+    `lmkd_whatif` 长期缺）并抄两遍报错文案。抽成 `whatif_query.py` 的纯函数层后，两个 Result 的同名方法都是一行委托
+    （只读 `point.params` 与 `metric_value` 回调，不绑定点类型），`lmkd_whatif.WhatIfResult` 因此免费获得 `pareto`。
+    `pivot_n(axes, metric)` 是通用 N 轴交叉表：内部和 `pivot` / `pivot3` 共用 `_pivot_cells` 内核，键按 `axes` 顺序做
+    `itertools.product`（第一个轴最外层），每格是落在该组合上的点的指标均值（未选中的轴被平均），空格子填 0.0；
+    **1 轴 == `marginal`（键包一层 1 元组）、2 轴 == `pivot`、3 轴 == `pivot3`**。校验：`axes` 必须是非空序列
+    （传单个字符串会报 `axes 必须是轴名序列`，防止被拆成单字符轴）、轴须属于本网格且归一后不重复（`pivot_n 需要 N 个不同的轴`）。
+    面试要点：这是**报表层重构**——把「扫完网格之后怎么切片 / 选前沿 / 打分」沉淀成可复用查询层，新增维度时不用再写
+    `pivot4`；但网格仍要事先 `run_grid`（`max_points=256`），`cost_benefit.py` 的 `pareto / score` 尚未迁入公共层。
 
 ## 10. 自查清单
 
@@ -1429,3 +1549,5 @@ direct_reclaim_steps=1`（第 1 步 direct 换出 500、zram 250；第 2/3 步�
 - [ ] 能手算走查 K 的 8 点：fault=0 四点 `swapped_kb=500 / swap_in_steps=0 / peak_some=15.0`；fault=200 四点 `swapped_kb=900 / swap_in_kb=400 / swap_in_pages=100 / swap_in_steps=2`，`decompress=5.12` 只把 `swap_in_ms` 记到 2.0、`cost_some=2.56` 只把峰值 31.0 抬到 32.0（`swap_in_cost_some=1.0`）；以及 `marginal` 与 `pivot3` 的对应数值
 - [ ] 能手算走查 L 的有 / 无 `swap_in` 对比：换入 200 净吃 100 kB → 第 2 步 kswapd 变 direct，`peak_some` 25.93 → 33.418、`swapped_kb` 1 200 → 1 400、`compress_ms` 5.859 → 6.836、`total_reclaimed_kb` 1 400 → 1 600、`swap_in_kb=200 / swap_in_pages=50 / swap_in_ms=1.0 / swap_in_steps=1`；`cost_some_per_mb=2.56` 时 `swap_in_cost_some=0.5`、峰值 33.918
 - [ ] 能说清 `COST_METRICS` 追加了 `swap_in_ms / swap_in_cost_some`、`CostBenefitRow` 追加的 5 个 swap-in 字段默认值，以及为什么开启换入时要同时看收益侧与代价侧（用 `pareto(("peak_some", "swap_in_ms", "kills"))` 而不是只看 `total_reclaimed_kb`）
+- [ ] 能手算 4 轴合成网格（`y = 1 + a + 10b + 100c + 1000d`）上 `pivot_n(["a"], "y") = {(0,): 556.0, (1,): 557.0}`、`pivot_n(["a","b"], "y")` 四格 `551 / 561 / 552 / 562`、`pivot_n(["d","c"], "y")` 四格 `6.5 / 106.5 / 1006.5 / 1106.5`，并解释 `pivot_n` 的 1 / 2 / 3 轴分别等价 `marginal` / `pivot` / `pivot3` 与四个校验（空 axes、单字符串、重复轴、未知轴）（7.15 节）
+- [ ] 能手算合成网格 `pareto(("y", "k"), maximize=("k",))` 三档前沿 `(y, k) = (1,0)/(2,1)/(12,2)` 与 `score({"y": 1.0, "k": 1.0}, maximize=("k",))` 的最优 0.009901 / 最差 1.990099；并说出 `lmkd_whatif.WhatIfResult.pareto` 在走查 H 上的四个断言（双指标前沿只剩 `p0 (40,20)`、`maximize=("zram_used_kb",)` 四点 `[40/20, 200/100, 400/200, 134/33]`、`maximize=("swapped_kb",)` 只剩 `(4.0,1024,600)`、`first_kill_step` 为 None 报错）（7.15 节）
