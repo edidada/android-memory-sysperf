@@ -13,6 +13,9 @@
 - whatif_swap_in_grid：`swap_in.*` 轴（`swap_in.fault_kb_per_step` × `swap_in.decompress_ms_per_mb`
   × `swap_in.cost_some_per_mb`）3 轴 8 点网格 × 500 轮，每轮 3 步回放（走查 K：peak some [15,15,15,15,31,32,31,32]、
   swap_in_kb [0,0,0,0,400,400,400,400]、swap_in_ms [0,0,0,0,0,0,2.0,2.0]）
+- whatif_swap_in_heat_grid：`swap_in_heat.*` 轴（`swap_in_heat.decay` × `swap_in_heat.fault_rate`）2 轴 4 点
+  网格 × 300 轮，每轮 3 步回放（三元组 steps 带访问事件，走查 Z：swap_in_kb [215,412,262,450]、
+  swap_in_pages [55,103,66,113]、swap_in_ms [1.075,2.06,1.31,2.25]、zram_used_kb [193,94,169,75]）
 
 用法（在 code/python 目录下）:
     python benchmarks/bench_whatif.py
@@ -31,6 +34,7 @@ from sysperf.lmkd_whatif import make_config, run_grid  # noqa: E402
 from sysperf.psi_dynamics import PsiBackpressureConfig, PsiDynamicsConfig  # noqa: E402
 from sysperf.reclaim_sim import SimConfig, SimProcess  # noqa: E402
 from sysperf.swapin import SwapInConfig  # noqa: E402
+from sysperf.swapin_heat import SwapInHeatConfig  # noqa: E402
 
 # 预算故意宽松，只用于拦住数量级退化（CI runner 性能有波动）
 MAKE_CONFIG_BUDGET_MS = 1000.0  # 20 000 次 make_config
@@ -38,6 +42,7 @@ JOINT_GRID_BUDGET_MS = 3000.0   # 8 点 × (100 进程 × 100 步) 回放 + summ
 SIM_AXIS_GRID_BUDGET_MS = 1500.0  # 200 轮 × 8 点 × 1 步（sim.* 三轴网格）
 PIVOT3_SCORE_BUDGET_MS = 1500.0   # 5 000 轮 pivot3 + score（8 点网格）
 SWAP_IN_AXIS_GRID_BUDGET_MS = 1500.0  # 500 轮 × 8 点 × 3 步（swap_in.* 三轴网格）
+SWAP_IN_HEAT_AXIS_GRID_BUDGET_MS = 1500.0  # 300 轮 × 4 点 × 3 步（swap_in_heat.* 两轴网格）
 
 failures: list[str] = []
 
@@ -342,12 +347,103 @@ def bench_swap_in_axis_grid() -> None:
     check_budget("whatif_swap_in_grid", elapsed, SWAP_IN_AXIS_GRID_BUDGET_MS, detail)
 
 
+def _swap_in_heat_axis_config() -> SimConfig:
+    """走查 Z 基准配置：swap_in（解压 5.12 ms/MB、fault 0）+ 热度默认 0.5 / 0.5，无 PSI。"""
+    return SimConfig(
+        mem_total_kb=20_000,
+        low_watermark_kb=500,
+        min_watermark_kb=300,
+        zram_limit_kb=2_000,
+        compress_ratio=2.0,
+        kill_timeout_ms=1_000,
+        reclaim_adj_threshold=900,
+        swap_total_kb=0,
+        swap_in=SwapInConfig(
+            page_kb=4,
+            fault_kb_per_step=0,
+            decompress_ms_per_mb=5.12,
+            cost_some_per_mb=0.0,
+        ),
+        swap_in_heat=SwapInHeatConfig(decay=0.5, fault_rate=0.5),
+    )
+
+
+def _swap_in_heat_axis_processes() -> list[SimProcess]:
+    return [
+        SimProcess(
+            "com.example.cached",
+            100,
+            900,
+            anon_kb=700,
+            file_kb=0,
+            state=CACHED,
+            swapped_kb=600,
+            zram_kb=300,
+        )
+    ]
+
+
+SWAP_IN_HEAT_AXES = {
+    "swap_in_heat.decay": (0.5, 1.0),
+    "swap_in_heat.fault_rate": (0.25, 0.5),
+}
+SWAP_IN_HEAT_STEPS = [(0, 0, [(100, 600)]), (1_000, 0), (2_000, 0, [(100, 150)])]
+SWAP_IN_HEAT_EXPECTED_IN_KB = [215, 412, 262, 450]
+SWAP_IN_HEAT_EXPECTED_PAGES = [55, 103, 66, 113]
+SWAP_IN_HEAT_EXPECTED_MS = [1.075, 2.06, 1.31, 2.25]
+SWAP_IN_HEAT_EXPECTED_ZRAM = [193, 94, 169, 75]
+
+
+def bench_swap_in_heat_axis_grid() -> None:
+    """`swap_in_heat.*` 两轴 4 点网格 × 300 轮（走查 Z：decay × fault_rate，三元组 steps 带访问事件）。"""
+    iterations = 300
+    start = time.perf_counter()
+    total_in_kb = 0
+    result = None
+    for _ in range(iterations):
+        result = run_grid(
+            _swap_in_heat_axis_config(),
+            _swap_in_heat_axis_processes,
+            SWAP_IN_HEAT_STEPS,
+            SWAP_IN_HEAT_AXES,
+            free_kb=1_000,
+        )
+        total_in_kb += sum(p.summary["swap_in_kb"] for p in result.points)
+    elapsed = (time.perf_counter() - start) * 1000.0
+
+    assert result is not None
+    assert result.axis_names == ("swap_in_heat.decay", "swap_in_heat.fault_rate")
+    assert len(result) == 4
+    assert [p.summary["swap_in_kb"] for p in result.points] == SWAP_IN_HEAT_EXPECTED_IN_KB
+    assert [p.summary["swap_in_pages"] for p in result.points] == SWAP_IN_HEAT_EXPECTED_PAGES
+    assert [p.summary["swap_in_ms"] for p in result.points] == SWAP_IN_HEAT_EXPECTED_MS
+    assert [p.summary["zram_used_kb"] for p in result.points] == SWAP_IN_HEAT_EXPECTED_ZRAM
+    assert [p.summary["swap_in_heat_peak"] for p in result.points] == [1.0] * 4
+    assert [p.summary["kills"] for p in result.points] == [0] * 4
+    # 每轮换入合计 215 + 412 + 262 + 450 = 1 339
+    assert total_in_kb == 1_339 * iterations
+    detail = (
+        f"{iterations} rounds × 4 points × {len(SWAP_IN_HEAT_STEPS)} steps "
+        f"(swap_in_heat.decay × swap_in_heat.fault_rate, access-event steps), "
+        f"avg {elapsed / (iterations * 4):.3f} ms/point, "
+        f"swap_in_kb={SWAP_IN_HEAT_EXPECTED_IN_KB} swap_in_pages={SWAP_IN_HEAT_EXPECTED_PAGES} "
+        f"swap_in_ms={SWAP_IN_HEAT_EXPECTED_MS} zram_used={SWAP_IN_HEAT_EXPECTED_ZRAM}"
+    )
+    check_budget(
+        "whatif_swap_in_heat_grid",
+        elapsed,
+        SWAP_IN_HEAT_AXIS_GRID_BUDGET_MS,
+        detail,
+    )
+
+
 def main() -> int:
     bench_make_config()
     bench_joint_grid()
     bench_sim_axis_grid()
     bench_pivot3_score()
     bench_swap_in_axis_grid()
+    bench_swap_in_heat_axis_grid()
     if failures:
         print("BENCH WHATIF FAILED: " + "; ".join(failures))
         return 1

@@ -1,6 +1,6 @@
-"""代价-收益联合扫描预设：`some_threshold × swap_cost_some_per_mb`（可加 zram / 反压余量 / `swap_in.*` 轴）的帕累托网格。
+"""代价-收益联合扫描预设：`some_threshold × swap_cost_some_per_mb`（可加 zram / 反压余量 / `swap_in.*` / `swap_in_heat.*` 轴）的帕累托网格。
 
-对应知识点：`knowledge/12-end-to-end-reclaim-simulation.md` 第 7.10、7.12、7.14、7.15、7.16 节。
+对应知识点：`knowledge/12-end-to-end-reclaim-simulation.md` 第 7.10、7.12、7.14、7.15、7.16、7.18 节。
 
 第 7.8 节的 `lmkd_whatif.run_grid` 是通用笛卡尔积扫描；调 PSI 反压时最常问的一个具体问题是：
 **「把 some_threshold 调低换来更低的 some 峰值，要付出多少换出压缩代价？把换出代价系数算进来之后，这个收益还剩多少？」**
@@ -15,6 +15,11 @@
   `swap_in.decompress_ms_per_mb`（解压耗时系数）、`swap_in.cost_some_per_mb`（换入 some 代价系数）；
   任一换入轴传入时要求 `base.swap_in` 非 None（`SwapInConfig`），否则 `run_grid` 抛
   `swap_in.* 轴需要 base 配置已设置 swap_in（SwapInConfig）`；
+- 再可选追加两个热度换入轴（7.18 节，接在 `swap_in.cost_some_per_mb` 之后，按此顺序）：
+  `swap_in_heat.decay`（每步热度保留系数）、`swap_in_heat.fault_rate`（满热进程每步最多换回其 zram
+  原始匿名页的比例）；任一热度轴传入时要求 `base.swap_in_heat` 非 None（`SwapInHeatConfig`），否则 `run_grid`
+  抛 `swap_in_heat.* 轴需要 base 配置已设置 swap_in_heat（SwapInHeatConfig）`；热度模式是事件驱动的，
+  `steps` 需用三元组 `(ts_ms, alloc_kb, accesses)`（7.18 节）带访问事件才能换入；
 - `CostBenefitRow` 把每个点的 `summary()` 里代价 / 收益相关的字段展开成一行：
   收益侧 `peak_some`（some 峰值，越低越好）、`swapped_kb` / `backpressure_swapped_kb` / `reclaimed_file_kb`；
   代价侧 `compress_ms`（`swap_compress_ms` 全部换出压缩耗时）、`backpressure_compress_ms`（反压部分）、`kills`；
@@ -23,6 +28,9 @@
   `swap_in_cost_some` / `swap_in_steps`（来自 `summary()` 同名键，未启用时恒为 0）；行末另存本点四个
   `swap_in_*` 轴快照（`swap_in_page_kb / swap_in_fault_kb_per_step / swap_in_decompress_ms_per_mb /
   swap_in_cost_some_per_mb`，未扫该轴时取 `base.swap_in` 的值，`base.swap_in is None` 时取 `SwapInConfig()` 默认值）；
+  热度侧（第 7.18 节）`swap_in_heat_peak`（`summary()["swap_in_heat_peak"]`，未开热度模式恒 0.0）与两个
+  `swap_in_heat_*` 轴快照（`swap_in_heat_decay / swap_in_heat_fault_rate`，未扫该轴时取 `base.swap_in_heat`
+  的值，`base.swap_in_heat is None` 时取 `SwapInHeatConfig()` 默认值 0.5 / 0.5）；
 - `CostBenefitReport.pareto(metrics, maximize=())` 求多指标帕累托前沿（默认所有指标按「越小越好」，
   `maximize` 里的指标「越大越好」；不被任何其他点支配）——直接委托公共查询层 `whatif_query.pareto`；
 - `CostBenefitReport.score(weights, *, maximize=())` 对行做 min–max 归一化加权评分排名——直接委托
@@ -42,6 +50,7 @@ from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Seque
 from .lmkd_whatif import WhatIfPoint, WhatIfResult, run_grid
 from .reclaim_sim import SimConfig, SimProcess
 from .swapin import SwapInConfig
+from .swapin_heat import SwapInHeatConfig
 from .whatif_query import (
     pareto as pareto_query,
     score as score_query,
@@ -83,6 +92,8 @@ SWAP_IN_PAGE_AXIS = "swap_in.page_kb"
 SWAP_IN_FAULT_AXIS = "swap_in.fault_kb_per_step"
 SWAP_IN_DECOMPRESS_AXIS = "swap_in.decompress_ms_per_mb"
 SWAP_IN_COST_SOME_AXIS = "swap_in.cost_some_per_mb"
+SWAP_IN_HEAT_DECAY_AXIS = "swap_in_heat.decay"
+SWAP_IN_HEAT_FAULT_RATE_AXIS = "swap_in_heat.fault_rate"
 
 # report.find 里按固定顺序列出 / 补全的「可选轴」（行字段名 = 去掉前缀后的轴名）
 OPTIONAL_AXES: Tuple[str, ...] = (
@@ -93,6 +104,8 @@ OPTIONAL_AXES: Tuple[str, ...] = (
     "swap_in_fault_kb_per_step",
     "swap_in_decompress_ms_per_mb",
     "swap_in_cost_some_per_mb",
+    "swap_in_heat_decay",
+    "swap_in_heat_fault_rate",
 )
 
 
@@ -124,6 +137,9 @@ class CostBenefitRow:
     swap_in_fault_kb_per_step: int = 0  # 本点每步换入预算 kB（未扫该轴时取 base.swap_in / 默认 0）
     swap_in_decompress_ms_per_mb: float = 0.0  # 本点换入解压耗时系数（未扫该轴时取 base.swap_in / 默认 0.0）
     swap_in_cost_some_per_mb: float = 0.0  # 本点换入 some 代价系数（未扫该轴时取 base.swap_in / 默认 0.0）
+    swap_in_heat_peak: float = 0.0  # 热度峰值（summary()["swap_in_heat_peak"]，未开热度模式恒 0.0）
+    swap_in_heat_decay: float = 0.5  # 本点热度保留系数（未扫 swap_in_heat.decay 时取 base.swap_in_heat / 默认 0.5）
+    swap_in_heat_fault_rate: float = 0.5  # 本点满热换入率（未扫该轴时取 base.swap_in_heat / 默认 0.5）
 
     @property
     def total_reclaimed_kb(self) -> int:
@@ -163,6 +179,8 @@ class CostBenefitReport:
     swap_in_fault_kb_per_step: Tuple[int, ...] = ()
     swap_in_decompress_ms_per_mb: Tuple[float, ...] = ()
     swap_in_cost_some_per_mb: Tuple[float, ...] = ()
+    swap_in_heat_decay: Tuple[float, ...] = ()
+    swap_in_heat_fault_rate: Tuple[float, ...] = ()
 
     def __len__(self) -> int:
         return len(self.rows)
@@ -179,11 +197,13 @@ class CostBenefitReport:
         swap_in_fault_kb_per_step: Optional[int] = None,
         swap_in_decompress_ms_per_mb: Optional[float] = None,
         swap_in_cost_some_per_mb: Optional[float] = None,
+        swap_in_heat_decay: Optional[float] = None,
+        swap_in_heat_fault_rate: Optional[float] = None,
     ) -> CostBenefitRow:
-        """按 `(some_threshold, swap_cost_some_per_mb[, 7 个可选轴])` 查点。
+        """按 `(some_threshold, swap_cost_some_per_mb[, 9 个可选轴])` 查点。
 
         - 只给部分键时要求匹配唯一：无匹配抛 `KeyError`，匹配到多个点抛 `ValueError`
-          （提示补全 `OPTIONAL_AXES` 里未给的轴，含 4 个 `swap_in_*` 轴）。
+          （提示补全 `OPTIONAL_AXES` 里未给的轴，含 4 个 `swap_in_*` 轴与 2 个 `swap_in_heat_*` 轴）。
         """
         wanted: Dict[str, Any] = {
             "some_threshold": some_threshold,
@@ -197,6 +217,8 @@ class CostBenefitReport:
             "swap_in_fault_kb_per_step": swap_in_fault_kb_per_step,
             "swap_in_decompress_ms_per_mb": swap_in_decompress_ms_per_mb,
             "swap_in_cost_some_per_mb": swap_in_cost_some_per_mb,
+            "swap_in_heat_decay": swap_in_heat_decay,
+            "swap_in_heat_fault_rate": swap_in_heat_fault_rate,
         }
         for name in OPTIONAL_AXES:
             value = optional_values[name]
@@ -277,6 +299,12 @@ def _swap_in_base(base: SimConfig, field: str) -> Any:
     return getattr(cfg, field)
 
 
+def _swap_in_heat_base(base: SimConfig, field: str) -> Any:
+    """本点未扫的 `swap_in_heat.*` 轴取值：取 `base.swap_in_heat` 的字段值，None 时取 `SwapInHeatConfig()` 默认值。"""
+    cfg = base.swap_in_heat if base.swap_in_heat is not None else SwapInHeatConfig()
+    return getattr(cfg, field)
+
+
 def _row_from_point(point: WhatIfPoint, base: SimConfig) -> CostBenefitRow:
     summary: Dict[str, Any] = point.summary
     params: Dict[str, Any] = point.params
@@ -319,13 +347,22 @@ def _row_from_point(point: WhatIfPoint, base: SimConfig) -> CostBenefitRow:
         swap_in_cost_some_per_mb=params.get(
             SWAP_IN_COST_SOME_AXIS, _swap_in_base(base, "cost_some_per_mb")
         ),
+        swap_in_heat_peak=summary["swap_in_heat_peak"],
+        swap_in_heat_decay=params.get(
+            SWAP_IN_HEAT_DECAY_AXIS, _swap_in_heat_base(base, "decay")
+        ),
+        swap_in_heat_fault_rate=params.get(
+            SWAP_IN_HEAT_FAULT_RATE_AXIS, _swap_in_heat_base(base, "fault_rate")
+        ),
     )
 
 
 def run_cost_benefit_scan(
     base: SimConfig,
     processes_factory: Callable[[], Iterable[SimProcess]],
-    steps: Iterable[Tuple[int, int]],
+    steps: Iterable[
+        Tuple[int, int] | Tuple[int, int, Iterable[Tuple[int, int]]]
+    ],
     *,
     some_thresholds: Sequence[float] = DEFAULT_SOME_THRESHOLDS,
     swap_cost_some_per_mb: Sequence[float] = DEFAULT_SWAP_COST_SOME_PER_MB,
@@ -336,10 +373,12 @@ def run_cost_benefit_scan(
     swap_in_fault_kb_per_step: Optional[Sequence[int]] = None,
     swap_in_decompress_ms_per_mb: Optional[Sequence[float]] = None,
     swap_in_cost_some_per_mb: Optional[Sequence[float]] = None,
+    swap_in_heat_decay: Optional[Sequence[float]] = None,
+    swap_in_heat_fault_rate: Optional[Sequence[float]] = None,
     free_kb: Optional[int] = None,
     max_points: int = 256,
 ) -> CostBenefitReport:
-    """代价-收益联合扫描预设：`backpressure.some_threshold` × `swap_cost.swap_cost_some_per_mb`（+ 可选七轴）。
+    """代价-收益联合扫描预设：`backpressure.some_threshold` × `swap_cost.swap_cost_some_per_mb`（+ 可选九轴）。
 
     - 要求 `base.psi_backpressure` 与 `base.swap_cost` 均已设置（反压阈值 + 换出代价模型），否则 `ValueError`；
     - 取值序列都不能为空（`ValueError("some_thresholds 不能为空" / "swap_cost_some_per_mb 不能为空" /
@@ -353,6 +392,12 @@ def run_cost_benefit_scan(
       （轴名 `swap_in.page_kb` / `swap_in.fault_kb_per_step` / `swap_in.decompress_ms_per_mb` /
       `swap_in.cost_some_per_mb`）；任一换入轴传入时要求 `base.swap_in` 非 None，否则 `run_grid` 抛
       `swap_in.* 轴需要 base 配置已设置 swap_in（SwapInConfig）`；
+    - 2 个热度换入轴 `swap_in_heat_decay` / `swap_in_heat_fault_rate`（7.18 节）默认 `None` = 不扫（行字段取
+      `base.swap_in_heat` 的值，`base.swap_in_heat is None` 时取 `SwapInHeatConfig()` 默认值 0.5 / 0.5）；
+      传入后接在 `swap_in.cost_some_per_mb` 之后按上述顺序追加为最内层轴（轴名 `swap_in_heat.decay` /
+      `swap_in_heat.fault_rate`）；任一热度轴传入时要求 `base.swap_in_heat` 非 None，否则 `run_grid` 抛
+      `swap_in_heat.* 轴需要 base 配置已设置 swap_in_heat（SwapInHeatConfig）`；`steps` 支持三元组
+      `(ts_ms, alloc_kb, accesses)`（热度模式需带访问事件才能换入，见 7.18 节）；
     - 其余校验（`max_points`、字段非法取值包装成 `参数组合 {...} 非法:`）复用 `lmkd_whatif.run_grid`。
     """
     if base.psi_backpressure is None:
@@ -402,6 +447,16 @@ def run_cost_benefit_scan(
         in_cost_some = tuple(swap_in_cost_some_per_mb)
         if not in_cost_some:
             raise ValueError("swap_in_cost_some_per_mb 不能为空")
+    heat_decays: Tuple[float, ...] = ()
+    if swap_in_heat_decay is not None:
+        heat_decays = tuple(swap_in_heat_decay)
+        if not heat_decays:
+            raise ValueError("swap_in_heat_decay 不能为空")
+    heat_rates: Tuple[float, ...] = ()
+    if swap_in_heat_fault_rate is not None:
+        heat_rates = tuple(swap_in_heat_fault_rate)
+        if not heat_rates:
+            raise ValueError("swap_in_heat_fault_rate 不能为空")
     axes: Dict[str, Sequence[Any]] = {
         SOME_THRESHOLD_AXIS: thresholds,
         SWAP_COST_AXIS: costs,
@@ -420,6 +475,10 @@ def run_cost_benefit_scan(
         axes[SWAP_IN_DECOMPRESS_AXIS] = in_decompress
     if in_cost_some:
         axes[SWAP_IN_COST_SOME_AXIS] = in_cost_some
+    if heat_decays:
+        axes[SWAP_IN_HEAT_DECAY_AXIS] = heat_decays
+    if heat_rates:
+        axes[SWAP_IN_HEAT_FAULT_RATE_AXIS] = heat_rates
     grid = run_grid(
         base,
         processes_factory,
@@ -441,4 +500,6 @@ def run_cost_benefit_scan(
         swap_in_fault_kb_per_step=in_faults,
         swap_in_decompress_ms_per_mb=in_decompress,
         swap_in_cost_some_per_mb=in_cost_some,
+        swap_in_heat_decay=heat_decays,
+        swap_in_heat_fault_rate=heat_rates,
     )

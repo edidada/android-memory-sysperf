@@ -27,6 +27,11 @@
   `swap_in_fault_kb_per_step ∈ {0, 200}` × `swap_in_cost_some_per_mb ∈ {0.0, 2.56}`，底配置 = 走查 L；
   含 4 点回放、默认 `pareto()`、`pareto(("peak_some", "swapped_kb"), maximize=("swapped_kb",))` 与
   `score({"swapped_kb": 1.0, "compress_ms": 1.0})`；断言换入行快照 / 换入指标与累计换出总量）
+- cost_benefit_swap_in_heat_axes：300 轮 × 走查 AA 的 4 点网格（整机 `cost_benefit` 内置 `swap_in_heat.*`
+  可选轴：`swap_in_heat_decay ∈ {0.5, 1.0}` × `swap_in_heat_fault_rate ∈ {0.25, 0.5}`，底配置 = 走查 Z +
+  PSI / 反压阈值 100 不触发 / 换出代价系数 0；三元组 steps 带访问事件；断言行快照、`swap_in_heat_peak`、
+  `swap_in_kb [215,412,262,450]`、默认 `pareto()` 去重为单行、`pareto(..., maximize=("swap_in_kb",))` 4 行、
+  `score` minimize 0.0 / 0.4 / 1.676596 / 2.0 与 maximize 0.0 / 1.0×3）
 
 用法（在 code/python 目录下）:
     python benchmarks/bench_cost_benefit.py
@@ -50,6 +55,7 @@ from sysperf.psi_dynamics import PsiBackpressureConfig, PsiDynamicsConfig  # noq
 from sysperf.reclaim_sim import MemorySimulator, SimConfig, SimProcess  # noqa: E402
 from sysperf.swap_cost import SCOPE_ALL, SCOPE_BACKPRESSURE, SwapCostConfig  # noqa: E402
 from sysperf.swapin import SwapInConfig  # noqa: E402
+from sysperf.swapin_heat import SwapInHeatConfig  # noqa: E402
 
 # 预算故意宽松，只用于拦住数量级退化（CI runner 性能有波动）
 SWAP_COST_ALL_BUDGET_MS = 1500.0  # 1000 轮 × 2 组 × 2 步（含 scope=all / backpressure 两组 MemorySimulator）
@@ -58,6 +64,7 @@ COST_BENEFIT_ZRAM_GRID_BUDGET_MS = 2500.0  # 200 轮 × 4 轴 4 点网格（4 �
 COST_BENEFIT_SWAP_IN_BUDGET_MS = 1500.0  # 1000 轮 × 单点扫描（1 点 × 2 步 + pareto）
 COST_BENEFIT_QUERIES_BUDGET_MS = 2500.0  # 2 000 轮 × 走查 I 4 行查询 + 500 轮 × 24 行合成表查询
 COST_BENEFIT_SWAP_IN_AXES_BUDGET_MS = 2500.0  # 300 轮 × 网格 A 4 点（fault × cost_some，4 点 × 2 步 + 2 pareto + score）
+COST_BENEFIT_SWAP_IN_HEAT_AXES_BUDGET_MS = 2500.0  # 300 轮 × 走查 AA 4 点（decay × fault_rate，4 点 × 3 步 + 3 pareto + 2 score）
 
 E_STEPS = [(0, 350), (1_000, 350)]
 
@@ -555,6 +562,157 @@ def bench_cost_benefit_swap_in_axes() -> None:
     )
 
 
+def _heat_cfg() -> SimConfig:
+    """走查 AA 底配置：走查 Z（swap_in 解压 5.12 + 热度 0.5 / 0.5）+ PSI / 反压阈值 100 不触发 / 换出代价系数 0。"""
+    return SimConfig(
+        mem_total_kb=20_000,
+        low_watermark_kb=500,
+        min_watermark_kb=300,
+        zram_limit_kb=2_000,
+        compress_ratio=2.0,
+        kill_timeout_ms=1_000,
+        reclaim_adj_threshold=900,
+        psi=PsiDynamicsConfig(
+            some_gain_kswapd=8.0,
+            some_gain_direct=15.0,
+            full_gain_direct=0.0,
+            full_after_consecutive_direct=2,
+            decay_factor=0.5,
+            relief_factor=0.4,
+        ),
+        psi_backpressure=PsiBackpressureConfig(
+            some_threshold=100.0, full_threshold=100.0, target_margin_kb=0
+        ),
+        swap_cost=SwapCostConfig(
+            swap_cost_some_per_mb=0.0,
+            compress_ms_per_mb=0.0,
+            scope=SCOPE_ALL,
+        ),
+        swap_total_kb=0,
+        swap_in=SwapInConfig(
+            page_kb=4,
+            fault_kb_per_step=0,
+            decompress_ms_per_mb=5.12,
+            cost_some_per_mb=0.0,
+        ),
+        swap_in_heat=SwapInHeatConfig(decay=0.5, fault_rate=0.5),
+    )
+
+
+def _heat_process() -> SimProcess:
+    return SimProcess(
+        "com.example.cached",
+        100,
+        900,
+        anon_kb=700,
+        file_kb=0,
+        state=CACHED,
+        swapped_kb=600,
+        zram_kb=300,
+    )
+
+
+HEAT_STEPS = [(0, 0, [(100, 600)]), (1_000, 0), (2_000, 0, [(100, 150)])]
+HEAT_EXPECTED_IN_KB = [215, 412, 262, 450]
+HEAT_EXPECTED_PAGES = [55, 103, 66, 113]
+HEAT_EXPECTED_MS = [1.075, 2.06, 1.31, 2.25]
+HEAT_EXPECTED_ZRAM = [193, 94, 169, 75]
+
+
+def bench_cost_benefit_swap_in_heat_axes() -> None:
+    """300 轮 × 走查 AA 4 点：`swap_in_heat_decay × swap_in_heat_fault_rate`（内置换入热度轴 + 访问事件 steps）。"""
+    iterations = 300
+    start = time.perf_counter()
+    report = None
+    front_default = None
+    front_all = None
+    front_cost = None
+    ranked = None
+    ranked_max = None
+    in_kb_total = 0
+    for _ in range(iterations):
+        report = run_cost_benefit_scan(
+            _heat_cfg(),
+            lambda: [_heat_process()],
+            HEAT_STEPS,
+            some_thresholds=(100.0,),
+            swap_cost_some_per_mb=(0.0,),
+            swap_in_heat_decay=(0.5, 1.0),
+            swap_in_heat_fault_rate=(0.25, 0.5),
+            free_kb=1_000,
+        )
+        front_default = report.pareto()
+        front_all = report.pareto(
+            ("swap_in_kb", "swap_in_ms"), maximize=("swap_in_kb",)
+        )
+        front_cost = report.pareto(("swap_in_kb", "swap_in_ms"))
+        ranked = report.score({"swap_in_kb": 1.0, "swap_in_ms": 1.0})
+        ranked_max = report.score(
+            {"swap_in_kb": 1.0, "swap_in_ms": 1.0}, maximize=("swap_in_kb",)
+        )
+        in_kb_total += sum(r.swap_in_kb for r in report.rows)
+    elapsed = (time.perf_counter() - start) * 1000.0
+
+    assert report is not None
+    assert front_default is not None and front_all is not None and front_cost is not None
+    assert ranked is not None and ranked_max is not None
+    assert len(report.rows) == 4
+    assert report.swap_in_heat_decay == (0.5, 1.0)
+    assert report.swap_in_heat_fault_rate == (0.25, 0.5)
+    rows = report.rows
+    assert [(r.swap_in_heat_decay, r.swap_in_heat_fault_rate) for r in rows] == [
+        (0.5, 0.25),
+        (0.5, 0.5),
+        (1.0, 0.25),
+        (1.0, 0.5),
+    ]
+    assert [r.swap_in_kb for r in rows] == HEAT_EXPECTED_IN_KB
+    assert [r.swap_in_pages for r in rows] == HEAT_EXPECTED_PAGES
+    assert [r.swap_in_ms for r in rows] == HEAT_EXPECTED_MS
+    assert [r.swap_in_steps for r in rows] == [2, 2, 2, 2]
+    assert [r.swap_in_heat_peak for r in rows] == [1.0] * 4
+    assert [r.zram_used_kb for r in rows] == HEAT_EXPECTED_ZRAM
+    assert [r.peak_some for r in rows] == [0.0] * 4
+    assert [r.swapped_kb for r in rows] == [0] * 4
+    assert [r.kills for r in rows] == [0] * 4
+    assert all(r.swap_in_page_kb == 4 for r in rows)
+    assert all(r.swap_in_fault_kb_per_step == 0 for r in rows)
+    assert all(r.swap_in_decompress_ms_per_mb == 5.12 for r in rows)
+    assert [r for r in front_default] == [rows[0]]
+    assert front_all == list(rows)
+    assert front_cost == [rows[0]]
+    assert [(r.swap_in_heat_decay, r.swap_in_heat_fault_rate, s) for r, s in ranked] == [
+        (0.5, 0.25, 0.0),
+        (1.0, 0.25, 0.4),
+        (0.5, 0.5, 1.676596),
+        (1.0, 0.5, 2.0),
+    ]
+    assert [(r.swap_in_heat_decay, r.swap_in_heat_fault_rate, s) for r, s in ranked_max] == [
+        (0.5, 0.25, 1.0),
+        (0.5, 0.5, 1.0),
+        (1.0, 0.25, 1.0),
+        (1.0, 0.5, 1.0),
+    ]
+    # 每轮换入合计 1 339 kB
+    assert in_kb_total == 1_339 * iterations
+    detail = (
+        f"{iterations} iterations × walkthrough AA 4 points (decay × fault_rate, "
+        f"4 points × {len(HEAT_STEPS)} access-event steps + 3 pareto + 2 score), "
+        f"avg {elapsed / (iterations * 4):.4f} ms/point; "
+        f"swap_in_kb={[r.swap_in_kb for r in rows]} "
+        f"swap_in_pages={[r.swap_in_pages for r in rows]} "
+        f"swap_in_ms={[r.swap_in_ms for r in rows]} "
+        f"zram_used={[r.zram_used_kb for r in rows]} "
+        f"ranked={[s for _, s in ranked]} ranked_max={[s for _, s in ranked_max]}"
+    )
+    check_budget(
+        "cost_benefit_swap_in_heat_axes",
+        elapsed,
+        COST_BENEFIT_SWAP_IN_HEAT_AXES_BUDGET_MS,
+        detail,
+    )
+
+
 def main() -> int:
     bench_swap_cost_all_rounds()
     bench_cost_benefit_grid()
@@ -562,6 +720,7 @@ def main() -> int:
     bench_cost_benefit_swap_in()
     bench_cost_benefit_queries()
     bench_cost_benefit_swap_in_axes()
+    bench_cost_benefit_swap_in_heat_axes()
     if failures:
         print("BENCH COST_BENEFIT FAILED: " + "; ".join(failures))
         return 1

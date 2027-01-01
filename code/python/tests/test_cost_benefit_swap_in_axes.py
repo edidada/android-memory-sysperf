@@ -123,6 +123,8 @@ def test_cost_benefit_swap_in_axes_validation():
         "swap_in_fault_kb_per_step",
         "swap_in_decompress_ms_per_mb",
         "swap_in_cost_some_per_mb",
+        "swap_in_heat_decay",
+        "swap_in_heat_fault_rate",
     )
     base = _cfg()
     # 4 个换入轴的取值序列不能为空

@@ -1055,10 +1055,31 @@ class MemorySimulator:
         self.history.append(result)
         return result
 
-    def run(self, steps: Iterable[tuple[int, int]]) -> dict:
-        """按 (ts_ms, alloc_kb) 顺序回放一串分配，返回 `summary()` 聚合结果。"""
-        for ts_ms, alloc_kb in steps:
-            self.step(alloc_kb, ts_ms)
+    def run(
+        self,
+        steps: Iterable[
+            tuple[int, int] | tuple[int, int, Iterable[tuple[int, int]]]
+        ],
+    ) -> dict:
+        """按 `steps` 顺序回放一串分配，返回 `summary()` 聚合结果。
+
+        每一步是 `(ts_ms, alloc_kb)` 二元组，或 `(ts_ms, alloc_kb, accesses)` 三元组
+        （knowledge/12 7.18 节：`accesses = [(pid, kb), ...]` 原样透传给 `step(..., accesses=...)`，
+        用于事件驱动换入率；三元组的 `accesses` 可为任意可迭代对象 / 空元组）；
+        其它长度的步骤抛 `ValueError`。
+        """
+        for item in steps:
+            step = tuple(item)
+            if len(step) == 2:
+                ts_ms, alloc_kb = step
+                self.step(alloc_kb, ts_ms)
+            elif len(step) == 3:
+                ts_ms, alloc_kb, accesses = step
+                self.step(alloc_kb, ts_ms, accesses=accesses)
+            else:
+                raise ValueError(
+                    "steps 的每一步必须是 (ts_ms, alloc_kb) 或 (ts_ms, alloc_kb, accesses)"
+                )
         return self.summary()
 
     def summary(self) -> dict:
