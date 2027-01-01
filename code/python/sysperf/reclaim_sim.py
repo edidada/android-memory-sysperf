@@ -67,6 +67,15 @@
   叠加 some 增量 `swap_in_cost_some`（叠加时点在 `psi.observe` 与换出代价之后、策略 `decide` 之前，
   因此不改本步反压判定、但会进入本步的 `psi_level` 与策略输入）。换入让空闲下降，可能本步就再次触发
   回收把同一批页换出去（换入-换出抖动）。
+- 可选按访问热度的换入率（`SimConfig.swap_in_heat` 不为 None 时启用，见 knowledge/12 第 7.17 节）：
+  把 7.13 的「固定预算 + adj 序」换成**事件驱动**的每进程换入率——`step(..., accesses=[(pid, kb), ...])`
+  给出本步被访问的已换出页 kB（同一 pid 多条累加，负值报错），每步 alloc 之后、换入之前为每个存活进程
+  推进热度 `heat = min(1.0, round(decay × prev_heat + min(1.0, accessed_kb / swapped_kb), 6))`
+  （无访问只衰减，首次全量访问一步满热），再对每个有访问的 cached/frozen 进程按
+  `min(orig_backed, accessed_kb, floor(orig_backed × fault_rate × heat))` 换入（`orig_backed` 与账本回退
+  同 `_swap_in`）；热度模式下 `SwapInConfig.fault_kb_per_step` 被忽略，`swap_in` 仍必须设置（页大小、
+  解压耗时与 some 代价系数来自 `SwapInConfig`）；`heat_by_pid` / `heat_peak` 记录每进程热度与峰值（kill 清掉被杀进程），
+  `summary()` 另出 `swap_in_heat_mode / swap_in_heat_peak`。
 
 模型假设（与现实的差距见 knowledge/12 第 8 节）：
 - 只模拟"内存分配导致空闲下降"这一条主线，不模拟释放、kswapd 异步延迟；zram 换入已由 `SimConfig.swap_in`
@@ -131,6 +140,11 @@ from .swapin import (
     SwapInConfig,
     SwapInModel,
     validate_swap_in_config,
+)
+from .swapin_heat import (
+    SwapInHeatConfig,
+    SwapInHeatModel,
+    validate_swap_in_heat_config,
 )
 from .watermark import DIRECT_RECLAIM, KSWAPD, OK, reclaim_action
 
@@ -202,6 +216,13 @@ class SimConfig:
       记 `swap_in_ms`、页数记 `swap_in_pages`（pswpin 口径）、`cost_some_per_mb > 0` 时经 `add_some` 叠加
       some 增量 `swap_in_cost_some`（**要求同时启用 `psi`**，否则构造时报 ValueError）。None（默认）=
       不换入、与旧版完全一致。
+    - swap_in_heat：`swapin_heat.SwapInHeatConfig`（`decay` / `fault_rate`）；设置后启用**按访问热度的
+      事件驱动换入率**（见 knowledge/12 第 7.17 节，要求同时设置 `swap_in`，否则构造时报 ValueError）：
+      每步 `step(..., accesses=[(pid, kb), ...])` 给出被访问的已换出页 kB，先按
+      `heat = min(1.0, decay × prev_heat + min(1.0, accessed_kb / swapped_kb))` 推进各进程热度（无访问只衰减），
+      再对每个有访问的 cached/frozen 进程换入 `min(orig_backed, accessed_kb, floor(orig_backed × fault_rate × heat))`
+      kB；热度模式下 `swap_in.fault_kb_per_step` 被忽略（事件驱动换入率替代全局固定预算）。
+      None（默认）= 不走热度模式，行为与旧版完全一致。
     """
 
     mem_total_kb: int = 8 * 1024 * 1024
@@ -223,6 +244,7 @@ class SimConfig:
     lmkd_thrashing_source: str = "pgscan"
     swap_cost: SwapCostConfig | None = None
     swap_in: SwapInConfig | None = None
+    swap_in_heat: SwapInHeatConfig | None = None
 
 
 @dataclass
@@ -343,6 +365,12 @@ def _validate_config(config: SimConfig) -> None:
             raise ValueError(
                 "swap_in.cost_some_per_mb > 0 需要同时启用 psi（换入代价的 some 增量经 PsiDynamics.add_some 叠加）"
             )
+    if config.swap_in_heat is not None:
+        if config.swap_in is None:
+            raise ValueError(
+                "swap_in_heat 需要同时设置 SimConfig.swap_in（页大小、解压耗时与代价系数来自 SwapInConfig）"
+            )
+        validate_swap_in_heat_config(config.swap_in_heat)
 
 
 class MemorySimulator:
@@ -388,6 +416,14 @@ class MemorySimulator:
         self.swap_in: SwapInModel | None = (
             SwapInModel(self.config.swap_in) if self.config.swap_in is not None else None
         )
+        # 按访问热度的换入率模型（7.17）：事件驱动，每进程热度存 heat_by_pid、峰值存 heat_peak
+        self.swap_in_heat: SwapInHeatModel | None = (
+            SwapInHeatModel(self.config.swap_in_heat)
+            if self.config.swap_in_heat is not None
+            else None
+        )
+        self.heat_by_pid: dict[int, float] = {}
+        self.heat_peak = 0.0
         self.workingset_refault_pages = 0
         self.swap_in_pages = 0
         self.processes: list[SimProcess] = list(processes)
@@ -528,6 +564,8 @@ class MemorySimulator:
         victim.file_kb = 0
         victim.evicted_kb = 0
         victim.killed = True
+        # 被杀进程的热度一并清掉（7.17：heat_by_pid 只保留存活进程）
+        self.heat_by_pid.pop(victim.pid, None)
         self.last_kill_ts_ms = ts_ms
         self.kill_count += 1
         return freed
@@ -571,6 +609,24 @@ class MemorySimulator:
         total_file_kb = sum(p.file_kb for p in self.processes if not p.killed)
         return kb_to_pages(total_file_kb, page_kb)
 
+    def _apply_swap_in(self, p: SimProcess, x: int) -> int:
+        """把一个进程的 `x` kB 原始匿名页从 zram 换回（账本回退），返回释放的压缩块 kB `c`。
+
+        取完该进程仍在 zram 的页（`x >= orig_backed`）时 `c = zram_kb`（零头一起释放），否则
+        `c = min(zram_kb, int(x / ratio))`（与 `_swap_out` 的 `int(x / ratio)` 截断对称）。
+        """
+        ratio = self.config.compress_ratio
+        orig_backed = min(p.swapped_kb, math.ceil(p.zram_kb * ratio))
+        if x >= orig_backed:
+            c = p.zram_kb
+        else:
+            c = min(p.zram_kb, int(x / ratio))
+        p.swapped_kb -= x
+        p.zram_kb -= c
+        p.anon_kb += x
+        self.zram_used_kb -= c
+        return c
+
     def _swap_in(self, limit_kb: int) -> int:
         """把最多 limit_kb 原始匿名页从 zram 换入回 cached/frozen 进程（swap-in fault），返回换入 kB。
 
@@ -601,17 +657,75 @@ class MemorySimulator:
             if orig_backed <= 0:
                 continue
             x = min(remaining, orig_backed)
-            if x >= orig_backed:
-                c = p.zram_kb
-            else:
-                c = min(p.zram_kb, int(x / ratio))
-            p.swapped_kb -= x
-            p.zram_kb -= c
-            p.anon_kb += x
-            self.zram_used_kb -= c
+            c = self._apply_swap_in(p, x)
             total_orig += x
             total_comp += c
             remaining -= x
+        if total_orig > 0:
+            self.free_kb = max(0, self.free_kb - (total_orig - total_comp))
+        return total_orig
+
+    def _collect_accesses(self, accesses: Iterable[tuple[int, int]]) -> dict[int, int]:
+        """把本步访问事件 `[(pid, kb), ...]` 合并成 `{pid: kb}`：同一 pid 多条累加，`kb <= 0` 忽略，负值报错。"""
+        events: dict[int, int] = {}
+        for pid, kb in accesses:
+            if kb < 0:
+                raise ValueError("accesses 的访问量不能为负")
+            if kb > 0:
+                events[pid] = events.get(pid, 0) + kb
+        return events
+
+    def _swap_in_by_heat(self, events: dict[int, int]) -> int:
+        """按访问热度的事件驱动换入（7.17）：先推进各存活进程热度，再对每个有访问的进程按换入率换回。
+
+        - 热度更新对全部存活进程执行（无访问 / 非 cached·frozen / 无已换出页 → 密度 0，只按 decay 衰减）；
+          事件里的未知 pid、被杀进程不参与（不会建热度、不会换入）；
+        - 换入候选为 `zram_kb > 0` 且有访问事件的 cached/frozen 存活进程（按 `(-adj, pid)` 遍历保证确定性）；
+        - 每进程 `x = fault_kb(heat, accessed_kb, orig_backed)`，账本回退复用 `_apply_swap_in`；
+        - 空闲净减 `Σ(x − c)`，触底钳制为 0；返回本步换入原始匿名页 kB 合计。
+        """
+        model = self.swap_in_heat
+        if model is None:
+            return 0
+        ratio = self.config.compress_ratio
+        # 1) 热度推进（对全部存活进程：没有访问就只衰减）
+        for p in self.processes:
+            if p.killed:
+                continue
+            if p.state in RECLAIMABLE_STATES:
+                accessed = events.get(p.pid, 0)
+                swapped = p.swapped_kb
+            else:
+                accessed = 0
+                swapped = 0
+            heat = model.next_heat(self.heat_by_pid.get(p.pid, 0.0), accessed, swapped)
+            self.heat_by_pid[p.pid] = heat
+            if heat > self.heat_peak:
+                self.heat_peak = heat
+        # 2) 按热度换入（只换有访问事件的 cached/frozen 进程）
+        candidates = [
+            p
+            for p in self.processes
+            if not p.killed
+            and p.state in RECLAIMABLE_STATES
+            and p.zram_kb > 0
+            and events.get(p.pid, 0) > 0
+        ]
+        candidates.sort(key=lambda p: (-p.oom_score_adj, p.pid))
+        total_orig = 0
+        total_comp = 0
+        for p in candidates:
+            orig_backed = min(p.swapped_kb, math.ceil(p.zram_kb * ratio))
+            if orig_backed <= 0:
+                continue
+            x = model.fault_kb(
+                self.heat_by_pid.get(p.pid, 0.0), events.get(p.pid, 0), orig_backed
+            )
+            if x <= 0:
+                continue
+            c = self._apply_swap_in(p, x)
+            total_orig += x
+            total_comp += c
         if total_orig > 0:
             self.free_kb = max(0, self.free_kb - (total_orig - total_comp))
         return total_orig
@@ -655,10 +769,26 @@ class MemorySimulator:
         return None
 
     # ---------- 主流程 ----------
-    def step(self, alloc_kb: int, ts_ms: int) -> StepResult:
-        """分配 alloc_kb 内存并推进一次回收；返回本次结果并记入 history。"""
+    def step(
+        self,
+        alloc_kb: int,
+        ts_ms: int,
+        *,
+        accesses: Iterable[tuple[int, int]] = (),
+    ) -> StepResult:
+        """分配 alloc_kb 内存并推进一次回收；返回本次结果并记入 history。
+
+        `accesses` 是 7.17 的事件驱动换入输入：本步被访问的已换出页 `[(pid, kb), ...]`（同一 pid 累加），
+        只在 `SimConfig.swap_in_heat` 模式下有效；非空事件但未开热度模式、或 kb 为负时在任何状态变更前
+        抛 ValueError。
+        """
         if alloc_kb < 0:
             raise ValueError("alloc_kb 不能为负")
+        events = self._collect_accesses(accesses)
+        if events and self.swap_in_heat is None:
+            raise ValueError(
+                "accesses 事件需要同时设置 SimConfig.swap_in_heat（事件驱动换入率）"
+            )
         cfg = self.config
         # 空闲不会为负：触底为 0 表示继续分配只能靠"回收出内存"来满足（真实系统此时是持续
         # direct reclaim / 触发内核 OOM，模型用 blocked_reason 标记）
@@ -672,11 +802,15 @@ class MemorySimulator:
                 page_kb = cfg.refault.page_kb
                 self.workingset_refault_pages += kb_to_pages(refault_kb, page_kb)
 
-        # zram swap-in 缺页（knowledge/12 7.13）：被换出的 cached/frozen 匿名页再次被访问 → 从 zram 解压换入
-        # 回物理内存（压缩块释放、空闲净减 x − c），空闲下降会直接进入本步的水位判定（可能立刻再换出）
+        # zram swap-in 缺页（knowledge/12 7.13 / 7.17）：被换出的 cached/frozen 匿名页再次被访问 → 从 zram
+        # 解压换入回物理内存（压缩块释放、空闲净减 x − c），空闲下降会直接进入本步的水位判定（可能立刻再换出）。
+        # 开了 swap_in_heat 时走事件驱动换入率（events 已合并）；否则走旧的固定预算 fault_kb_per_step。
         swap_in_kb = 0
-        if cfg.swap_in is not None and cfg.swap_in.fault_kb_per_step > 0:
-            swap_in_kb = self._swap_in(cfg.swap_in.fault_kb_per_step)
+        if cfg.swap_in is not None:
+            if self.swap_in_heat is not None:
+                swap_in_kb = self._swap_in_by_heat(events)
+            elif cfg.swap_in.fault_kb_per_step > 0:
+                swap_in_kb = self._swap_in(cfg.swap_in.fault_kb_per_step)
             if swap_in_kb > 0:
                 self.swap_in_pages += kb_to_pages(swap_in_kb, cfg.swap_in.page_kb)
 
@@ -995,4 +1129,6 @@ class MemorySimulator:
             "swap_in_ms": round(sum(r.swap_in_ms for r in results), 3),
             "swap_in_cost_some": round(sum(r.swap_in_cost_some for r in results), 3),
             "swap_in_steps": sum(1 for r in results if r.swap_in_kb > 0),
+            "swap_in_heat_mode": self.swap_in_heat is not None,
+            "swap_in_heat_peak": round(self.heat_peak, 6),
         }

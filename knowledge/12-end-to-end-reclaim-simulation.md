@@ -10,7 +10,8 @@
 > `code/python/sysperf/swap_cost.py`（换出代价模型 `SwapCostConfig` / `SwapCostModel`，第 7.10 节）、
 > `code/python/sysperf/lmkd_whatif.py`（参数联合 what-if 扫描 `run_grid` / `WhatIfResult`：`lmkd.*` / `backpressure.*` / `swap_cost.*` / `sim.*` 轴 + `pivot` / `pivot3` / `pivot_n` / `pareto` / `score`，第 7.8、7.11、7.15 节）、
 > `code/python/sysperf/whatif_query.py`（整机 `lmkd_whatif` / `memcg_whatif` 与两个代价-收益报告 `memcg_cost_benefit` / `cost_benefit` 共用的查询层公共实现：`find_point / values / best_point / marginal / pivot / pivot3 / pivot_n / pareto / score / rows`，第 7.15 节及补记）、
-> `code/python/sysperf/cost_benefit.py`（代价-收益联合扫描预设 `run_cost_benefit_scan` / `CostBenefitRow` / `pareto(maximize)` / `score`，含 `swap_in.*` 可选轴，第 7.10、7.15、7.16 节）。
+> `code/python/sysperf/cost_benefit.py`（代价-收益联合扫描预设 `run_cost_benefit_scan` / `CostBenefitRow` / `pareto(maximize)` / `score`，含 `swap_in.*` 可选轴，第 7.10、7.15、7.16 节）、
+> `code/python/sysperf/swapin_heat.py`（按访问热度的换入率 `SwapInHeatConfig` / `SwapInHeatModel` / `access_density` / `validate_swap_in_heat_config`，第 7.17 节）。
 > 微基准：`code/python/benchmarks/bench_sim.py`（含策略模式回放 `sim_lmkd_strategy_cycle`）、
 > `code/python/benchmarks/bench_psi.py`（`psi_observe / psi_sim_rounds /
 > psi_direct_full_rounds / psi_backpressure_rounds / psi_backpressure_cost_helpers /
@@ -20,7 +21,8 @@
 > `code/python/benchmarks/bench_whatif_query.py`（`whatif_query_pivot_n / whatif_query_pareto_score /
 > whatif_query_shared_results`）、
 > `code/python/benchmarks/bench_cost_benefit.py`（`swap_cost_all_rounds / cost_benefit_grid / cost_benefit_zram_grid /
-> cost_benefit_swap_in / cost_benefit_queries / cost_benefit_swap_in_axes`），
+> cost_benefit_swap_in / cost_benefit_queries / cost_benefit_swap_in_axes`）、
+> `code/python/benchmarks/bench_swapin_heat.py`（`swap_in_heat_model / swap_in_heat_sim`，第 7.17 节），
 > GitHub Actions 运行，输出性能数据）。
 
 ## 1. 为什么单点模型不够，要做端到端仿真
@@ -1479,12 +1481,120 @@ direct_reclaim_steps=1`（第 1 步 direct 换出 500、zram 250；第 2/3 步�
   `SimConfig` 校验已要求这两者启用 `psi`），该组合由 `lmkd_whatif.run_grid` 的 `test_swap_in_axes.py` 覆盖；
 - `page_kb` 轴只改 pswpin 页数口径，不改账本 / 峰值 / 耗时；`fault=0` 时 `cost_some` / `decompress` / `page_kb`
   都是无效因子（同 7.14 走查 K）；
-- 换入缺页率仍是固定预算（`fault_kb_per_step`）而非访问概率 / 工作集模型；每个点的初始 zram 为空，只能靠步序列
-  积累换出页；非线性压缩 / 解压耗时、按压缩代价选换出对象、zram 写回、per-cgroup PSI 与 `memcg.py` 整机联动均未建模；
+- 换入缺页率仍是固定预算（`fault_kb_per_step`）而非访问概率 / 工作集模型（按访问热度的换入率已在 7.17 节补上：
+  `SimConfig.swap_in_heat` + `step(..., accesses=[(pid, kb)])` 的事件驱动换入，固定预算模式保留为默认路径）；
+  每个点的初始 zram 为空，只能靠步序列积累换出页；非线性压缩 / 解压耗时、按压缩代价选换出对象、zram 写回、per-cgroup PSI 与 `memcg.py` 整机联动均未建模；
 - 最多 9 个轴，网格规模按笛卡尔积增长，`max_points=256` 上限意味着不能全量扫大序列。
 
 **与真实内核的差距（针对本节）**：本节只是把 7.13 / 7.14 的线性换入模型接进整机代价-收益预设，不新增内核行为；
 所有数值仍是教学模型的确定性回放结果，不是真机标定。
+
+### 7.17 按访问热度的换入率：事件驱动换入（`SimConfig.swap_in_heat` / `swapin_heat.py`）
+
+7.13 节的换入缺页是「每步固定预算 `fault_kb_per_step` + 候选按 `(-oom_score_adj, pid)` 取」：它回答的是
+「每步**最多换回多少**」，不是「**谁**会被换回」。真实内核里 swap-in fault 是**访问事件驱动**的：进程访问了
+已换出到 zram 的匿名页 → 缺页 → 从 zram 解压换回；被频繁访问的进程（热）换入率高，长期不访问的进程（冷）
+几乎不换入，而且同一步里多个进程的换入量取决于各自的访问热度而不是 adj 排序。本节把「访问热度 → 换入率」
+抽成独立模块 `swapin_heat.py`，并通过 `SimConfig.swap_in_heat` + `step(..., accesses=...)` 接进整机回放：
+
+| 对象 | 口径 |
+| --- | --- |
+| `SwapInHeatConfig`（`swapin_heat.py`） | `decay=0.5`（每步热度保留系数，`0 < decay <= 1`）、`fault_rate=0.5`（满热进程每步最多换回其 zram 原始匿名页的比例，`0 < fault_rate <= 1`）；`validate_swap_in_heat_config` 用 `not (x > 0.0 and x <= 1.0)` 同时拦住 0、负数、>1 与 NaN，报 `decay 必须在 (0, 1] 内` / `fault_rate 必须在 (0, 1] 内` |
+| `access_density(accessed_kb, swapped_kb)` | 本步访问密度 `min(1.0, accessed_kb / swapped_kb)`：`accessed_kb <= 0` 或 `swapped_kb <= 0` 时 0.0；访问量超过已换出页按 1.0 封顶 |
+| `SwapInHeatModel.next_heat(prev, accessed, swapped)` | 漏桶式热度 `heat = min(1.0, round(decay × prev_heat + density, 6))`：无访问只按 `decay` 衰减（`heat = decay × prev`），首次全量访问（density = 1.0）一步满热；`prev < 0` 按 0 处理 |
+| `SwapInHeatModel.rate(heat)` | 本步换入率 `fault_rate × heat`（`heat` 钳制到 `[0, 1]`，round 6） |
+| `SwapInHeatModel.fault_kb(heat, accessed_kb, orig_backed_kb)` | `min(orig_backed_kb, accessed_kb, floor(orig_backed_kb × fault_rate × heat + 1e-9))`——**三个上限取最小**：「zram 里还在的页」是供给上限、「本步访问了多少」是事件需求上限、「`fault_rate × heat`」是换入率上限；任一输入 `<= 0` 返回 0；`+1e-9` 只抵消浮点乘法误差，不是四舍五入 |
+| `SimConfig.swap_in_heat` | `SwapInHeatConfig` 或 `None`（默认，不走热度模式、与旧版逐字段一致）；**要求同时设置 `SimConfig.swap_in`**（页大小、解压耗时与 some 代价系数仍来自 `SwapInConfig`），否则构造 `MemorySimulator` 报 `ValueError("swap_in_heat 需要同时设置 SimConfig.swap_in（页大小、解压耗时与代价系数来自 SwapInConfig）")`；heat 字段非法在构造时直接报 `decay` / `fault_rate` |
+| `MemorySimulator.step(alloc_kb, ts_ms, *, accesses=())` | `accesses: Iterable[tuple[int, int]]` = 本步**被访问的已换出页** `(pid, kb)`：`_collect_accesses` 先合并成 `{pid: kb}`（同一 pid 多条累加、`kb == 0` 忽略、`kb < 0` 在 alloc / 热度推进**之前**报 `ValueError("accesses 的访问量不能为负")`）；非空事件但 `swap_in_heat is None` 同样在状态变更前报 `ValueError("accesses 事件需要同时设置 SimConfig.swap_in_heat（事件驱动换入率）")`；空 `accesses` 与非空但全被归一为空（`kb=0`）都不报错 |
+| 热度推进位置与范围 | 每步 alloc（与 refault）之后、换入之前，对**全部存活进程**各推进一次热度：`cached / frozen` 用 `events.get(pid, 0)` 与 `swapped_kb` 算密度，`active` 进程访问量按 0、已换出页按 0（只衰减）；事件里的未知 pid 不建热度；被杀进程在 `_kill` 里从 `heat_by_pid` 清除 |
+| 换入执行 | 候选：`zram_kb > 0` 且有**正访问事件**的 cached/frozen 存活进程（按 `(-adj, pid)` 遍历保证确定性）；每进程 `orig_backed = min(swapped_kb, ceil(zram_kb × ratio))`、`x = fault_kb(heat, accessed_kb, orig_backed)`，账本回退复用 `_apply_swap_in`（取完 `c = zram_kb`，否则 `c = min(zram_kb, int(x / ratio))`；`anon_kb += x`、`swapped_kb -= x`、`zram_kb -= c`、`zram_used_kb -= c`）；空闲净减 `Σ(x − c)`、触底钳制为 0；`swap_in_pages` / `swap_in_ms` / `swap_in_cost_some` 与 7.13 完全同口径（换来多少 kB 就记多少页 / 解压 ms / some 增量） |
+| 固定预算被忽略 | 热度模式下 `SwapInConfig.fault_kb_per_step` **不生效**（事件驱动换入率替代全局固定预算）：`fault_kb_per_step=200` + 无访问事件 → 一步也不换入；有全量访问事件时按 `fault_rate × heat` 换入（默认 300 kB），不被 200 截断。不设 `swap_in_heat` 时仍是 7.13 的固定预算路径 |
+| 新增状态 / summary 键 | `MemorySimulator.heat_by_pid: dict[int, float]`（每进程当前热度）、`heat_peak`（历史最大热度）；`summary()` 追加 `swap_in_heat_mode`（bool）与 `swap_in_heat_peak`（round 6），未开热度模式恒 `False / 0.0` |
+
+**走查 M：单进程 4 步——半量访问 → 满热 → 无访问衰减 → 小访问被需求封顶（`tests/test_swapin_heat.py`）**
+
+底配置：`mem_total_kb=20_000`、`low=500`、`min=300`、`zram_limit_kb=2_000`、`compress_ratio=2.0`、
+`kill_timeout_ms=1_000`、`reclaim_adj_threshold=900`、`psi=None`；`swap_in=SwapInConfig(page_kb=4,
+fault_kb_per_step=0, decompress_ms_per_mb=5.12, cost_some_per_mb=0.0)`；`swap_in_heat=SwapInHeatConfig(decay=0.5,
+fault_rate=0.5)`；进程 `com.example.cached`（pid 100、adj 900、`anon 700 / swapped 600 / zram 300` 预置）、
+`free_kb=1_000`（初始 `zram_used=300`、`zram_peak=300`）：
+
+| 步 | 访问事件 | 密度 → 热度 | `orig_backed` / 换入率上限 / 需求 | 换入 `x`（`c`） | free / zram_used | `swap_in_pages` / `swap_in_ms` |
+| --- | --- | --- | --- | --- | --- | --- |
+| 第 1 步 ts=0 alloc 0 | `(100, 300)` | 300/600 = 0.5 → heat **0.5** | 600 / `floor(600×0.5×0.5)` = 150 / 300 | **150**（75） | 925 / 225 | 38（`ceil(150/4)`） / 0.75 |
+| 第 2 步 ts=1000 alloc 0 | `(100, 450)` | 450/450 = 1.0 → `0.25 + 1.0` → heat **1.0** | 450 / `floor(450×0.5×1.0)` = 225 / 450 | **225**（112） | 812 / 113 | 95（+57） / 1.125 |
+| 第 3 步 ts=2000 alloc 0 | 无 | 只衰减 → heat **0.5** | 无事件 → 不换入 | 0 | 812 / 113 | 95 / 0.0 |
+| 第 4 步 ts=3000 alloc 0 | `(100, 50)` | 50/225 = 0.222222 → `0.25 + 0.222222` → heat **0.472222** | 225 / `floor(225×0.5×0.472222)` = 53 / **50** | **50**（25，被需求封顶） | 787 / 88 | 108（+13） / 0.25 |
+
+汇总：`ok_steps=4`、`swapped_kb=0`（全程未换出）、`swap_in_kb=425`（150 + 225 + 0 + 50）、`swap_in_pages=108`、
+`swap_in_ms=2.125`、`swap_in_steps=3`、`swap_in_heat_mode=True`、`swap_in_heat_peak=1.0`、`zram_used_kb=88`、
+`zram_peak_kb=300`、`min_free_kb=787`、`kills=0`；进程账本守恒：`anon 1 125 + swapped 175 = 1 300`（原始匿名
+700 + 600）。注意第 2 步 `c = int(225 / 2) = 112`（`x < orig_backed` 走截断分支，零头 1 kB 留在 `zram_kb = 113`），
+到第 4 步才随 `int(50 / 2) = 25` 继续释放。
+
+**多进程按访问事件分账（不再是 adj 固定预算）**
+
+`hot`（pid 102、adj 950、`anon 800 / swapped 400 / zram 200`）与 `cold`（pid 101、adj 900、`anon 900 /
+swapped 200 / zram 100`），`free_kb=2_000`、同款 heat 配置：
+- 第 1 步 `accesses=[(101, 200), (102, 400)]`：两者密度都 1.0 → heat 都 1.0 → 各换回一半：`hot` 200（c 100）、
+  `cold` 100（c 50），`swap_in_kb=300 / pages=75 / ms=1.5 / free=1 850 / zram_used=150`——同样 300 kB 预算，
+  固定预算模式会按 adj 全给 `hot`（`hot` 换入 300），热度模式按访问事件分账；
+- 第 2 步只有 `cold` 被访问 `(101, 200)`（200 ≥ 已换出 100 → 密度 1.0 → heat 维持 1.0）→ `cold` 换回 50（c 25）；
+  `hot` 无访问 → heat 衰减到 0.5、不换入；`free=1 825 / zram_used=125`；
+- 第 3 步无访问：heat `1.0 → 0.5`、`0.5 → 0.25`，不换入；
+- 第 4 步 `hot` 访问 `(102, 100)`（100/200 = 0.5 → `0.5×0.25 + 0.5` → heat 0.625）：换入率上限
+  `floor(200×0.5×0.625) = 62` 小于访问 100 → 换入 **62**（c 31），`swap_in_ms=0.31`、`free=1 794`、`zram_used=94`。
+汇总：`swap_in_kb=412`、`swap_in_pages=104`、`swap_in_ms=2.06`、`swap_in_steps=3`、`swap_in_heat_peak=1.0`、`kills=0`。
+
+**走查 N：PSI 下的换入-换出抖动与 some 反馈（`psi` 走查 J 系数、`cost_some_per_mb=2.56`）**
+
+进程 `com.example.cached`（pid 100、adj 900、anon 1 200、file 0、初始无 zram），`free_kb=600`，
+`swap_in_heat=SwapInHeatConfig(0.5, 0.5)`：
+
+| 步 | 入口 free | 动作 | 热度 → 换入（c） | 当步再换出 | free / zram | some |
+| --- | --- | --- | --- | --- | --- | --- |
+| 第 1 步 ts=0 alloc 350 | 600 → 250 | direct | 无事件，heat 0.0 → 0 | 换出 500（cost 250） | 500 / 250 | observe direct **15.0** |
+| 第 2 步 ts=1000 alloc 0，访问 100 | 500 | kswapd | 100/500 = 0.2 → heat 0.2 → 换入 **50**（25）→ free 475 | 换出 50（cost 25） | 500 / 250 | observe 23.0 → +0.125 → **23.125** |
+| 第 3 步 ts=2000 alloc 0，访问 450 | 500 | kswapd | 450/500 = 0.9 → `0.1 + 0.9` → heat 1.0 → 换入 **250**（125）→ free 375 | 换出 250（cost 125） | 500 / 250 | observe 31.125 → +0.625 → **31.75** |
+
+汇总：`kswapd_steps=2 / direct_reclaim_steps=1`、`swapped_kb=800`（500 + 50 + 250，同批页被换出两次）、
+`swap_in_kb=300`、`swap_in_pages=76`（`ceil(50/4)=13` + `ceil(250/4)=63`）、`swap_in_ms=1.5`（0.25 + 1.25）、
+`swap_in_cost_some=0.75`（0.125 + 0.625）、`swap_in_steps=2`、`psi_peak_some_avg10=31.75`、`psi_level=medium`、
+`kills=0`、`min_free_kb=500`、`zram_used_kb=250`、`swap_in_heat_peak=1.0`；进程账本守恒：
+`anon 700 + swapped 500 = 1 200`。对比 7.13 走查 J（固定 200 预算每步都换 200、some 23.5 → 32.0）：热度模式第 2 步
+只换 50（访问少），第 3 步访问变多、热度升到 1.0 才换 250——**换入量随访问热度变化，抖动强度也跟着变**。
+
+**事件边界与反馈**
+
+- 同一 pid 多条事件累加：`[(100, 150), (100, 150), (100, 0)]` 等价 `(100, 300)`（密度 0.5 → heat 0.5 → 换入 150）；
+  `accesses` 可以是生成器（`step` 一开始就消费成 dict）；
+- 未知 pid 的事件忽略（不建热度、不换入），已有进程热度照常衰减；`active` 进程不参与换入、访问事件也不让热度上升
+  （密度按 0）；`cached` 进程 `swapped_kb > 0` 但 `zram_kb == 0`（没有压缩块可换回）时热度照常记录但不换入；
+- 换入解压 some 代价成环：走查 M 进程 + `cost_some_per_mb=1024.0`、PSI 增量全 0 → 换入 300（c 150）→ free 850 ≥ low
+  → `observe(OK)` 仍 0.0 → `add_some(300×1024/1024 = 300)` 被 `some_max=100` 封顶 → CRITICAL → 旧路径 `psi_critical`
+  杀进程（`freed_kb=1 150`、`free=2 000`、`zram_used=0`），`relieve` 后 some 40.0、峰值 100.0，被杀进程从
+  `heat_by_pid` 清除；
+- 向后兼容：不设 `swap_in_heat` 时 `step(alloc, ts, accesses=())` 与旧调用 `step(alloc, ts)` 的 `StepResult` /
+  `summary()` 逐字段一致；固定预算路径 4 步（走查 J 加一步）`swap_in_kb=600 / swap_in_steps=3`、some 40.5、`kills=0`。
+
+**性能基准（`benchmarks/bench_swapin_heat.py`，预算 2 000 / 2 500 ms）**：
+
+- `swap_in_heat_model`：2 000 轮 × 64 进程 × (`next_heat(0.5, 100, 400)` + `fault_kb(heat, (i+1)×10, 400)`）
+  ——热度恒 0.5、换入率上限 100：i = 0..8（访问 10..90）被需求封顶和 450、i = 9..63 共 55 个被换入率封顶到 100
+  （5 500）→ 每轮 `5 950`；
+- `swap_in_heat_sim`：200 轮 × 走查 M 4 步真实 `MemorySimulator` 回放，逐轮断言换入 `[150, 225, 0, 50]`、
+  `zram_used [225, 113, 113, 88]`、`free [925, 812, 812, 787]`，累计断言 `swap_in_total == 425 × 200`；
+  实测耗时见当轮 `tests-reports/` 报告。
+
+**边界与教学简化（本节）**：
+- 热度是单标量漏桶（`decay` + 密度），不是内核的活跃 / 非活跃 LRU、workingset 或 `refault` 影子项；不建模
+  fault-around（一次缺页预读相邻页）、swap readahead、zram partial read 与 swap slot 映射；
+- 换入需求上限就是「本步访问了多少 kB」，默认访问的页全部落在已换出页里；没有 per-page 访问分布，也没有
+  access 频率以外的进程前台 / 可见性权重（`fault_rate` 对所有进程相同）；
+- 热度模式与固定预算互斥：开了 `swap_in_heat` 就忽略 `fault_kb_per_step`，不能「先按预算再按热度」叠加；
+- 热度 / 换入轴还没有接进 `lmkd_whatif` what-if 轴（`SwapInHeatConfig` 只有 2 个字段，本轮没加 `swap_in_heat.*` 轴），
+  也没进 `cost_benefit` 代价-收益预设；`memcg.py` 的组内换入仍是 7.13 同款固定预算（knowledge/04 4.6）；
+- 所有数值仍是教学模型确定性回放，不是真机标定。
 
 ## 8. 与真实内核 / LMKD 的差距
 
@@ -1499,7 +1609,9 @@ direct_reclaim_steps=1`（第 1 步 direct 换出 500、zram 250；第 2/3 步�
    `swapin.py`：账本回退、解压耗时 `swap_in_ms`、pswpin 页数、some 反馈成环）建模，并在第 7.14 节接入 what-if 轴
    （`swap_in.*` 4 字段）与代价-收益行（`CostBenefitRow.swap_in_*` 5 字段）、第 7.16 节内置进整机
    `run_cost_benefit_scan` 的 4 个可选轴（`swap_in_page_kb / swap_in_fault_kb_per_step /
-   swap_in_decompress_ms_per_mb / swap_in_cost_some_per_mb`），zram 写回仍不计；
+   swap_in_decompress_ms_per_mb / swap_in_cost_some_per_mb`）、第 7.17 节进一步把固定预算换成按访问热度的
+   事件驱动换入率（`SimConfig.swap_in_heat` + `step(..., accesses=[(pid, kb)])`，漏桶热度 `decay` + 访问密度，
+   每进程换入 `min(orig_backed, accessed_kb, floor(orig_backed × fault_rate × heat))`），zram 写回仍不计；
    per-cgroup（每个 App 的 `memory.high` / `memory.max` / `memory.pressure`）已由独立模块 `memcg.py` 建模
    （knowledge/04 第 4.2 节：组内回收 + 组内 OOM + 按组 PSI，走查 M / N），但尚未与整机 `reclaim_sim` 联动；
    文件页被回收后的**工作集回读**（`workingset_refault`）已由第 7.6 节（`SimConfig.refault` + `refault.py`）建模，
@@ -1526,7 +1638,7 @@ direct_reclaim_steps=1`（第 1 步 direct 换出 500、zram 250；第 2/3 步�
    默认 0.0）建模，且第 7.10 节通过 `SimConfig.swap_cost`（`SwapCostConfig`，`scope="all"` / `"backpressure"`）把代价推广到全部换出，
    并给出 `some_threshold × swap_cost_some_per_mb` 的代价-收益联合扫描预设（`cost_benefit.run_cost_benefit_scan` + 帕累托前沿），
    但代价仍只是线性近似、`swap_cost.scope` 也只改计费不改回收节奏；
-   `SimConfig` 自身的标量数值字段（`compress_ratio` / `zram_limit_kb` / `low_watermark_kb` 等 11 个）已由第 7.11 节的 `sim.*` 轴纳入联合扫描（`pivot3` 三轴交叉表 + `score` 多指标 min–max 加权评分）；第 7.12 节进一步把 `backpressure.target_margin_kb` / `sim.zram_limit_kb` / `sim.compress_ratio` 三个轴接进代价-收益预设网格（5 轴），`CostBenefitRow` 补 `zram_peak_kb / zram_used_kb` 并新增 `CostBenefitReport.score`；第 7.13 节补上 zram **换入**（`SimConfig.swap_in` / `swapin.py`：换入 200 又把同批页换出 200、解压耗时与 some 反馈把压力推满触发 `psi_critical`），换出-换入反馈成环的数值已可回放，但换入缺页率仍是固定预算（`fault_kb_per_step`）而非按访问概率生成；第 7.14 节把 `swap_in.*` 4 个字段接成 what-if 第六种轴（走查 K：8 点网格 `fault × decompress × cost_some`，fault=0 四点退回旧基线 15.0、fault=200 四点 `swapped_kb=900 / swap_in_kb=400 / swap_in_ms=2.0`、`decompress` 只进耗时不入 some）并为 `CostBenefitRow` 补 `swap_in_kb / swap_in_pages / swap_in_ms / swap_in_cost_some / swap_in_steps`（`COST_METRICS` 追加 `swap_in_ms / swap_in_cost_some`；走查 L：换入 200 把第 2 步从 kswapd 打成 direct，`peak_some` 25.93 → 33.418、`swapped_kb` 1 200 → 1 400、`swap_in_ms=1.0`）；第 7.16 节把 4 个 `swap_in.*` 轴内置进整机 `cost_benefit.run_cost_benefit_scan`（网格 A `fault × cost_some` 4 点：`fault=0` 退回走查 I p3 旧基线 25.93、`fault=200` 为走查 L 33.418、`cost_some=2.56` 抬到 33.918；网格 B `page_kb × decompress`：页数 50 / 13、耗时 0.0 / 1.0；`CostBenefitRow` 另存 4 个轴快照字段、`find` 支持 4 个新可选轴并抽出 `OPTIONAL_AXES` 提示，见 knowledge/12 7.16 节）；第 7.15 节把两个 what-if 结果
+   `SimConfig` 自身的标量数值字段（`compress_ratio` / `zram_limit_kb` / `low_watermark_kb` 等 11 个）已由第 7.11 节的 `sim.*` 轴纳入联合扫描（`pivot3` 三轴交叉表 + `score` 多指标 min–max 加权评分）；第 7.12 节进一步把 `backpressure.target_margin_kb` / `sim.zram_limit_kb` / `sim.compress_ratio` 三个轴接进代价-收益预设网格（5 轴），`CostBenefitRow` 补 `zram_peak_kb / zram_used_kb` 并新增 `CostBenefitReport.score`；第 7.13 节补上 zram **换入**（`SimConfig.swap_in` / `swapin.py`：换入 200 又把同批页换出 200、解压耗时与 some 反馈把压力推满触发 `psi_critical`），换出-换入反馈成环的数值已可回放，但换入缺页率仍是固定预算（`fault_kb_per_step`）而非按访问概率生成（第 7.17 节已补上按访问热度的换入率 `swapin_heat.py` / `SimConfig.swap_in_heat`：事件驱动换入、热度漏桶衰减与三上限取最小，走查 M / N 可回放换入量随访问热度变化与 PSI 下的换入-换出抖动）；第 7.14 节把 `swap_in.*` 4 个字段接成 what-if 第六种轴（走查 K：8 点网格 `fault × decompress × cost_some`，fault=0 四点退回旧基线 15.0、fault=200 四点 `swapped_kb=900 / swap_in_kb=400 / swap_in_ms=2.0`、`decompress` 只进耗时不入 some）并为 `CostBenefitRow` 补 `swap_in_kb / swap_in_pages / swap_in_ms / swap_in_cost_some / swap_in_steps`（`COST_METRICS` 追加 `swap_in_ms / swap_in_cost_some`；走查 L：换入 200 把第 2 步从 kswapd 打成 direct，`peak_some` 25.93 → 33.418、`swapped_kb` 1 200 → 1 400、`swap_in_ms=1.0`）；第 7.16 节把 4 个 `swap_in.*` 轴内置进整机 `cost_benefit.run_cost_benefit_scan`（网格 A `fault × cost_some` 4 点：`fault=0` 退回走查 I p3 旧基线 25.93、`fault=200` 为走查 L 33.418、`cost_some=2.56` 抬到 33.918；网格 B `page_kb × decompress`：页数 50 / 13、耗时 0.0 / 1.0；`CostBenefitRow` 另存 4 个轴快照字段、`find` 支持 4 个新可选轴并抽出 `OPTIONAL_AXES` 提示，见 knowledge/12 7.16 节）；第 7.15 节把两个 what-if 结果
 （`lmkd_whatif.WhatIfResult` / `memcg_whatif.MemcgWhatIfResult`）同构的查询方法抽成公共模块 `whatif_query.py`
 （`find / values / best / marginal / pivot / pivot3 / pivot_n / pareto / score / rows`，报错文案与边界一处定义），新增
 通用 N 轴交叉表 `pivot_n`（1 轴 == `marginal`、2 轴 == `pivot`、3 轴 == `pivot3`）并给 `lmkd_whatif.WhatIfResult`
@@ -1711,6 +1823,23 @@ direct_reclaim_steps=1`（第 1 步 direct 换出 500、zram 250；第 2/3 步�
     **换入参数进代价-收益预设后，「不换入」天然占优（峰值低、无换入耗时），要做帕累托必须把收益侧
     （`swapped_kb` / `swap_in_kb`）显式 `maximize`**——`pareto(("peak_some", "swapped_kb"), maximize=("swapped_kb",))`
     才得到 `[p1, p3]` 的权衡前沿。
+23. **按访问热度的换入率是怎么算的？为什么热度模式要忽略固定预算 `fault_kb_per_step`？**
+    7.13 的换入缺页是每步固定预算 `fault_kb_per_step`、按 `(-adj, pid)` 依次填满预算——它只回答「每步最多换回多少」，
+    不回答「谁被换回」。7.17 节补的是事件驱动：`step(alloc, ts, accesses=[(pid, kb)])` 传入本步各进程访问的已换出页，
+    热度是单标量漏桶 `heat = min(1.0, round(decay × prev + min(1.0, accessed_kb / swapped_kb), 6))`——无访问只按
+    `decay` 衰减，首次全量访问一步满热；每进程换入 `x = min(orig_backed, accessed_kb, floor(orig_backed × fault_rate × heat + 1e-9))`，
+    即「zram 里还在的页」「本步访问量」「换入率上限」三上限取最小，账本回退与 `swap_in_pages / swap_in_ms /
+    swap_in_cost_some` 与 7.13 完全同口径。开 `swap_in_heat` 后 `fault_kb_per_step` 不再生效：固定预算是一个全局
+    「每步换回总量」的粗粒度抽象，与逐进程的访问驱动模型叠加会出现两套互相矛盾的限流（预算截断会把热度算出的
+    per-process 量再砍一刀，且截断顺序又回到 adj 排序）；默认不设 `swap_in_heat` 时保留固定预算旧路径逐字段不变。
+    走查 M 单进程 4 步：访问 300 → heat 0.5 → 换入 150（c 75）；访问 450 → heat 1.0 → 换入 225（c 112）；
+    无访问 → heat 0.5 → 0；访问 50 → `0.25 + 0.222222` → heat 0.472222，换入率上限 53 > 访问 50 → 换入 50（c 25）；
+    汇总 `swap_in_kb=425 / pages=108 / ms=2.125`、`min_free=787`、`heat_peak=1.0`。走查 N 在 PSI 下展示反馈：
+    访问 100 → heat 0.2 → 换入 50 → free 475 < low → kswapd 再换出 50，some 23.125；访问 450 → heat 1.0 →
+    换入 250 → 再换出 250，some 31.75——换入量随热度变化，抖动强度也跟着变。面试要点：**缺页是事件，
+    不是预算**；热度是「衰减 + 密度」的指数滑动平均（`decay` 越小越健忘），换入率上限 `fault_rate × heat`
+    体现「热进程才值得从 zram 换回」。与真实内核差距：没有 per-page LRU / workingset / fault-around / zram partial read，
+    访问需求也默认只落在已换出页上。
 
 ## 10. 自查清单
 
@@ -1770,3 +1899,8 @@ direct_reclaim_steps=1`（第 1 步 direct 换出 500、zram 250；第 2/3 步�
 - [ ] 能说清整机 `run_cost_benefit_scan` 的 4 个新可选换入轴（`swap_in_page_kb / swap_in_fault_kb_per_step / swap_in_decompress_ms_per_mb / swap_in_cost_some_per_mb`，`None` = 不扫、行快照取 `base.swap_in` 值、`base.swap_in is None` 取 `SwapInConfig()` 默认 4 / 0 / 0.0 / 0.0）、轴顺序（接在 `sim.compress_ratio` 之后，`swap_in.cost_some_per_mb` 最快，最多 9 轴）、空序列 / 需 `base.swap_in` / 非法取值报错口径，以及 `OPTIONAL_AXES` 与 `find` 的 4 个新关键字（7.16 节）
 - [ ] 能手算网格 A（`fault ∈ {0, 200}` × `cost_some ∈ {0.0, 2.56}`）：p1 / p2 `peak_some=25.93 / swapped_kb=1 200 / compress_ms=5.859`，p3 `33.418 / 1 400 / 6.836 / swap_in_kb=200 / pages=50 / ms=1.0`，p4 `33.918 / swap_in_cost_some=0.5`；并解释 `fault=0` 时 `cost_some` 轴为什么无效、`pareto(("peak_some", "swapped_kb"), maximize=("swapped_kb",))` 为什么得 `[p1, p3]` 而默认 `pareto()` 只剩 `[p1]`（7.16 节）
 - [ ] 能手算网格 B（`page_kb ∈ {4, 16}` × `decompress ∈ {0.0, 5.12}`）：`swap_in_pages` 50 / 50 / 13 / 13（`ceil(200 / page_kb)`）、`swap_in_ms` 0.0 / 1.0 / 0.0 / 1.0，峰值恒 33.418；并说出网格 C 16 点的行序（`page×8 + fault×4 + decompress×2 + cost_some`）与未扫轴快照回退 `base.swap_in` 的两条断言（7.16 节）
+- [ ] 能说清 `swapin_heat.py` 三个对象的口径：`access_density = min(1.0, accessed/swapped)`、`next_heat = min(1.0, round(decay × prev + density, 6))`（无访问只衰减）、`fault_kb = min(orig_backed, accessed_kb, floor(orig_backed × fault_rate × heat + 1e-9))`，以及 `decay / fault_rate` 的 `(0, 1]` 校验与 NaN 拦截
+- [ ] 能说清 `SimConfig.swap_in_heat` 的三条约定：必须同时设置 `swap_in`（否则构造报 `swap_in_heat 需要同时设置 SimConfig.swap_in`）；开了热度模式就忽略 `fault_kb_per_step`；`step(..., accesses=...)` 的负访问量与「未开热度模式却传非空事件」都在 alloc / 状态变更之前报错
+- [ ] 能手算走查 M：heat 0.5 / 1.0 / 0.5 / 0.472222、换入 150 / 225 / 0 / 50、`free` 925 / 812 / 812 / 787、`zram_used` 225 / 113 / 113 / 88、`swap_in_pages` 38 / 95 / 95 / 108、汇总 `swap_in_kb=425 / ms=2.125 / steps=3 / heat_peak=1.0`，并解释第 4 步为什么被访问量 50 封顶（上限 53 > 50）以及第 2 步 `c = int(225/2) = 112` 的零头
+- [ ] 能手算走查 N：第 1 步 direct 换出 500（some 15.0）；第 2 步访问 100 → 换入 50 又把 free 打到 low 以下 → 再换出 50（some 23.125）；第 3 步访问 450 → 换入 250 → 再换出 250（some 31.75）；汇总 `swapped_kb=800 / swap_in_kb=300 / pages=76 / ms=1.5 / cost_some=0.75 / heat_peak=1.0`，并解释多进程按访问事件分账为什么不同于固定预算的 adj 顺序
+- [ ] 能说清 `heat_by_pid / heat_peak` 的维护（每步先对全部存活进程推进热度、active 不参与换入但照常衰减、kill 清除被杀进程热度、未知 pid 忽略）与 `summary()` 新增的 `swap_in_heat_mode / swap_in_heat_peak` 两键
