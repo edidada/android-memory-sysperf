@@ -9,8 +9,8 @@
 > 第 7 节的 PSI 触发路径、第 7.4 节的反压回收、第 7.9 节的反压换出代价系数）、
 > `code/python/sysperf/swap_cost.py`（换出代价模型 `SwapCostConfig` / `SwapCostModel`，第 7.10 节）、
 > `code/python/sysperf/lmkd_whatif.py`（参数联合 what-if 扫描 `run_grid` / `WhatIfResult`：`lmkd.*` / `backpressure.*` / `swap_cost.*` / `sim.*` 轴 + `pivot` / `pivot3` / `pivot_n` / `pareto` / `score`，第 7.8、7.11、7.15 节）、
-> `code/python/sysperf/whatif_query.py`（两个 what-if 结果共用的查询层公共实现：`find_point / values / best_point / marginal / pivot / pivot3 / pivot_n / pareto / score / rows`，第 7.15 节）、
-> `code/python/sysperf/cost_benefit.py`（代价-收益联合扫描预设 `run_cost_benefit_scan` / `CostBenefitRow` / `pareto`，第 7.10 节）。
+> `code/python/sysperf/whatif_query.py`（整机 `lmkd_whatif` / `memcg_whatif` 与两个代价-收益报告 `memcg_cost_benefit` / `cost_benefit` 共用的查询层公共实现：`find_point / values / best_point / marginal / pivot / pivot3 / pivot_n / pareto / score / rows`，第 7.15 节及补记）、
+> `code/python/sysperf/cost_benefit.py`（代价-收益联合扫描预设 `run_cost_benefit_scan` / `CostBenefitRow` / `pareto(maximize)` / `score`，第 7.10、7.15 节）。
 > 微基准：`code/python/benchmarks/bench_sim.py`（含策略模式回放 `sim_lmkd_strategy_cycle`）、
 > `code/python/benchmarks/bench_psi.py`（`psi_observe / psi_sim_rounds /
 > psi_direct_full_rounds / psi_backpressure_rounds / psi_backpressure_cost_helpers /
@@ -19,7 +19,8 @@
 > whatif_sim_axis_grid / whatif_pivot3_score`）、
 > `code/python/benchmarks/bench_whatif_query.py`（`whatif_query_pivot_n / whatif_query_pareto_score /
 > whatif_query_shared_results`）、
-> `code/python/benchmarks/bench_cost_benefit.py`（`swap_cost_all_rounds / cost_benefit_grid`），
+> `code/python/benchmarks/bench_cost_benefit.py`（`swap_cost_all_rounds / cost_benefit_grid / cost_benefit_zram_grid /
+> cost_benefit_swap_in / cost_benefit_queries`），
 > GitHub Actions 运行，输出性能数据）。
 
 ## 1. 为什么单点模型不够，要做端到端仿真
@@ -826,7 +827,7 @@ min_free_kb / kills / backpressure_steps / backpressure_compress_ms` 全部相�
 | 默认常量 | `DEFAULT_SOME_THRESHOLDS=(6.0, 10.0, 20.0)`、`DEFAULT_SWAP_COST_SOME_PER_MB=(0.0, 1.28, 2.56)`、`PARETO_METRICS=("peak_some", "backpressure_compress_ms", "kills")`；`BENEFIT_METRICS` / `COST_METRICS` 仅作字段分组文档用 |
 | `run_cost_benefit_scan(base, processes_factory, steps, *, some_thresholds=…, swap_cost_some_per_mb=…, free_kb=None, max_points=256)` | 固定两轴：`backpressure.some_threshold`（外层）× `swap_cost.swap_cost_some_per_mb`（内层），内部复用 `lmkd_whatif.run_grid`；要求 `base.psi_backpressure` 与 `base.swap_cost` 均非 None（否则 `ValueError`），两个取值序列非空（否则 `ValueError("some_thresholds 不能为空" / "swap_cost_some_per_mb 不能为空")`） |
 | `CostBenefitRow` | 一行 = 一个网格点：`some_threshold`、`swap_cost_some_per_mb`、`peak_some`（`psi_peak_some_avg10`，收益侧：越低越好）、`swapped_kb`、`backpressure_swapped_kb`、`reclaimed_file_kb`、`compress_ms`（`swap_compress_ms`，全部换出压缩耗时）、`backpressure_compress_ms`（反压部分）、`kills`、`backpressure_steps`；属性 `total_reclaimed_kb = reclaimed_file_kb + swapped_kb` |
-| `CostBenefitReport` | `len()`；`find(some_threshold, swap_cost_some_per_mb)`（无匹配 `KeyError`）；`rows_by_threshold(thr)`（无匹配 `KeyError`）；`pareto(metrics=PARETO_METRICS)`（多指标前沿，全部按「越小越好」：`a` 支配 `b` ⇔ 所有指标 `a ≤ b` 且至少一个严格 `<`；指标向量完全相同的行只保留最先出现的一行；空 `metrics` 或未知指标 `ValueError`）；`grid`（原始 `WhatIfResult`，可继续 `marginal` / `pivot`） |
+| `CostBenefitReport` | `len()`；`find(some_threshold, swap_cost_some_per_mb)`（无匹配 `KeyError`）；`rows_by_threshold(thr)`（无匹配 `KeyError`）；`pareto(metrics=PARETO_METRICS, *, maximize=())`（多指标前沿：`a` 支配 `b` ⇔ 所有指标 `a` 不差于 `b` 且至少一个严格更优；指标向量完全相同的行只保留最先出现的一行；空 `metrics` / `maximize` 越界 / 未知指标 `ValueError`；**已迁到 `whatif_query.pareto` 公共层并支持 `maximize`，见 7.15 补记**）；`score(weights, *, maximize=())`（同迁公共层）；`grid`（原始 `WhatIfResult`，可继续 `marginal` / `pivot`） |
 
 **走查 G：阈值 × 代价系数 2×2 网格（`tests/test_cost_benefit.py`）**
 
@@ -943,7 +944,7 @@ alloc 后 free 400 ∈ [300, 500) → **kswapd**，目标 low，`need = low − 
 | `CostBenefitReport` 新字段 | `target_margin_kb` / `zram_limit_kb` / `compress_ratio`：本次扫描传入的取值序列，未扫描的轴为 `()` |
 | `CostBenefitReport.find(some, cost, *, target_margin_kb=None, zram_limit_kb=None, compress_ratio=None)` | 只给部分键时要求匹配唯一：无匹配 `KeyError`，匹配到多个点 `ValueError("{...} 匹配到 N 个点，请补全其余轴: ...")`；给全轴键（或旧两轴网格只给两键）返回唯一 `CostBenefitRow` |
 | `CostBenefitReport.rows_by_zram_limit(zram_limit_kb)` | 取某个 `sim.zram_limit_kb` 下的所有行（保持网格顺序）；无匹配 `KeyError` |
-| `CostBenefitReport.score(weights, *, maximize=())` | 指标名 = `CostBenefitRow` 字段 / 属性名（含 `total_reclaimed_kb`），规则与 7.11 节 `WhatIfResult.score` 完全一致：min–max 归一化、默认越小越好、`maximize` 越大越好、`max==min` 记 0.0、`round(Σ weight × norm, 6)`、按 score 升序稳定排序；空 `weights` / 非数值或负权重 / `maximize` 越界 → `ValueError`，未知指标 `ValueError("未知的 CostBenefitRow 指标 ...")` |
+| `CostBenefitReport.score(weights, *, maximize=())` | 指标名 = `CostBenefitRow` 字段 / 属性名（含 `total_reclaimed_kb`），规则与 7.11 节 `WhatIfResult.score` 完全一致（现直接委托 `whatif_query.score`，见 7.15 补记）：min–max 归一化、默认越小越好、`maximize` 越大越好、`max==min` 记 0.0、`round(Σ weight × norm, 6)`、按 score 升序稳定排序；空 `weights` / 非数值或负权重 / `maximize` 越界 → `ValueError`，未知指标 `ValueError("未知的 CostBenefitRow 指标 ...")` |
 
 **走查 I：zram 上限 × 压缩比 2×2（`tests/test_cost_benefit_zram.py`）**
 
@@ -1295,14 +1296,74 @@ direct_reclaim_steps=1`（第 1 步 direct 换出 500、zram 250；第 2/3 步�
 - `score` 的 min–max 归一化依赖「网格内 min / max」：加宽网格（多扫一档极端取值）会改变所有点得分的分母，
   跨网格的 score 不可直接比较；权重为 0 的指标不贡献得分，但仍会先被求值并做 `None` 检查；
 - 公共层只解决「怎么查」（表头语义、均值口径、边界与文案），不解决「做什么实验」：`cost_benefit.py` 的
-  `CostBenefitReport.pareto` / `.score` 仍按 `CostBenefitRow` 属性口径自带一份实现，尚未迁移到 `whatif_query.py`；
+  `CostBenefitReport.pareto` / `.score` 原先是按 `CostBenefitRow` 属性口径自带的一份实现（且 `pareto` 只能
+  越小越好），已在 7.15 补记迁到 `whatif_query.py`，四个结果类（`lmkd_whatif` / `memcg_whatif` /
+  `memcg_cost_benefit` / `cost_benefit`）共用同一份实现；
 - 报错文案跨模块共用一份：`lmkd_whatif` 与 `memcg_whatif` 各自的测试里对 `未知轴` / `未知指标` / `不是数值` /
   `pivot 需要两个不同的轴` 等的 `pytest.raises(match=...)` 同时约束这份公共实现，改文案会同时影响两边测试。
 
 **与真实内核的差距（针对本节）**：这一节是查询/报表层重构与 `pivot_n` 泛化，不新增内核行为模型；`pivot_n`
 只是把「扫完网格之后怎么切片」做成通用函数，网格本身仍受 `max_points=256` 与仿真步数限制；`pareto` 前沿、
-`score` 排名仍建立在教学模型的确定性回放数值上，不是真机数据；`cost_benefit` 的 `pareto` / `score` 与公共层
-尚未统一，两处边界处理（None 指标、重复向量）需要各看一份实现。
+`score` 排名仍建立在教学模型的确定性回放数值上，不是真机数据；`cost_benefit` 的 `pareto` / `score` 已在
+7.15 补记迁入公共层并补上 `pareto(maximize=())`，四个结果类的边界处理（None 指标、重复向量、`maximize` 越界）
+只有一份实现。
+
+**7.15 补记（2027-01-02 定时任务轮）：整机侧 `cost_benefit` 的 `pareto / score` 迁入公共层 + `pareto(maximize=())`**
+
+7.15 节把 `lmkd_whatif` / `memcg_whatif` 两个 what-if 结果的查询方法抽成 `whatif_query.py` 之后，`memcg_cost_benefit.py`
+的 `pareto / score` 当时就直接委托了公共层，但**整机侧** `cost_benefit.CostBenefitReport` 仍保留一份
+「所有指标越小越好」的本地实现：`pareto` 没有 `maximize` 关键字（收益类指标 `total_reclaimed_kb` / `swapped_kb`
+无法按「越大越好」进前沿），报错文案与边界（重复向量去重、空 `metrics` / `maximize` 校验）也要各看一份。本补记把它收尾：
+
+| 对象 | 口径 |
+| --- | --- |
+| `CostBenefitReport.pareto(metrics=PARETO_METRICS, *, maximize=())` | 直接 `whatif_query.pareto(self.rows, metrics, maximize=maximize, metric_value=_row_metric)`；新增 `maximize=` 关键字（越大越好的指标）；`metrics` 为空 `metrics 不能为空`、`maximize` 越界 `maximize 含有不在 metrics 中的指标: ...`；未知指标 / 非数值仍由 `_row_metric` 抛 `未知的 CostBenefitRow 指标 ...` / `指标 ... 不是数值: ...` |
+| `CostBenefitReport.score(weights, *, maximize=())` | 直接 `whatif_query.score(self.rows, weights, maximize=maximize, metric_value=_row_metric)`；报错文案（`weights 不能为空` / `权重 ... 不是数值` / `权重 ... 不能为负` / `maximize 含有不在 weights 中的指标`）与 `lmkd_whatif` / `memcg_whatif` / `memcg_cost_benefit` 逐字一致 |
+| `_row_metric(row, name)` | 指标读取回调不变：行字段 / 属性（含 `total_reclaimed_kb`），bool / str / None 非数值报错 |
+| 去掉的本地实现 | 原先 `CostBenefitReport.pareto` 的 O(n²) 双重循环与 `score` 的 min–max 归一化循环整体删除，由公共层一份实现兜底 |
+
+（`pareto` 的 `maximize` 是相对原实现的**新增能力**；旧调用 `report.pareto()` / `report.pareto(("peak_some", "compress_ms"))` 语义不变，既有 `test_cost_benefit.py` / `test_cost_benefit_zram.py` 零改动全过。）
+
+**走查（`tests/test_cost_benefit_whatif_query.py` 8 例）**：
+
+*合成 24 行权衡表*（`some_threshold = 6.0 + i`、`peak_some = 20 + i` 递增、`compress_ms = 24 − i` 递减，直接 `CostBenefitReport(rows=...)` 只读查询）：
+
+| 调用 | 结果（手算） |
+| --- | --- |
+| `pareto(("peak_some", "compress_ms"))` | 24 行逐行权衡、互不支配 → 全部 24 行进入前沿（保持原序） |
+| `pareto(("peak_some", "compress_ms"), maximize=("compress_ms",))` | 第 0 行 `(20, 24)` 同时 peak 最小、compress 最大 → 支配其余 23 行，前沿 `[第 0 行]` |
+| `pareto(("peak_some",), maximize=("peak_some",))` / `pareto(("compress_ms",))` | 均 `[第 23 行]`（peak 43.0 / compress 1.0）；`pareto(("peak_some",))`、`pareto(("compress_ms",), maximize=("compress_ms",))` 均 `[第 0 行]` |
+| `score({"peak_some": 1.0, "compress_ms": 1.0}, maximize=("compress_ms",))` | 两项归一都是 `i/23` → `score = 2i/23`：首 0.0、i=1 0.086957、i=2 0.173913、i=11 0.956522、i=12 1.043478、末 2.0 |
+| 同权重都 minimize | peak 归一 `i/23`、compress 归一 `(23−i)/23` → 每行恰为 1.0，并列稳定排序保持原序 |
+| `score({"peak_some": 2.0, "compress_ms": 1.0}, maximize=("compress_ms",))` | `3i/23`：首 0.0、i=11 1.434783、末 3.0 |
+| `score({"peak_some": 1.0, "kills": 5.0})` | `kills` 全 0（`max == min`）→ 归一 0.0，得分就是 `round(i/23, 6)` |
+| `pareto(("swapped_kb",))` | `swapped_kb` 全 1 000、向量相同只留先出现 → `[第 0 行]` |
+
+*走查 I（4 行真实回放：p1 (300, 2.0) / p2 (300, 4.0) / p3 (2 000, 2.0) / p4 (2 000, 4.0)；`peak_some` 24.465 / 24.948 / 25.93 / 24.948、`zram_peak_kb` 300 / 197 / 600 / 197、`backpressure_compress_ms` 1.953 / 2.598 / 3.906 / 2.598、`total_reclaimed_kb` 800 / 998 / 1 400 / 998）*：
+
+- `pareto(("peak_some", "zram_peak_kb"), maximize=("zram_peak_kb",))` → `[p1, p3]`：p1 `(24.465, −300)` 支配 p2 / p4 `(24.948, −197)`；p3 `(25.93, −600)` some 峰值更高但 zram 峰值最大 → 与 p1 互不支配；同指标都 minimize → `[p1, p2]`（p1 代价低、p2/p4 zram 占用 197 最低，p4 与 p2 同向量去重）；单指标 `zram_peak_kb` maximize → `[p3]`、minimize → `[p2]`；
+- `pareto(("peak_some", "swapped_kb"), maximize=("swapped_kb",))` → `[p1, p2, p3]`（换出 600 / 798 / 1 200 三档各自换来一段 peak，两两互不支配；p4 与 p2 同向量去重）；
+- `score({"total_reclaimed_kb": 1.0}, maximize=("total_reclaimed_kb",))` → `[(p3, 0.0), (p2, 0.67), (p4, 0.67), (p1, 1.0)]`（极差 600：`402/600 = 0.67`）；不加 `maximize` 则反过来 `[(p1, 0.0), (p2, 0.33), (p4, 0.33), (p3, 1.0)]`；
+- 收益 + 代价混合 `score({"total_reclaimed_kb": 1.0, "backpressure_compress_ms": 1.0}, maximize=("total_reclaimed_kb",))`：reclaimed 归一等 1.0 / 0.67 / 0.0 / 0.67，bp 压缩耗时归一 0.0 / `645/1953 = 0.330261` / 1.0 / 0.330261 → 得分 p1 1.0、p3 1.0、p2 / p4 1.000261 → 稳定排序 `[p1, p3, p2, p4]`（p1 与 p3 并列 1.0 保持网格先后）。
+
+*走查 G（4 行真实回放：A (6.0, 0.0) / B (6.0, 2.56) / C (20.0, 0.0) / D (20.0, 2.56)；`peak_some` 23.0 / 26.0 / 30.0 / 33.0、`backpressure_compress_ms` 4.0 / 4.0 / 2.0 / 2.0）*：
+
+- `score({"peak_some": 1.0, "backpressure_compress_ms": 1.0}, maximize=("backpressure_compress_ms",))` → 0.0 / 0.3 / 1.7 / 2.0（peak 归一等 0 / 0.3 / 0.7 / 1.0，bp 压缩耗时按越大越好归一 0 / 0 / 1 / 1）；
+- 同权重都 minimize → A 1.0 / B 1.3 / C 0.7 / D 1.0 → 排序 `[C, A, D, B]`（A / D 并列 1.0 保持网格先后）；
+- `pareto(("backpressure_compress_ms",), maximize=("backpressure_compress_ms",))` → A / B 并列最大 4.0 → 取先出现的 A；`pareto(("peak_some", "backpressure_compress_ms"), maximize=("backpressure_compress_ms",))` → A `(23, −4)` 同时支配 B `(26, −4)` 与 C / D `(30 / 33, −2)` → `[A]`。
+
+*校验文案 / 空报告 / 参考实现对照*：`metrics 不能为空`、`maximize 含有不在 metrics 中的指标`、`未知的 CostBenefitRow 指标`（`pareto(("peak_some", "bogus"), maximize=("peak_some",))` 与 `score({"bogus": 1.0})`）、`weights 不能为空`、`不是数值`（`"1"` 与 `True`）、`不能为负`、`maximize 含有不在 weights 中的指标` 全部用 `pytest.raises(match=...)` 锁住；空报告（`rows=()`）`pareto` / `score` 返回 `[]`，但参数校验先于空表判断（`empty.score({})` 仍报 `weights 不能为空`）；测试内另写一份独立的 O(n²) 暴力参考实现 `_ref_pareto` / `_ref_score`，对走查 I 与合成 24 行表跑 6 组指标 × 5 组 `maximize` 的 `pareto`、7 组权重 × 6 组 `maximize` 的 `score` 逐项对照一致；同一配置扫两遍的 `pareto` / `score` 结果一致。
+
+**性能基准（`benchmarks/bench_cost_benefit.py` 第 5 项 `cost_benefit_queries`，预算 2 500 ms）**：2 000 轮 × 走查 I 4 行报告（默认 `pareto()` + `pareto(..., maximize=("zram_peak_kb",))` + `score(..., maximize=("zram_peak_kb",))` + `score({"total_reclaimed_kb": 1.0}, maximize=...)`）+ 500 轮 × 24 行合成表（`pareto` 24 行全前沿 + `pareto(maximize=("compress_ms",))` 1 行 + `score`），断言 `front_total == 3 × 2 000 + 25 × 500 = 18 500`、`score_q_total == 744 417 × 2 000 + 2 000 000 × 500 = 2 488 834 000`；实测耗时见当轮 `tests-reports/` 报告。
+
+**边界与教学简化（本补记）**：
+
+- 迁入公共层后 `CostBenefitReport.pareto` 的复杂度仍是 O(n²·d) 无剪枝（与 7.15 节相同），`score` 仍是 O(n·d) 两遍扫描；`max_points=256` 时最坏 65 536 对比较；
+- `maximize` 的语义是「越大越好」（`score` 里 `norm = (max − x) / span`，`pareto` 里取负号再比较），与默认「代价越小越好」方向相反——收益类指标（`total_reclaimed_kb` / `swapped_kb` 等）要显式列进 `maximize`，否则会被当成越小越好；
+- `score` 的 min–max 归一化仍依赖网格内极差，跨网格不可比；`_row_metric` 只认 `CostBenefitRow` 的字段 / 属性，未知名字抛 `未知的 CostBenefitRow 指标`；
+- 空报告 `score` / `pareto` 返回 `[]` 由公共层兜底，校验顺序（先校验参数、再看空表）与 `whatif_query.score` 一致。
+
+**与真实内核的差距（针对本补记）**：纯查询层重构，不新增内核行为模型；`pareto` / `score` 的数值仍来自教学模型的确定性回放与合成表，不是真机标定。
 
 ## 8. 与真实内核 / LMKD 的差距
 
@@ -1346,7 +1407,8 @@ direct_reclaim_steps=1`（第 1 步 direct 换出 500、zram 250；第 2/3 步�
 （`lmkd_whatif.WhatIfResult` / `memcg_whatif.MemcgWhatIfResult`）同构的查询方法抽成公共模块 `whatif_query.py`
 （`find / values / best / marginal / pivot / pivot3 / pivot_n / pareto / score / rows`，报错文案与边界一处定义），新增
 通用 N 轴交叉表 `pivot_n`（1 轴 == `marginal`、2 轴 == `pivot`、3 轴 == `pivot3`）并给 `lmkd_whatif.WhatIfResult`
-补齐 `pareto`，但网格仍须事先回放（`max_points=256`）、`cost_benefit` 的 `pareto / score` 尚未迁到公共层。
+补齐 `pareto`；整机侧 `cost_benefit.CostBenefitReport` 的 `pareto / score` 也已迁入公共层并给 `pareto` 补上
+`maximize=()`（7.15 补记），但网格仍须事先回放（`max_points=256`）。
 
 ## 9. 面试问答
 
@@ -1497,7 +1559,21 @@ direct_reclaim_steps=1`（第 1 步 direct 换出 500、zram 250；第 2/3 步�
     **1 轴 == `marginal`（键包一层 1 元组）、2 轴 == `pivot`、3 轴 == `pivot3`**。校验：`axes` 必须是非空序列
     （传单个字符串会报 `axes 必须是轴名序列`，防止被拆成单字符轴）、轴须属于本网格且归一后不重复（`pivot_n 需要 N 个不同的轴`）。
     面试要点：这是**报表层重构**——把「扫完网格之后怎么切片 / 选前沿 / 打分」沉淀成可复用查询层，新增维度时不用再写
-    `pivot4`；但网格仍要事先 `run_grid`（`max_points=256`），`cost_benefit.py` 的 `pareto / score` 尚未迁入公共层。
+    `pivot4`；但网格仍要事先 `run_grid`（`max_points=256`）。`cost_benefit.py` 的 `pareto / score` 当时还留着一份
+    本地实现，已在 7.15 补记迁入公共层（见第 21 题）。
+21. **`cost_benefit.CostBenefitReport.pareto / score` 迁到 `whatif_query.py` 之后有什么变化？`pareto(maximize=())` 在收益-代价账本里怎么用？**
+    之前整机侧 `CostBenefitReport.pareto` 只能「所有指标越小越好」、`score` 自己写了一份 min–max 归一化循环：
+    收益类指标（`total_reclaimed_kb` / `swapped_kb`）想按「越大越好」进前沿做不到，重复向量去重、空 `metrics` /
+    `maximize` 越界等边界还要和公共层各维护一份。7.15 补记把两者改为直接委托 `whatif_query.pareto / score`
+    （`metric_value=_row_metric` 读行字段 / 属性，未知指标仍报 `未知的 CostBenefitRow 指标 ...`），并给 `pareto`
+    补上 `maximize=` 关键字——现在四个结果类（`lmkd_whatif` / `memcg_whatif` / `memcg_cost_benefit` / `cost_benefit`）
+    的查询语义与报错文案完全一处定义。用法举例（走查 I 4 行）：`pareto(("peak_some", "zram_peak_kb"),
+    maximize=("zram_peak_kb",))` 得 `[p1 (300, 2.0), p3 (2 000, 2.0)]`（p1 代价最低、p3 zram 峰值最大，中间 p2/p4 被 p1 支配）；
+    `score({"total_reclaimed_kb": 1.0}, maximize=("total_reclaimed_kb",))` 排名 `p3 0.0 → p2/p4 0.67 → p1 1.0`，
+    反过来不加 `maximize` 就变成 `p1 0.0 → … → p3 1.0`。合成 24 行表（`peak_some = 20 + i`、`compress_ms = 24 − i`）最能说明方向：
+    两指标都 minimize 时 24 行逐行权衡全在前沿；`maximize=("compress_ms",)` 时第 0 行同时 peak 最小、compress 最大，
+    一行支配其余 23 行。面试要点：**`maximize` 不是「越大越好」的万能开关，而是「这个指标是收益还是代价」的显式声明**——
+    收益类指标必须列进 `maximize`，代价类保持默认；`score` 的归一化仍依赖网格极差，跨网格不可比。
 
 ## 10. 自查清单
 
@@ -1548,6 +1624,9 @@ direct_reclaim_steps=1`（第 1 步 direct 换出 500、zram 250；第 2/3 步�
 - [ ] 能说清 `swap_in.*` 轴的前提（`base.swap_in` 非 None，否则 `make_config` / `run_grid` 抛 `swap_in.* 轴需要 base 配置已设置 swap_in`）、4 个字段名（`page_kb / fault_kb_per_step / decompress_ms_per_mb / cost_some_per_mb`）与 `swap_in.cost_some_per_mb > 0` 需要 `psi` 的组合报错口径（7.14 节）
 - [ ] 能手算走查 K 的 8 点：fault=0 四点 `swapped_kb=500 / swap_in_steps=0 / peak_some=15.0`；fault=200 四点 `swapped_kb=900 / swap_in_kb=400 / swap_in_pages=100 / swap_in_steps=2`，`decompress=5.12` 只把 `swap_in_ms` 记到 2.0、`cost_some=2.56` 只把峰值 31.0 抬到 32.0（`swap_in_cost_some=1.0`）；以及 `marginal` 与 `pivot3` 的对应数值
 - [ ] 能手算走查 L 的有 / 无 `swap_in` 对比：换入 200 净吃 100 kB → 第 2 步 kswapd 变 direct，`peak_some` 25.93 → 33.418、`swapped_kb` 1 200 → 1 400、`compress_ms` 5.859 → 6.836、`total_reclaimed_kb` 1 400 → 1 600、`swap_in_kb=200 / swap_in_pages=50 / swap_in_ms=1.0 / swap_in_steps=1`；`cost_some_per_mb=2.56` 时 `swap_in_cost_some=0.5`、峰值 33.918
+- [ ] 能说清 `CostBenefitReport.pareto / score` 已委托 `whatif_query.py`（四个结果类共用一份实现）、`pareto(maximize=())` 的校验（`maximize 含有不在 metrics 中的指标`）与空报告返回 `[]` 但先校验参数的顺序（7.15 补记）
+- [ ] 能手算走查 I 的 `pareto(("peak_some", "zram_peak_kb"), maximize=("zram_peak_kb",))` 前沿 `[p1, p3]`、同指标 minimize 前沿 `[p1, p2]`，以及 `score({"total_reclaimed_kb": 1.0}, maximize=("total_reclaimed_kb",))` 排名 `[p3 0.0, p2 0.67, p4 0.67, p1 1.0]`（7.15 补记）
+- [ ] 能手算合成 24 行权衡表（`peak_some = 20 + i`、`compress_ms = 24 − i`）：minimize 两指标 24 行全前沿、`maximize=("compress_ms",)` 只剩第 0 行、`score` 的 `2i/23`（首 0.0 / i=11 0.956522 / 末 2.0）与都 minimize 时每行 1.0 的稳定排序（7.15 补记）
 - [ ] 能说清 `COST_METRICS` 追加了 `swap_in_ms / swap_in_cost_some`、`CostBenefitRow` 追加的 5 个 swap-in 字段默认值，以及为什么开启换入时要同时看收益侧与代价侧（用 `pareto(("peak_some", "swap_in_ms", "kills"))` 而不是只看 `total_reclaimed_kb`）
 - [ ] 能手算 4 轴合成网格（`y = 1 + a + 10b + 100c + 1000d`）上 `pivot_n(["a"], "y") = {(0,): 556.0, (1,): 557.0}`、`pivot_n(["a","b"], "y")` 四格 `551 / 561 / 552 / 562`、`pivot_n(["d","c"], "y")` 四格 `6.5 / 106.5 / 1006.5 / 1106.5`，并解释 `pivot_n` 的 1 / 2 / 3 轴分别等价 `marginal` / `pivot` / `pivot3` 与四个校验（空 axes、单字符串、重复轴、未知轴）（7.15 节）
 - [ ] 能手算合成网格 `pareto(("y", "k"), maximize=("k",))` 三档前沿 `(y, k) = (1,0)/(2,1)/(12,2)` 与 `score({"y": 1.0, "k": 1.0}, maximize=("k",))` 的最优 0.009901 / 最差 1.990099；并说出 `lmkd_whatif.WhatIfResult.pareto` 在走查 H 上的四个断言（双指标前沿只剩 `p0 (40,20)`、`maximize=("zram_used_kb",)` 四点 `[40/20, 200/100, 400/200, 134/33]`、`maximize=("swapped_kb",)` 只剩 `(2.0,1024,600)`（swapped 400）、`first_kill_step` 为 None 报错）（7.15 节）

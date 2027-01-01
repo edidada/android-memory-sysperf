@@ -1,6 +1,6 @@
 """代价-收益联合扫描预设：`some_threshold × swap_cost_some_per_mb`（可加 zram / 反压余量轴）的帕累托网格。
 
-对应知识点：`knowledge/12-end-to-end-reclaim-simulation.md` 第 7.10、7.12、7.14 节。
+对应知识点：`knowledge/12-end-to-end-reclaim-simulation.md` 第 7.10、7.12、7.14、7.15 节。
 
 第 7.8 节的 `lmkd_whatif.run_grid` 是通用笛卡尔积扫描；调 PSI 反压时最常问的一个具体问题是：
 **「把 some_threshold 调低换来更低的 some 峰值，要付出多少换出压缩代价？把换出代价系数算进来之后，这个收益还剩多少？」**
@@ -16,9 +16,11 @@
   zram 侧 `zram_limit_kb` / `compress_ratio`（本点轴取值，未扫该轴时取 `base` 值）、`zram_peak_kb` / `zram_used_kb`；
   swap-in 侧（第 7.14 节，`base.swap_in` 启用且发生换入时非零）`swap_in_kb` / `swap_in_pages` / `swap_in_ms` /
   `swap_in_cost_some` / `swap_in_steps`（来自 `summary()` 同名键，未启用时恒为 0）；
-- `CostBenefitReport.pareto(metrics)` 求多指标帕累托前沿（所有指标统一按「越小越好」，不被任何其他点支配）；
-- `CostBenefitReport.score(weights, *, maximize=())` 对行做 min–max 归一化加权评分排名（规则同
-  `lmkd_whatif.WhatIfResult.score`）；
+- `CostBenefitReport.pareto(metrics, maximize=())` 求多指标帕累托前沿（默认所有指标按「越小越好」，
+  `maximize` 里的指标「越大越好」；不被任何其他点支配）——直接委托公共查询层 `whatif_query.pareto`；
+- `CostBenefitReport.score(weights, *, maximize=())` 对行做 min–max 归一化加权评分排名——直接委托
+  `whatif_query.score`（与 `lmkd_whatif` / `memcg_whatif` / `memcg_cost_benefit` 同一份实现，报错文案与边界一致，
+  见 knowledge/12 7.15 节及其补记）；
 - `report.grid` 仍是 `WhatIfResult`，可继续用 `marginal` / `pivot` / `pivot3` 查主效应与交互。
 
 约束（`ValueError`）：`base.psi_backpressure` 与 `base.swap_cost` 必须都已设置；各取值序列不能为空；
@@ -32,6 +34,10 @@ from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Seque
 
 from .lmkd_whatif import WhatIfPoint, WhatIfResult, run_grid
 from .reclaim_sim import SimConfig, SimProcess
+from .whatif_query import (
+    pareto as pareto_query,
+    score as score_query,
+)
 
 # 预设网格默认取值：反压阈值降到 6.0（走查 E 口径）/ 10.0 / 20.0；代价系数 0 / 1.28 / 2.56
 DEFAULT_SOME_THRESHOLDS: Tuple[float, ...] = (6.0, 10.0, 20.0)
@@ -99,6 +105,11 @@ class CostBenefitRow:
 
 
 def _row_metric(row: CostBenefitRow, name: str) -> float:
+    """读取 `CostBenefitRow` 的指标值（供 `whatif_query.pareto / score` 使用）。
+
+    指标名 = 行字段 / 属性（含 `total_reclaimed_kb`）；未知指标 `未知的 CostBenefitRow 指标 ...`，
+    bool / 字符串 / None 等非数值 `指标 ... 不是数值: ...`（均为 `ValueError`）。
+    """
     if not hasattr(row, name):
         raise ValueError(f"未知的 CostBenefitRow 指标 {name!r}")
     value = getattr(row, name)
@@ -168,31 +179,24 @@ class CostBenefitReport:
             )
         return matched[0]
 
-    def pareto(self, metrics: Sequence[str] = PARETO_METRICS) -> List[CostBenefitRow]:
-        """多指标帕累托前沿（所有指标都按「越小越好」），保持网格顺序。
+    def pareto(
+        self,
+        metrics: Sequence[str] = PARETO_METRICS,
+        *,
+        maximize: Sequence[str] = (),
+    ) -> List[CostBenefitRow]:
+        """多指标帕累托前沿（默认越小越好，`maximize` 里的指标越大越好），保持网格顺序。
 
-        - 定义：`a` 支配 `b` ⇔ `a` 在所有 `metrics` 上都 `<= b`，且至少一个严格 `<`；
-        - 不被任何其他行支配的行进入前沿（并列最优全部保留语义下，指标向量完全相同的行只保留
-          最先出现的那一行，避免重复）；
-        - `metrics` 为空或含未知指标名 → `ValueError`。
+        直接委托 `whatif_query.pareto`（与 `lmkd_whatif` / `memcg_whatif` / `memcg_cost_benefit` 同一份实现）：
+
+        - 定义：`a` 支配 `b` ⇔ `a` 在所有 `metrics` 上都「不差于」`b`（越小越好时 `a <= b`，越大越好时
+          `a >= b`），且至少一个指标严格更优；
+        - 不被任何其他行支配的行进入前沿；指标向量完全相同的行只保留最先出现的那一行，避免重复；
+        - `metrics` 为空 / `maximize` 含不在 `metrics` 里的指标 / 指标未知或非数值 → `ValueError`。
         """
-        if not metrics:
-            raise ValueError("metrics 不能为空")
-        vectors = [(row, tuple(_row_metric(row, m) for m in metrics)) for row in self.rows]
-        front: List[CostBenefitRow] = []
-        seen: List[Tuple[float, ...]] = []
-        for row, vec in vectors:
-            if vec in seen:
-                continue
-            seen.append(vec)
-            dominated = any(
-                all(a <= b for a, b in zip(other, vec))
-                and any(a < b for a, b in zip(other, vec))
-                for _, other in vectors
-            )
-            if not dominated:
-                front.append(row)
-        return front
+        return list(
+            pareto_query(self.rows, metrics, maximize=maximize, metric_value=_row_metric)
+        )
 
     def rows_by_threshold(self, some_threshold: float) -> List[CostBenefitRow]:
         """取某个 `some_threshold` 下的所有行（按 `swap_cost_some_per_mb` 顺序）；无匹配抛 KeyError。"""
@@ -216,49 +220,17 @@ class CostBenefitReport:
     ) -> List[Tuple[CostBenefitRow, float]]:
         """多指标加权评分（指标名 = `CostBenefitRow` 字段 / 属性名），规则与 `WhatIfResult.score` 相同。
 
+        直接委托 `whatif_query.score`（与 `lmkd_whatif` / `memcg_whatif` / `memcg_cost_benefit` 同一份实现）：
+
         - 默认所有指标「越小越好」：`norm = (x − min) / (max − min)`；列在 `maximize` 里的指标
           「越大越好」：`norm = (max − x) / (max − min)`；某指标在所有行上取值相同（`max == min`）→ `norm = 0.0`；
         - 得分越小越好：`score = round(Σ weight × norm, 6)`；返回 `[(row, score), ...]`，按 score 升序
           （稳定排序，并列保持网格顺序）；
         - 校验：`weights` 为空、权重非数值 / 为负、`maximize` 含不在 `weights` 里的指标、未知指标 → `ValueError`。
         """
-        if not weights:
-            raise ValueError("weights 不能为空")
-        names = list(weights.keys())
-        w: Dict[str, float] = {}
-        for name in names:
-            val = weights[name]
-            if isinstance(val, bool) or not isinstance(val, (int, float)):
-                raise ValueError(f"权重 {name!r} 不是数值: {val!r}")
-            if val < 0:
-                raise ValueError(f"权重 {name!r} 不能为负: {val!r}")
-            w[name] = float(val)
-        max_set = set(maximize)
-        extra = sorted(max_set - set(names))
-        if extra:
-            raise ValueError(f"maximize 含有不在 weights 中的指标: {extra[0]!r}")
-        if not self.rows:
-            return []
-        raw: Dict[str, List[float]] = {
-            name: [_row_metric(row, name) for row in self.rows] for name in names
-        }
-        lo = {name: min(vals) for name, vals in raw.items()}
-        hi = {name: max(vals) for name, vals in raw.items()}
-        scored: List[Tuple[CostBenefitRow, float]] = []
-        for i, row in enumerate(self.rows):
-            total = 0.0
-            for name in names:
-                span = hi[name] - lo[name]
-                if span <= 0.0:
-                    norm = 0.0
-                elif name in max_set:
-                    norm = (hi[name] - raw[name][i]) / span
-                else:
-                    norm = (raw[name][i] - lo[name]) / span
-                total += w[name] * norm
-            scored.append((row, round(total, 6)))
-        scored.sort(key=lambda item: item[1])
-        return scored
+        return list(
+            score_query(self.rows, weights, maximize=maximize, metric_value=_row_metric)
+        )
 
 
 def _row_from_point(point: WhatIfPoint, base: SimConfig) -> CostBenefitRow:

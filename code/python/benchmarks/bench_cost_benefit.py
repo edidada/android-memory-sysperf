@@ -17,6 +17,12 @@
   `CostBenefitRow` 的 swap-in 指标（`swap_in_kb=200 / swap_in_pages=50 / swap_in_ms=1.0 /
   swap_in_cost_some=0.0 / swap_in_steps=1`）与换入引发的账本变化（`peak_some=33.418`、
   `swapped_kb=1 400`、`compress_ms=6.836`、`backpressure_compress_ms=3.906`、`zram_peak_kb=600`）
+- cost_benefit_queries：查询层吞吐（`CostBenefitReport.pareto / score` 已迁 `whatif_query.py` 公共层）——
+  2000 轮 × 走查 I 4 行报告（默认 `pareto()`、`pareto(..., maximize=("zram_peak_kb",))`、
+  `score(..., maximize=("zram_peak_kb",))`、`score({"total_reclaimed_kb": 1.0}, maximize=...)`）+
+  500 轮 × 24 行合成权衡表（`peak_some = 20 + i` 递增、`compress_ms = 24 − i` 递减：两指标都 minimize 时
+  24 行全在前沿，`maximize=("compress_ms",)` 时第 0 行支配其余只剩 1 行；`score = 2i/23` 首 0.0 / 中 0.956522 /
+  末 2.0）
 
 用法（在 code/python 目录下）:
     python benchmarks/bench_cost_benefit.py
@@ -30,7 +36,11 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from sysperf.cost_benefit import run_cost_benefit_scan  # noqa: E402
+from sysperf.cost_benefit import (  # noqa: E402
+    CostBenefitReport,
+    CostBenefitRow,
+    run_cost_benefit_scan,
+)
 from sysperf.freezer_model import CACHED  # noqa: E402
 from sysperf.psi_dynamics import PsiBackpressureConfig, PsiDynamicsConfig  # noqa: E402
 from sysperf.reclaim_sim import MemorySimulator, SimConfig, SimProcess  # noqa: E402
@@ -42,6 +52,7 @@ SWAP_COST_ALL_BUDGET_MS = 1500.0  # 1000 轮 × 2 组 × 2 步（含 scope=all /
 COST_BENEFIT_GRID_BUDGET_MS = 2000.0  # 500 轮 × 2×2 网格（4 点 × 2 步 + pareto）
 COST_BENEFIT_ZRAM_GRID_BUDGET_MS = 2500.0  # 200 轮 × 4 轴 4 点网格（4 点 × 2 步 + 2 个 pareto + score）
 COST_BENEFIT_SWAP_IN_BUDGET_MS = 1500.0  # 1000 轮 × 单点扫描（1 点 × 2 步 + pareto）
+COST_BENEFIT_QUERIES_BUDGET_MS = 2500.0  # 2 000 轮 × 走查 I 4 行查询 + 500 轮 × 24 行合成表查询
 
 E_STEPS = [(0, 350), (1_000, 350)]
 
@@ -346,11 +357,120 @@ def bench_cost_benefit_swap_in() -> None:
     check_budget("cost_benefit_swap_in", elapsed, COST_BENEFIT_SWAP_IN_BUDGET_MS, detail)
 
 
+# ---------------------------------------------------------------------------
+# 查询层吞吐：CostBenefitReport.pareto / score（已迁 whatif_query.py 公共层）
+# ---------------------------------------------------------------------------
+
+SYNTH_ROWS = 24  # 合成权衡表行数（peak_some = 20 + i 递增、compress_ms = 24 − i 递减）
+
+
+def _synthetic_report(n: int = SYNTH_ROWS) -> CostBenefitReport:
+    """24 行合成代价-收益表：逐行权衡互不支配；查询只读 `rows`，`grid` 传 None。"""
+    rows = tuple(
+        CostBenefitRow(
+            some_threshold=6.0 + i,
+            swap_cost_some_per_mb=0.0,
+            peak_some=20.0 + i,
+            swapped_kb=1_000,
+            backpressure_swapped_kb=0,
+            reclaimed_file_kb=0,
+            compress_ms=24.0 - i,
+            backpressure_compress_ms=0.0,
+            kills=0,
+            backpressure_steps=0,
+        )
+        for i in range(n)
+    )
+    return CostBenefitReport(
+        grid=None,  # type: ignore[arg-type]
+        some_thresholds=tuple(6.0 + i for i in range(n)),
+        swap_cost_some_per_mb=(0.0,),
+        rows=rows,
+    )
+
+
+def bench_cost_benefit_queries() -> None:
+    """查询层吞吐：2 000 轮 × 走查 I 4 行报告 + 500 轮 × 24 行合成权衡表（pareto / pareto maximize / score）。"""
+    report_i = run_cost_benefit_scan(
+        _zram_cfg(),
+        lambda: [_e_process()],
+        E_STEPS,
+        some_thresholds=(6.0,),
+        swap_cost_some_per_mb=(2.5,),
+        zram_limit_kb=(300, 2_000),
+        compress_ratio=(2.0, 4.0),
+        free_kb=600,
+    )
+    synth = _synthetic_report()
+    iterations_i = 2_000
+    iterations_synth = 500
+    front_total = 0
+    score_q_total = 0
+    start = time.perf_counter()
+    for _ in range(iterations_i):
+        # 走查 I：默认前沿 [p1]；maximize zram_peak_kb 前沿 [p1, p3]；
+        #   maximize 排名 p1 0.744417 → p3 1.0 → p2 / p4 1.329693；total_reclaimed maximize p3 0.0 → p1 1.0
+        front = report_i.pareto()
+        assert [(r.zram_limit_kb, r.compress_ratio) for r in front] == [(300, 2.0)]
+        front_zmax = report_i.pareto(
+            ("peak_some", "zram_peak_kb"), maximize=("zram_peak_kb",)
+        )
+        assert [(r.zram_limit_kb, r.compress_ratio) for r in front_zmax] == [
+            (300, 2.0),
+            (2_000, 2.0),
+        ]
+        ranked = report_i.score(
+            {"peak_some": 1.0, "zram_peak_kb": 1.0}, maximize=("zram_peak_kb",)
+        )
+        assert [s for _, s in ranked] == [0.744417, 1.0, 1.329693, 1.329693]
+        assert (ranked[0][0].zram_limit_kb, ranked[0][0].compress_ratio) == (300, 2.0)
+        ranked_rec = report_i.score(
+            {"total_reclaimed_kb": 1.0}, maximize=("total_reclaimed_kb",)
+        )
+        assert [s for _, s in ranked_rec] == [0.0, 0.67, 0.67, 1.0]
+        assert (
+            ranked_rec[0][0].zram_limit_kb,
+            ranked_rec[0][0].compress_ratio,
+        ) == (2_000, 2.0)
+        front_total += len(front) + len(front_zmax)
+        score_q_total += round(ranked[0][1] * 1_000_000)
+    for _ in range(iterations_synth):
+        # 合成 24 行表：minimize 两指标 → 24 行全在前沿；maximize compress_ms → 第 0 行支配其余；
+        #   score = 2i/23（首 0.0、i=11 0.956522、i=12 1.043478、末 2.0）
+        front_all = synth.pareto(("peak_some", "compress_ms"))
+        assert len(front_all) == SYNTH_ROWS
+        front_best = synth.pareto(
+            ("peak_some", "compress_ms"), maximize=("compress_ms",)
+        )
+        assert len(front_best) == 1 and front_best[0] is synth.rows[0]
+        ranked_synth = synth.score(
+            {"peak_some": 1.0, "compress_ms": 1.0}, maximize=("compress_ms",)
+        )
+        assert ranked_synth[0][1] == 0.0 and ranked_synth[11][1] == 0.956522
+        assert ranked_synth[12][1] == 1.043478 and ranked_synth[-1][1] == 2.0
+        front_total += len(front_all) + len(front_best)
+        score_q_total += round(ranked_synth[-1][1] * 1_000_000)
+    elapsed = (time.perf_counter() - start) * 1000.0
+
+    assert front_total == 3 * iterations_i + (SYNTH_ROWS + 1) * iterations_synth
+    assert score_q_total == 744417 * iterations_i + 2_000_000 * iterations_synth
+    detail = (
+        f"{iterations_i} iterations x walkthrough I 4-row report (pareto + pareto maximize + "
+        f"2 score) + {iterations_synth} iterations x {SYNTH_ROWS}-row synthetic trade-off table "
+        f"(pareto {SYNTH_ROWS}-row front + pareto maximize + score), "
+        f"avg {elapsed / (iterations_i + iterations_synth) * 1000.0:.2f} us/iter; "
+        f"i_front=1 i_front_zmax=2 i_top_score=0.744417 i_rec_top=0.0 "
+        f"synth_front={SYNTH_ROWS} synth_front_max=1 synth_mid=0.956522 synth_last=2.0"
+    )
+    check_budget("cost_benefit_queries", elapsed, COST_BENEFIT_QUERIES_BUDGET_MS, detail)
+
+
 def main() -> int:
     bench_swap_cost_all_rounds()
     bench_cost_benefit_grid()
     bench_cost_benefit_zram_grid()
     bench_cost_benefit_swap_in()
+    bench_cost_benefit_queries()
     if failures:
         print("BENCH COST_BENEFIT FAILED: " + "; ".join(failures))
         return 1
