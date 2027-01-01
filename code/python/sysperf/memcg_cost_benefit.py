@@ -1,22 +1,29 @@
-"""cgroup v2 限额的代价-收益预设扫描：`memory.high` × 共享 zram 上限（可选压缩代价 / 压缩比）。
+"""cgroup v2 限额的代价-收益预设扫描：`memory.high` × 共享 zram 上限（可选压缩代价 / 压缩比 / 换入代价）。
 
-对应知识点：`knowledge/04-cgroup-v1-v2.md` 第 4.4 节；`knowledge/12-end-to-end-reclaim-simulation.md` 第 8 节。
+对应知识点：`knowledge/04-cgroup-v1-v2.md` 第 4.4 / 4.7 节；`knowledge/12-end-to-end-reclaim-simulation.md` 第 8 节。
 
 `memcg_whatif.py` 回答的是「换一个限额取值会怎样」，但真机调 `memory.high` 时只看 `free_kb` 会漏掉代价：
 把后台组钉在 `high=1 000` 虽然宿主 `free` 更高、组峰值更低，代价是更多的节流步数（`throttled_steps`，分配被放慢）
 和更多的 zram 换出（`swapped_kb` → 压缩 CPU 耗时 `compress_ms`、换出叠加的 some `swap_cost_some`）。
+本轮再把 4.6 的组内换入（swap-in）代价也记进同一本账：换入 `swap_in_kb` 带来的解压 CPU 耗时 `swap_in_ms`、
+叠加到该组 some 的 `swap_in_cost_some`，以及「换入 → 又超 high → 又换出」的抖动（`high_events` / PSI 峰值抬升）。
 本模块在 `run_memcg_grid` 之上做一层「代价-收益预设」：
 
 - 固定 2 个轴：`group.<组名>.high_kb`（限额，越低调得越紧）× `memcg.zram_limit_kb`（全机共享 zram 上限）；
-- 可选追加 2 个代价/配置轴：`memcg.compress_ms_per_mb`（压缩代价系数，把换出量折成 CPU 毫秒）、
+- 可选追加 2 个换出代价 / 配置轴：`memcg.compress_ms_per_mb`（压缩代价系数，把换出量折成 CPU 毫秒）、
   `memcg.compress_ratio`（压缩比，换出同样的原始页占更少 zram、省更多宿主 `free`）；
+- 可选追加 3 个换入轴（4.7）：`memcg.swap_in_kb_per_group_per_step`（每组每步换入预算）、
+  `memcg.swap_in_decompress_ms_per_mb`（解压耗时系数）、`memcg.swap_in_cost_some_per_mb`（换入 some 代价系数）；
 - 每个网格点展开成一行 `MemcgCostBenefitRow`：收益侧 `group_peak_usage_kb`（组入口峰值，越低越好）/
   `free_floor_kb`（全程宿主空闲最低点，越高越好）/ `reclaimed_file_kb` / `swapped_kb` / `total_reclaimed_kb`；
   代价侧 `throttled_steps`（节流步数）/ `high_events` / `compress_ms`（换出压缩耗时 ms）/
-  `swap_cost_some`（换出叠加到该组 some avg10 的增量）/ `oom_kills`（跨组 OOM kill 总数）；
+  `swap_cost_some`（换出叠加到该组 some avg10 的增量）/ `oom_kills`（跨组 OOM kill 总数）/
+  `swap_in_kb`（换入原始匿名页 kB）/ `swap_in_ms`（换入解压耗时 ms）/ `swap_in_cost_some`（换入叠加 some）/
+  `total_swap_ms`（= `compress_ms + swap_in_ms`，换出 + 换入 CPU 耗时合计）；
   体验侧 `psi_peak_some_avg10`（该组 PSI some 峰值）/ `zram_peak_kb`；另存本点的 `compress_ms_per_mb` /
-  `compress_ratio`（没扫该轴时取 `base` 配置值）；
-- `MemcgCostBenefitReport` 提供 `find(high_kb, zram_limit_kb, *, compress_ms_per_mb=None, compress_ratio=None)`、
+  `compress_ratio` 与 3 个 `swap_in_*` 轴快照（没扫该轴时取 `base` 配置值）；
+- `MemcgCostBenefitReport` 提供 `find(high_kb, zram_limit_kb, *, compress_ms_per_mb=None, compress_ratio=None,
+  swap_in_kb_per_group_per_step=None, swap_in_decompress_ms_per_mb=None, swap_in_cost_some_per_mb=None)`、
   `pareto(metrics=PARETO_METRICS, maximize=())`、`score(weights, maximize=())` 与 `grid`（底层的
   `MemcgWhatIfResult`，可继续做 `marginal / pivot / pivot_n`）；`pareto` / `score` 直接委托公共查询层
   `whatif_query.py`（与 `lmkd_whatif` / `memcg_whatif` 同一份实现，报错文案与边界一致，见 knowledge/12 7.15）。
@@ -43,6 +50,9 @@ HIGH_KB_AXIS_TEMPLATE = "group.{group}.high_kb"
 ZRAM_LIMIT_AXIS = "memcg.zram_limit_kb"
 COMPRESS_MS_AXIS = "memcg.compress_ms_per_mb"
 COMPRESS_RATIO_AXIS = "memcg.compress_ratio"
+SWAP_IN_BUDGET_AXIS = "memcg.swap_in_kb_per_group_per_step"
+SWAP_IN_DECOMPRESS_AXIS = "memcg.swap_in_decompress_ms_per_mb"
+SWAP_IN_COST_SOME_AXIS = "memcg.swap_in_cost_some_per_mb"
 
 # 默认帕累托指标：组峰值（收益）+ 节流步数（CPU 节流代价）+ 压缩耗时（换出 CPU 代价），全部越小越好
 PARETO_METRICS: Tuple[str, ...] = (
@@ -51,8 +61,14 @@ PARETO_METRICS: Tuple[str, ...] = (
     "compress_ms",
 )
 
-# report.find 里按固定顺序补全的「可选轴」
-OPTIONAL_AXES: Tuple[str, ...] = ("compress_ms_per_mb", "compress_ratio")
+# report.find 里按固定顺序补全的「可选轴」（含 4.7 的 3 条换入轴）
+OPTIONAL_AXES: Tuple[str, ...] = (
+    "compress_ms_per_mb",
+    "compress_ratio",
+    "swap_in_kb_per_group_per_step",
+    "swap_in_decompress_ms_per_mb",
+    "swap_in_cost_some_per_mb",
+)
 
 
 @dataclass(frozen=True)
@@ -74,11 +90,22 @@ class MemcgCostBenefitRow:
     zram_peak_kb: int  # 体验：全机 zram 峰值占用
     compress_ms_per_mb: float = 0.0  # 本点压缩代价系数（未扫该轴时取 base 配置）
     compress_ratio: float = 2.0  # 本点压缩比（未扫该轴时取 base 配置）
+    swap_in_kb: int = 0  # 代价：被扫组累计换入原始匿名页 kB（4.7）
+    swap_in_ms: float = 0.0  # 代价：被扫组换入解压 CPU 耗时（ms）
+    swap_in_cost_some: float = 0.0  # 代价：被扫组换入叠加到 some avg10 的增量（百分点）
+    swap_in_kb_per_group_per_step: int = 0  # 本点每组每步换入预算（未扫该轴时取 base 配置）
+    swap_in_decompress_ms_per_mb: float = 0.0  # 本点换入解压耗时系数（未扫该轴时取 base 配置）
+    swap_in_cost_some_per_mb: float = 0.0  # 本点换入 some 代价系数（未扫该轴时取 base 配置）
 
     @property
     def total_reclaimed_kb(self) -> int:
         """被扫组总共回收的内存 kB（文件页 + 换出原始匿名页）。"""
         return self.reclaimed_file_kb + self.swapped_kb
+
+    @property
+    def total_swap_ms(self) -> float:
+        """换出压缩 + 换入解压的 CPU 耗时合计（ms，`round(compress_ms + swap_in_ms, 3)`）。"""
+        return round(self.compress_ms + self.swap_in_ms, 3)
 
 
 def _row_summary(row: MemcgCostBenefitRow) -> Dict[str, Any]:
@@ -100,6 +127,10 @@ def _row_summary(row: MemcgCostBenefitRow) -> Dict[str, Any]:
         "psi_peak_some_avg10": row.psi_peak_some_avg10,
         "oom_kills": row.oom_kills,
         "zram_peak_kb": row.zram_peak_kb,
+        "swap_in_kb": row.swap_in_kb,
+        "swap_in_ms": row.swap_in_ms,
+        "swap_in_cost_some": row.swap_in_cost_some,
+        "total_swap_ms": row.total_swap_ms,
     }
 
 
@@ -124,6 +155,9 @@ def _row_view(row: MemcgCostBenefitRow) -> _RowView:
         "zram_limit_kb": row.zram_limit_kb,
         "compress_ms_per_mb": row.compress_ms_per_mb,
         "compress_ratio": row.compress_ratio,
+        "swap_in_kb_per_group_per_step": row.swap_in_kb_per_group_per_step,
+        "swap_in_decompress_ms_per_mb": row.swap_in_decompress_ms_per_mb,
+        "swap_in_cost_some_per_mb": row.swap_in_cost_some_per_mb,
     }
     return _RowView(params=params, summary=_row_summary(row), row=row)
 
@@ -139,6 +173,9 @@ class MemcgCostBenefitReport:
     rows: Tuple[MemcgCostBenefitRow, ...]
     compress_ms_per_mb: Tuple[float, ...] = ()
     compress_ratio: Tuple[float, ...] = ()
+    swap_in_kb_per_group_per_step: Tuple[int, ...] = ()
+    swap_in_decompress_ms_per_mb: Tuple[float, ...] = ()
+    swap_in_cost_some_per_mb: Tuple[float, ...] = ()
 
     def __len__(self) -> int:
         return len(self.rows)
@@ -155,17 +192,27 @@ class MemcgCostBenefitReport:
         *,
         compress_ms_per_mb: Optional[float] = None,
         compress_ratio: Optional[float] = None,
+        swap_in_kb_per_group_per_step: Optional[int] = None,
+        swap_in_decompress_ms_per_mb: Optional[float] = None,
+        swap_in_cost_some_per_mb: Optional[float] = None,
     ) -> MemcgCostBenefitRow:
         """按轴取值查唯一的行；未给的可选轴不参与匹配。
 
         - 给了不存在的取值 → `KeyError`；
-        - 没给齐可选轴且匹配到多行 → `ValueError`（提示补全 `compress_ms_per_mb` / `compress_ratio`）。
+        - 没给齐可选轴且匹配到多行 → `ValueError`（提示补全 `OPTIONAL_AXES` 里的其余轴，
+          含 `compress_ms_per_mb` / `compress_ratio` 与 3 个 `swap_in_*` 轴）。
         """
         wanted: Dict[str, Any] = {"high_kb": high_kb, "zram_limit_kb": zram_limit_kb}
         if compress_ms_per_mb is not None:
             wanted["compress_ms_per_mb"] = compress_ms_per_mb
         if compress_ratio is not None:
             wanted["compress_ratio"] = compress_ratio
+        if swap_in_kb_per_group_per_step is not None:
+            wanted["swap_in_kb_per_group_per_step"] = swap_in_kb_per_group_per_step
+        if swap_in_decompress_ms_per_mb is not None:
+            wanted["swap_in_decompress_ms_per_mb"] = swap_in_decompress_ms_per_mb
+        if swap_in_cost_some_per_mb is not None:
+            wanted["swap_in_cost_some_per_mb"] = swap_in_cost_some_per_mb
         matched = [
             row
             for row in self.rows
@@ -246,6 +293,18 @@ def _row_from_point(
             COMPRESS_MS_AXIS, base_config.compress_ms_per_mb
         ),
         compress_ratio=params.get(COMPRESS_RATIO_AXIS, base_config.compress_ratio),
+        swap_in_kb=summary[f"{prefix}swap_in_kb"],
+        swap_in_ms=summary[f"{prefix}swap_in_ms"],
+        swap_in_cost_some=summary[f"{prefix}swap_in_cost_some"],
+        swap_in_kb_per_group_per_step=params.get(
+            SWAP_IN_BUDGET_AXIS, base_config.swap_in_kb_per_group_per_step
+        ),
+        swap_in_decompress_ms_per_mb=params.get(
+            SWAP_IN_DECOMPRESS_AXIS, base_config.swap_in_decompress_ms_per_mb
+        ),
+        swap_in_cost_some_per_mb=params.get(
+            SWAP_IN_COST_SOME_AXIS, base_config.swap_in_cost_some_per_mb
+        ),
     )
 
 
@@ -259,17 +318,24 @@ def run_memcg_cost_benefit_scan(
     zram_limit_kb: Sequence[int] = DEFAULT_ZRAM_LIMIT_KB,
     compress_ms_per_mb: Optional[Sequence[float]] = None,
     compress_ratio: Optional[Sequence[float]] = None,
+    swap_in_kb_per_group_per_step: Optional[Sequence[int]] = None,
+    swap_in_decompress_ms_per_mb: Optional[Sequence[float]] = None,
+    swap_in_cost_some_per_mb: Optional[Sequence[float]] = None,
     config: Optional[MemcgConfig] = None,
     free_kb: int = 0,
     max_points: int = DEFAULT_MAX_POINTS,
 ) -> MemcgCostBenefitReport:
-    """扫 `group.<组名>.high_kb × memcg.zram_limit_kb`（可选追加压缩代价 / 压缩比轴），展开成代价-收益账本。
+    """扫 `group.<组名>.high_kb × memcg.zram_limit_kb`（可选追加换出 / 换入代价轴），展开成代价-收益账本。
 
     - `group`：被扫限额的组名，必须出现在 `base_groups` 里（否则 `ValueError("未知的组: ...")`）；
     - `high_kb` / `zram_limit_kb`：两个必扫轴的取值序列（默认 `(0, 1 000, 1 600)` / `(0, 1 000)`），
       空序列 → `ValueError("<名> 不能为空")`；
     - `compress_ms_per_mb` / `compress_ratio`：可选代价 / 配置轴（`None` = 不扫，所有行取 `config` 的基准值；
-      空序列 → `ValueError`）；其余校验（空轴、未知组、非法组合 `参数组合 {...} 非法: ...`、超 `max_points`）
+      空序列 → `ValueError`）；`swap_in_kb_per_group_per_step` / `swap_in_decompress_ms_per_mb` /
+      `swap_in_cost_some_per_mb`：4.7 的可选换入轴（`None` = 不扫、行里取 `config` 的基准值；空序列 →
+      `ValueError("<名> 不能为空")`）；轴顺序固定：`high_kb → zram_limit_kb → [compress_ms_per_mb] →
+      [compress_ratio] → [swap_in_kb_per_group_per_step] → [swap_in_decompress_ms_per_mb] →
+      [swap_in_cost_some_per_mb]`；其余校验（空轴、未知组、非法组合 `参数组合 {...} 非法: ...`、超 `max_points`）
       由 `run_memcg_grid` 给出；
     - 底层回放仍是 `run_memcg_grid`（每点新建成员账本、回放同一 `steps`），结果放在 `report.grid`。
     """
@@ -292,6 +358,21 @@ def run_memcg_cost_benefit_scan(
         ratio_values = tuple(compress_ratio)
         if not ratio_values:
             raise ValueError("compress_ratio 不能为空")
+    budget_values: Optional[Tuple[int, ...]] = None
+    if swap_in_kb_per_group_per_step is not None:
+        budget_values = tuple(swap_in_kb_per_group_per_step)
+        if not budget_values:
+            raise ValueError("swap_in_kb_per_group_per_step 不能为空")
+    decompress_values: Optional[Tuple[float, ...]] = None
+    if swap_in_decompress_ms_per_mb is not None:
+        decompress_values = tuple(swap_in_decompress_ms_per_mb)
+        if not decompress_values:
+            raise ValueError("swap_in_decompress_ms_per_mb 不能为空")
+    in_some_values: Optional[Tuple[float, ...]] = None
+    if swap_in_cost_some_per_mb is not None:
+        in_some_values = tuple(swap_in_cost_some_per_mb)
+        if not in_some_values:
+            raise ValueError("swap_in_cost_some_per_mb 不能为空")
 
     axes: Dict[str, Sequence[Any]] = {
         HIGH_KB_AXIS_TEMPLATE.format(group=group): highs,
@@ -301,6 +382,12 @@ def run_memcg_cost_benefit_scan(
         axes[COMPRESS_MS_AXIS] = cost_values
     if ratio_values is not None:
         axes[COMPRESS_RATIO_AXIS] = ratio_values
+    if budget_values is not None:
+        axes[SWAP_IN_BUDGET_AXIS] = budget_values
+    if decompress_values is not None:
+        axes[SWAP_IN_DECOMPRESS_AXIS] = decompress_values
+    if in_some_values is not None:
+        axes[SWAP_IN_COST_SOME_AXIS] = in_some_values
 
     grid = run_memcg_grid(
         base_groups,
@@ -323,4 +410,11 @@ def run_memcg_cost_benefit_scan(
         rows=rows,
         compress_ms_per_mb=cost_values if cost_values is not None else (),
         compress_ratio=ratio_values if ratio_values is not None else (),
+        swap_in_kb_per_group_per_step=budget_values if budget_values is not None else (),
+        swap_in_decompress_ms_per_mb=(
+            decompress_values if decompress_values is not None else ()
+        ),
+        swap_in_cost_some_per_mb=(
+            in_some_values if in_some_values is not None else ()
+        ),
     )

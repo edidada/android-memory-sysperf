@@ -1,7 +1,7 @@
 # 04 Cgroup v1 / v2 与内存控制
 
 > JD 能力点：理解 cgroup v1/v2，结合 PSI 做进程组内存治理。
-> 对应代码验证：`code/python/sysperf/cgroup.py`（解析 `memory.events` 与 `/proc/<pid>/cgroup`）；`code/python/sysperf/memcg.py`（per-group 内存控制模型：`memory.high` 节流 / `memory.max` 组内 OOM / `memory.oom.group` 整组 OOM 击杀 / 按组 PSI / 换出代价 `compress_ms` · `swap_cost_some` / 换入代价 `swap_in_kb` · `swap_in_ms` · `swap_in_cost_some`，见第 4.2、4.5、4.6 节）；`code/python/sysperf/memcg_whatif.py`（限额调参 what-if 扫描：`memory.high` / `memory.max` / `memory.oom.group` / 共享 zram 上限 / 压缩比 / 换出代价系数 / 换入预算与换入代价系数，见第 4.3、4.5、4.6 节）；`code/python/sysperf/memcg_cost_benefit.py`（限额的代价-收益预设扫描与帕累托 / 评分，见第 4.4 节）；`code/python/sysperf/whatif_query.py`（what-if 查询层公共实现，与 `lmkd_whatif` 共用，见 knowledge/12 第 7.15 节）。
+> 对应代码验证：`code/python/sysperf/cgroup.py`（解析 `memory.events` 与 `/proc/<pid>/cgroup`）；`code/python/sysperf/memcg.py`（per-group 内存控制模型：`memory.high` 节流 / `memory.max` 组内 OOM / `memory.oom.group` 整组 OOM 击杀 / 按组 PSI / 换出代价 `compress_ms` · `swap_cost_some` / 换入代价 `swap_in_kb` · `swap_in_ms` · `swap_in_cost_some`，见第 4.2、4.5、4.6 节）；`code/python/sysperf/memcg_whatif.py`（限额调参 what-if 扫描：`memory.high` / `memory.max` / `memory.oom.group` / 共享 zram 上限 / 压缩比 / 换出代价系数 / 换入预算与换入代价系数，见第 4.3、4.5、4.6 节）；`code/python/sysperf/memcg_cost_benefit.py`（限额的代价-收益预设扫描与帕累托 / 评分：换出代价 `compress_ms` · `swap_cost_some` + 换入代价 `swap_in_kb` · `swap_in_ms` · `swap_in_cost_some` · `total_swap_ms` 与 `memcg.swap_in_kb_per_group_per_step` / `swap_in_decompress_ms_per_mb` / `swap_in_cost_some_per_mb` 三条可选换入轴，见第 4.4、4.7 节）；`code/python/sysperf/whatif_query.py`（what-if 查询层公共实现，与 `lmkd_whatif` 共用，见 knowledge/12 第 7.15 节）。
 
 ## 1. cgroup 是什么
 
@@ -381,7 +381,8 @@ some 峰值 45.0 → 46.25（full 峰值 24.0 不变）、末态 16.5 → 16.75�
   `swap_cost_some` 经 `add_some` 线性叠加并受 `some_max` 封顶，不改变 full 与连续 direct 计数；
 - 与 `reclaim_sim` 的 `SwapCostModel` / `SwapInModel` 同公式同顺序，但对象不同：这里叠加在**该组**的 per-cgroup PSI 上，不是全机 `/proc/pressure/memory`；
   换入路径与换入代价已按同口径接到组内（`swap_in_kb_per_group_per_step` / `swap_in_decompress_ms_per_mb` / `swap_in_cost_some_per_mb`，
-  走查 U / V 见 4.6），整机侧 `SwapInConfig`（`SimConfig.swap_in`，knowledge/12 7.13）仍是全局口径；
+  走查 U / V 见 4.6），整机侧 `SwapInConfig`（`SimConfig.swap_in`，knowledge/12 7.13）仍是全局口径；换入代价已并入本账本
+  （`swap_in_kb / swap_in_ms / swap_in_cost_some / total_swap_ms` 与 `memcg.swap_in_*` 三条可选轴，走查 W / X / Y 见 4.7）；
 - `pareto / score` 仍在本网格内做支配比较 / min–max 归一化（跨网格不可比），`pareto` 为 O(n²·d) 暴力、无剪枝；`max_points=256` 护栏同 4.3；
 - 系数 5.12 ms/MB、2.56 点/MB 与 knowledge/12 走查 H / L 同口径，都是教学取值，不是真机标定。
 
@@ -614,8 +615,77 @@ anon 300，CACHED，swapped 200，zram 100）、`app_ui`（902，adj 300，anon 
 - `orig_backed = min(swapped_kb, ceil(zram_kb × ratio))`：构造成员时若 `zram_kb` 与 `swapped_kb` 不自洽（例如 `swapped_kb=0` 但 `zram_kb>0`），换入 0、不会凭空换出页来；
 - 换入的 `swap_in_ms` 只记 CPU 时间账，不影响 PSI 与内存台账（与 `compress_ms` 同口径）；换入的「非解压」代价只有 `swap_in_cost_some` 叠加 some；
 - 换入不会跨组（与 `memory.low` / 整机回收一样不做组间协调），也没有 `reclaim_sim` 的整机水位 / LMKD 联动；
-- 数值均为教学取值下的确定性回放（`tests/test_memcg_swap_in.py` 7 例 + `bench_memcg.py` 第 4 项 `memcg_swap_in_cycle`、第 5 项 `memcg_swap_in_thrash_cycle` +
+- 数值均为教学取值下的确定性回放（`tests/test_memcg_swap_in.py` 9 例 + `bench_memcg.py` 第 4 项 `memcg_swap_in_cycle`、第 5 项 `memcg_swap_in_thrash_cycle` +
   `bench_memcg_whatif.py` 第 5 项 `memcg_whatif_swap_in_axis`），不是真机标定。
+
+### 4.7 代价-收益账本接入换入（swap-in）代价：`memcg.swap_in_*` 三条可选轴 + 走查 W / X / Y
+
+4.4 的 `memcg_cost_benefit.py` 原来只把换出代价（`compress_ms` / `swap_cost_some`）记进账本；4.6 给 `memcg.py` 接上组内换入之后，
+同一本「限额换来的宿主 free 值不值」的账必须把换入的代价也算上：换入量 `swap_in_kb`、解压 CPU 耗时 `swap_in_ms`、叠加到该组 some 的
+`swap_in_cost_some`，以及「换入 → 又超 high → 又换出」的抖动（`high_events` / `psi_peak_some_avg10` 抬升）。本轮把 `MemcgCostBenefitRow`
+扩 9 个字段 + 1 个派生属性，把 `memcg.swap_in_kb_per_group_per_step` / `memcg.swap_in_decompress_ms_per_mb` /
+`memcg.swap_in_cost_some_per_mb` 做成 3 条可选换入轴（`report.find` 的 `OPTIONAL_AXES` 同步扩到 5 条）。
+
+**对象与口径**
+
+| 改动 | 口径 / 行为 |
+| --- | --- |
+| `MemcgCostBenefitRow.swap_in_kb / swap_in_ms / swap_in_cost_some` | 把被扫组回放 `summary()` 的 `group.<组名>.swap_in_kb / swap_in_ms / swap_in_cost_some` 原样搬进行（默认 `0 / 0.0 / 0.0`） |
+| `MemcgCostBenefitRow.swap_in_kb_per_group_per_step / swap_in_decompress_ms_per_mb / swap_in_cost_some_per_mb` | 本点 3 个换入轴快照：扫了该轴取轴取值，没扫该轴取 `config` 的基准值（`base_config.swap_in_*`） |
+| `MemcgCostBenefitRow.total_swap_ms`（property） | `round(compress_ms + swap_in_ms, 3)`：换出压缩 + 换入解压的 CPU 耗时合计；登记进 `_row_summary`，可作 `pareto` / `score` 指标名 |
+| `run_memcg_cost_benefit_scan(..., swap_in_kb_per_group_per_step=None, swap_in_decompress_ms_per_mb=None, swap_in_cost_some_per_mb=None)` | 3 条可选换入轴；空序列 → `ValueError("<名> 不能为空")`；负预算 / 负系数 / NaN 经 `apply_axes` → `MemcgConfig` 校验报错，被网格包成 `参数组合 {...} 非法: ...`；轴顺序固定 `high_kb → zram_limit_kb → [compress_ms_per_mb] → [compress_ratio] → [swap_in_kb_per_group_per_step] → [swap_in_decompress_ms_per_mb] → [swap_in_cost_some_per_mb]`（`itertools.product` 顺序、最外层在前，超 `max_points` 仍由 `run_memcg_grid` 拦） |
+| `MemcgCostBenefitReport.swap_in_kb_per_group_per_step / swap_in_decompress_ms_per_mb / swap_in_cost_some_per_mb` | 报告级轴取值元组（未扫该轴 → `()`），进入 `axis_names` |
+| `report.find(high_kb, zram_limit_kb, *, …)` | 多给一个换入轴就多筛一层；没给齐可选轴且匹配多行 → `ValueError("… 匹配到 N 行，请补全其余轴: …")`；取值不存在 → `KeyError` |
+| `_row_summary` | 新增 `swap_in_kb / swap_in_ms / swap_in_cost_some / total_swap_ms` 四个指标名；`PARETO_METRICS` 不变（仍 `group_peak_usage_kb / throttled_steps / compress_ms`），已有 `grid.marginal / pivot / pivot_n` 汇总不变 |
+
+**走查 W（走查 U × 换入预算轴 {0, 100, 300}，3 点）**：组 `app`（high 由轴固定 1 000），`MemcgConfig(zram_limit_kb=600, compress_ratio=2.0)`（换入代价系数 0），`free_kb=3 000`，成员 `app_cache`（pid 601，adj 900，anon 800，CACHED），3 步 `(0) 601 +300 anon`、`(1 000) 空`、`(2 000) 空`；轴 `group.app.high_kb=(1 000,)` × `memcg.zram_limit_kb=(600,)` × `memcg.swap_in_kb_per_group_per_step=(0, 100, 300)`：
+
+| 预算 | 组峰值 | free 底 | 节流步 | high 事件 | 换出 | zram_peak | some 峰值 | `swap_in_kb` / `swap_in_ms` / `swap_in_cost_some` / `total_swap_ms` |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 0 | 1 100 | 2 750 | 0 | 1 | 100 | 50 | 15.0 | 0 / 0.0 / 0.0 / 0.0 |
+| 100 | 1 100 | 2 750 | 0 | 3 | 300 | 50 | 45.0 | 200 / 0.0 / 0.0 / 0.0 |
+| 300 | 1 100 | 2 750 | 0 | 3 | 300 | 50 | 45.0 | 200 / 0.0 / 0.0 / 0.0 |
+
+读表：预算 100 kB 已把可换回的页换完，100 与 300 两行除轴快照外逐字段相同（主效应在 0 → 100 处跳变）；预算 0 行的 `swap_in_kb=0`、`high_events=1`、`some 峰值=15.0`，在
+`pareto(("high_events", "psi_peak_some_avg10"))` 与 `pareto(("swap_in_kb", "swap_in_ms", "swap_in_cost_some"))` 里支配另外两点；默认三指标（组峰值 / 节流 / 压缩耗时）三行向量都是 `(1 100, 0, 0.0)` → 只留预算 0 行。
+从「换出越多、宿主 free 越有保障」的收益最大化视角看 `pareto(("psi_peak_some_avg10", "swapped_kb"), maximize=("swapped_kb",))` → 预算 0 行 `(15.0, 100)` 与预算 100 行 `(45.0, 300)` 两行（300 行与 100 行同向量被 100 行支配）。
+`score({"psi_peak_some_avg10": 1.0})` 与 `score({"swap_in_kb": 1.0})` 都是 `[0.0, 1.0, 1.0]`（按网格顺序）；`grid.values("group.app.swap_in_kb") == [0, 200, 200]`、`grid.marginal("memcg.swap_in_kb_per_group_per_step", "group.app.high_events") == {0: 1.0, 100: 3.0, 300: 3.0}`（与 4.6 what-if 同口径）。
+
+**走查 X（走查 V × 解压耗时 × some 代价，2 × 2 = 4 点）**：走查 V 的组 `app`（无限额）+ 4 个成员（初始常驻 800、zram 550），base 配置 `MemcgConfig(zram_limit_kb=2 000, compress_ratio=2.0, swap_in_kb_per_group_per_step=400, swap_in_decompress_ms_per_mb=5.12, swap_in_cost_some_per_mb=2.56)`、`free_kb=4 000`、4 步空 charge；轴 `group.app.high_kb=(0,)` × `memcg.zram_limit_kb=(2 000,)` × `memcg.swap_in_decompress_ms_per_mb=(0.0, 5.12)` × `memcg.swap_in_cost_some_per_mb=(0.0, 2.56)`（乘积顺序）：
+
+| 解压系数 | some 系数 | 组峰值 | free 底 | some 峰值 | zram_peak | `swap_in_kb` | `swap_in_ms` | `swap_in_cost_some` | `total_swap_ms` |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 0.0 | 0.0 | 1 900 | 3 450 | 0.0 | 550 | 1 100 | 0.0 | 0.0 | 0.0 |
+| 0.0 | 2.56 | 1 900 | 3 450 | 1.5 | 550 | 1 100 | 0.0 | 2.75 | 0.0 |
+| 5.12 | 0.0 | 1 900 | 3 450 | 0.0 | 550 | 1 100 | 5.5 | 0.0 | 5.5 |
+| 5.12 | 2.56 | 1 900 | 3 450 | 1.5 | 550 | 1 100 | 5.5 | 2.75 | 5.5 |
+
+读表：4 行内存账面完全一致（组峰值 1 900 / free 底 3 450 / zram_peak 550 / 换入 1 100、无换出代价、high·max·oom 事件全 0），**解压耗时轴只动 `swap_in_ms` 与 `total_swap_ms`（5.5）**，**some 代价轴只动 `swap_in_cost_some`（2.75）与 `psi_peak_some_avg10`（1.5）**；
+行里的换入预算快照取 base 配置 400（未扫该轴），未扫的压缩轴回退 base（0.0 / 2.0）。`score({"swap_in_ms": 1.0, "swap_in_cost_some": 1.0})` → `[0.0, 1.0, 1.0, 2.0]`（`(5.12, 0.0)` 与 `(0.0, 2.56)` 同分 1.0，按网格顺序）；`score({"total_swap_ms": 1.0})` → `[0.0, 0.0, 1.0, 1.0]`；
+`find(0, 2 000)` 与 `find(0, 2 000, swap_in_decompress_ms_per_mb=5.12)` 均报「请补全其余轴」（4 行 / 2 行），两轴都补才唯一：`swap_in_ms=5.5 / swap_in_cost_some=2.75 / some 峰值=1.5`。
+不扫任何换入轴时（单点走查 V 报告）行直接带出 base 配置的代价：`swap_in_kb=1 100 / swap_in_ms=5.5 / swap_in_cost_some=2.75 / total_swap_ms=5.5`（`psi_peak_some_avg10=1.5`、组峰值 1 900、free 底 3 450）；base 配置为默认（换入预算 0）时换入指标全 0、组占用停在初始常驻 800、`free_floor_kb=4 000`、`zram_peak_kb=550`。
+
+**走查 Y（`group.app.high_kb ∈ {0, 1 000}` × `memcg.swap_in_kb_per_group_per_step ∈ {0, 300}`，2 × 2 = 4 点）**：走查 U 场景，`MemcgConfig(zram_limit_kb=600, compress_ratio=2.0)`、`free_kb=3 000`，轴 `group.app.high_kb=(0, 1 000)` × `memcg.zram_limit_kb=(600,)` × `memcg.swap_in_kb_per_group_per_step=(0, 300)`：
+
+| `high_kb` | 预算 | 组峰值 | free 底 | high 事件 | 换出 | some 峰值 | zram_peak | `swap_in_kb` |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 0（不设） | 0 | 1 100 | 2 700 | 0 | 0 | 0.0 | 0 | 0 |
+| 0（不设） | 300 | 1 100 | 2 700 | 0 | 0 | 0.0 | 0 | 0 |
+| 1 000 | 0 | 1 100 | 2 750 | 1 | 100 | 15.0 | 50 | 0 |
+| 1 000 | 300 | 1 100 | 2 750 | 3 | 300 | 45.0 | 50 | 200 |
+
+读表：不设 `memory.high` 两行完全等价（charge 后 1 100 不超限 → 零换出、zram 里没有可换回的页 → 零事件 / 零 PSI，free 底 2 700、常驻全留 1 100）；
+设 `high=1 000` 后换出 100 → free 底 +50（2 700 → 2 750）；**再给换入预算 300 只多抖出 200 kB 换入 / 300 kB 换出，free 底仍是 2 750，代价是 high 事件 1 → 3、some 峰值 15.0 → 45.0**——收益（free 底）在 `high=1 000`、预算 0 处已经拿满，预算 300 是纯代价。
+`pareto(("psi_peak_some_avg10", "free_floor_kb"), maximize=("free_floor_kb",))` → 不设 high 行 `(0.0, 2 700)` 与 `high=1 000 + 预算 0` 行 `(15.0, 2 750)` 两行（`high=1 000 + 预算 300` 行 `(45.0, 2 750)` 被前者支配）；默认三指标四行向量相同 → 只留 `(0, 0)` 行。
+`score({"psi_peak_some_avg10": 1.0})` → `[0.0, 0.0, 0.333333, 1.0]`；`score({"free_floor_kb": 1.0}, maximize=("free_floor_kb",))` → 不设 high 两行 1.0（最差）、设 high 两行 0.0；`score({"psi_peak_some_avg10": 1.0, "free_floor_kb": 1.0}, maximize=("free_floor_kb",))` → `(1 000, 0)` 行 0.333333 排第一、其余三行 1.0（`(0, 0)` 的 some 归一化 0.0 + free 最差 1.0 = 1.0，`(1 000, 300)` 的 1.0 + 0.0 = 1.0）。
+`grid.marginal("group.app.high_kb", "free_floor_kb") == {0: 2 700.0, 1 000: 2 750.0}`、`grid.marginal("memcg.swap_in_kb_per_group_per_step", "group.app.psi_peak_some_avg10") == {0: 7.5, 300: 22.5}`、`grid.marginal("memcg.swap_in_kb_per_group_per_step", "group.app.high_events") == {0: 0.5, 300: 1.5}`、`grid.pivot("group.app.high_kb", "memcg.swap_in_kb_per_group_per_step", "group.app.high_events") == {(0, 0): 0.0, (0, 300): 0.0, (1 000, 0): 1.0, (1 000, 300): 3.0}`。
+
+**边界与教学简化**
+
+- 换入代价只进账本与 PSI 峰值（`swap_in_cost_some` 叠加 some → 抬 `psi_peak_some_avg10`），不改内存台账（与 4.4 / 4.6 同口径）；`total_swap_ms` 只是「压缩 + 解压」两项 CPU 耗时相加，不含并发、IO 等待与 zram 读延迟；
+- 换入轴扫的是 `memcg.swap_in_*` 三个全局配置字段（不是按组覆盖）；换入抖动仍由 4.6 的「换入视同 charge」机制产生，不是按访问热度的事件驱动；
+- 走查 X 的 4 行在内存账面完全相同，`pareto(("swap_in_ms", "swap_in_cost_some"))` 只剩 `(0.0, 0.0)` 行——要看换入代价的取舍得用 `score` 或 `pareto(..., maximize=("swapped_kb",))` 这类「收益最大化」组合（走查 W / Y）；
+- 数值均为教学取值下的确定性回放（`tests/test_memcg_cost_benefit_swap_in.py` 7 例 + `bench_memcg_cost_benefit.py` 第 3 项 `memcg_cost_swap_in`），不是真机标定。
 
 ## 5. 实操
 
@@ -642,6 +712,7 @@ adb shell cat /proc/cgroups                       # 查看各控制器启用情�
 10. 把后台组 `memory.high` 压到 1 000 换来宿主 free 多 650、组峰值从 2 400 降到 1 500，代价是什么？怎么给代价定价？（答：见 knowledge/04 4.4 走查 Q / R：代价是节流步数（走查 O 中 high=1 000 无 zram 3 步、high=1 600 0 步）和换出量（900 vs 600 kB）带来的压缩 CPU 耗时 `compress_ms` 与叠加到该组 some 的 `swap_cost_some`；按 `round(kb × 系数 / 1024, 3)` 把换出量折成毫秒 / 百分点（5.12 ms/MB、2.56 点/MB 时走查 M 的 900 kB 换出 = 4.5 ms + 2.25 点，some 峰值 60.0 → 62.25、末态 30.0 → 31.125，有 kill 时 relieve 再 ×0.4）；用 `memcg_cost_benefit` 的 `pareto` / `score` 在「组峰值 / 节流 / 压缩耗时」之间取舍，例如走查 Q 默认前沿是 `(1 000, 1 000, 0.0)` 与 `(1 600, 1 000, 0.0)`，计代价的 5.12 档被同档 0.0 支配）
 11. `memory.oom.group=1` 和默认单杀有什么区别？`memory.events` 的 `oom_kill` 与 `oom_group_kill` 各怎么计？（答：默认一次 OOM 触发只杀一个 victim（adj 最大、同分再比 rss / pid）；`oom_group=1` 时先杀触发者，再把同组其余 `oom_score_adj >= kill_adj` 的存活成员按 `(-adj, pid)` 一起杀（低于门槛的成员受保护），一步只做一次整组判定、`relieve()` 仍只一次；`oom_kill` 按被杀进程数计（单杀 +1、整组杀 N 个 +N，`oom_kills == len(killed_pids)`），`oom_group_kill` 按整组杀触发次数计（+1）。见 knowledge/04 4.5 走查 S / T：走查 S 整组杀把两次触顶压成一次（`max` / `oom` 2 → 1，`oom_kill` 仍 2、`oom_group_kill=1`，PSI 末态 4.2 → 1.5、`free_floor` 3 500 → 4 000）；走查 T 步 4 只剩 adj 300 的 `app_ui`，整组杀也不越过 `kill_adj`、只记 `oom`，PSI 末态反而更高 16.5 / 4.8 vs 6.6 / 1.92）
 12. 为什么给一个组开了 `memory.high` 以后，被换出的匿名页「再访问」会让该组的 PSI 更高？换入预算（`swap_in_kb_per_group_per_step`）怎么权衡？（答：换入缺页也是 charge——解压 zram 页、分配物理页计入该组，usage 回升；若再次超过 `memory.high`，回收器只能把同一批页再换出（走查 U：预算 300 时步 2 / 3 每步「换入 100 → 又换出 100」，`high_events` 1 → 3、`swapped_kb` 100 → 300、some 3.75 → 45.0、full 0.0 → 24.0）；换入本身还记 `swap_in_ms`（解压 CPU，5.12 ms/MB 时走查 V 换入 1 100 kB = 5.5 ms）与 `swap_in_cost_some`（2.56 点/MB 时 2.75 点，some 峰值 1.5、末态 0.75）；预算 0 = 不换入，走查 U 的预算 0 点在 high 事件与 some 上都支配另外两点。真机上调优含义：`memory.high` 压得过低 + zram 里有大量该组匿名页 = 抖动风险，应抬高 high、留足 zram，或限制后台组匿名页规模；PSI 顺序为 `observe → add_some(换出代价) → add_some(换入代价) → relieve`，走查 kill 步是 `(15.0 + 0.5 + 0.5) × 0.4 = 6.4` 而非 7.0）
+13. 做 cgroup 限额的代价-收益评估时，换了组内换入以后账本多了哪几个指标、多了哪几条轴？为什么「设了 high + 给换入预算」反而是纯代价？（答：`MemcgCostBenefitRow` 多了换入指标 `swap_in_kb / swap_in_ms / swap_in_cost_some` 与派生 `total_swap_ms = round(compress_ms + swap_in_ms, 3)`，多了 3 个换入轴快照与 3 条可选轴 `memcg.swap_in_kb_per_group_per_step / swap_in_decompress_ms_per_mb / swap_in_cost_some_per_mb`（`run_memcg_cost_benefit_scan` 空序列报 `不能为空`、负值报 `参数组合 {...} 非法`，`report.find` 的 `OPTIONAL_AXES` 扩到 5 条，没给齐报「请补全其余轴」）。走查 Y 里不设 `high` 时 charge 后 1 100 不超限 → 零换出、zram 无页可换回，free 底 2 700；设 `high=1 000` 换出 100 → free 底 2 750（+50）；再加换入预算 300 只是每步「换入 100 → 又超 high → 又换出 100」的抖动，free 底仍是 2 750，high 事件 1 → 3、some 峰值 15.0 → 45.0、`swap_in_kb` 0 → 200 —— 收益在预算 0 处已经拿满。走查 X 则说明两个换入代价轴各管一段：解压系数只动 `swap_in_ms / total_swap_ms`（5.5），some 系数只动 `swap_in_cost_some`（2.75）与 `psi_peak_some_avg10`（1.5），四行内存账面完全一致）
 
 ## 7. 自查清单
 
@@ -661,3 +732,5 @@ adb shell cat /proc/cgroups                       # 查看各控制器启用情�
 - [ ] 能用 what-if 的 `group.<组名>.oom_group` bool 轴扫出整组杀的收益与代价（走查 S：`max_events` 2 → 1、`oom_group_kills` 0 → 1、`free_floor_kb` 3 500 → 4 000、`psi_peak_some_avg10` 21.0 → 15.0、`kill_steps` `(1, 2)` → `(1,)`），并知道 `oom_group` 必须传 bool（0 / 1 报 `oom_group 必须是 bool`）
 - [ ] 能说清组内换入（swap-in）的时机与账本（charge 之后、限额检查之前；每组每步预算 `swap_in_kb_per_group_per_step`；`orig_backed = min(swapped_kb, ceil(zram_kb × ratio))`；`anon += x`、`swapped −= x`、`zram_kb −= c`、`zram_used −= c`、`free −= x − c`），以及「换入视同 charge」为什么会造出「换入 → 超 high → 又被换出」的组内抖动
 - [ ] 能复述走查 U（预算 300：high 1 → 3、swapped 100 → 300、swap_in_kb 0 → 200、some 3.75 → 45.0 / full 0.0 → 24.0）与走查 V（`swap_in_kb=1 100 / swap_in_ms=5.5 / swap_in_cost_some=2.75`、成员顺序 `(-adj, pid)` 与预算截断），并说出 `observe → add_some(换出代价) → add_some(换入代价) → relieve` 的顺序（kill 步 6.4 vs 7.0），以及 `memcg.swap_in_*` 三轴的 what-if 读法
+- [ ] 知道代价-收益账本里的换入指标（`swap_in_kb / swap_in_ms / swap_in_cost_some / total_swap_ms = round(compress_ms + swap_in_ms, 3)`）与 3 条可选换入轴 `memcg.swap_in_kb_per_group_per_step / swap_in_decompress_ms_per_mb / swap_in_cost_some_per_mb`，能复述走查 W（预算 0 / 100 / 300：high 事件 1 / 3 / 3、some 峰值 15.0 / 45.0 / 45.0、`swap_in_kb` 0 / 200 / 200，默认三指标同向量只留预算 0 行；`pareto(..., maximize=("swapped_kb",))` 前沿为预算 0 与 100 两行）与走查 X（解压系数只动 `swap_in_ms / total_swap_ms = 5.5`、some 系数只动 `swap_in_cost_some = 2.75` 与 some 峰值 1.5，`score({"swap_in_ms": 1.0, "swap_in_cost_some": 1.0})` 为 `[0.0, 1.0, 1.0, 2.0]`）
+- [ ] 能用走查 Y（`high_kb ∈ {0, 1 000}` × 换入预算 `{0, 300}`）说明「设 high 换出 100 → free 底 +50；再给预算 300 只是纯代价（free 底不变 2 750、high 事件 1 → 3、some 峰值 15.0 → 45.0、`swap_in_kb` 200）」，并说出 `pareto(("psi_peak_some_avg10", "free_floor_kb"), maximize=("free_floor_kb",))` 只剩 `(0, 0)` 与 `(1 000, 0)` 两行的原因，以及 `score(..., maximize=("free_floor_kb",))` 的归一化方向（越大越好的列取 `(max − x) / span`）
