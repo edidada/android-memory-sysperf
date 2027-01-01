@@ -1,6 +1,7 @@
-"""整机联动层的代价-收益预设扫描：`link.low_kb` × `link.protect_low`（可选追加整机换出代价轴 `link.compress_ms_per_mb` / `link.swap_cost_some_per_mb`）。
+"""整机联动层的代价-收益预设扫描：`link.low_kb` × `link.protect_low`（可选追加整机换出代价轴 `link.compress_ms_per_mb` /
+`link.swap_cost_some_per_mb` 与 7.28 追加的非线性 zram 轴 `link.zram_compress.<字段>` / `group.<组名>.compressibility`）。
 
-对应知识点：`knowledge/04-cgroup-v1-v2.md` 第 4.10 节（4.4 / 4.7 的组内代价-收益账本 + 4.8 / 4.9 的整机联动层）。
+对应知识点：`knowledge/04-cgroup-v1-v2.md` 第 4.10 节（4.4 / 4.7 的组内代价-收益账本 + 4.9 的整机联动层）与 4.13 节。
 
 4.9 的 `memcg_global_whatif` 能回答「整机 low 水位 / 保护开关 / 某组 low 换一个取值会怎样」，但把整机回收量
 直接当收益看会漏掉**代价**：整机换出的每一 kB 匿名页都要 zram 压缩（CPU 耗时 `compress_ms`）并把整机 some
@@ -11,6 +12,10 @@
   各组 `memory.low`：保护开 = 不牺牲受保护组，代价是可用供体更少、`free` 补得更低）；
 - 可选追加 2 条代价轴：`link.compress_ms_per_mb`（换出压缩 CPU 耗时系数，只改 `compress_ms` 账本、不改回收行为）、
   `link.swap_cost_some_per_mb`（换出 some 代价系数，经 `sys_psi.add_some` 真正改写整机 some 与峰值）；
+- 7.28 可选追加 4 条非线性轴（与 `memcg_global_whatif` 的 4.12 同一套轴写法）：`link.zram_compress.compress_ms_per_mb` /
+  `link.zram_compress.incompressible_ms_per_mb` / `link.zram_compress.some_per_compress_ms`（要求基准 `link.zram_compress`
+  非 None）与 `group.<compressibility_group>.compressibility`（要求同时给 `compressibility_group`）；轴顺序固定追加在
+  两条线性代价轴之后；
 - 每个网格点展开成一行 `MemcgGlobalCostBenefitRow`：
   - 收益侧：`free_floor_kb`（全程宿主空闲最低点，**越高越好**）/ `under_min_steps`（整机回收后仍低于整机 min 的
     步数）/ `under_min_peak_kb`（最深的缺口 kB）/ `protected_steps_total`（受保护组的「组·步」数 = 保护买到了多少）；
@@ -19,10 +24,15 @@
   - 代价侧：`compress_ms`（整机换出压缩 CPU 耗时 ms）/ `swap_cost_some`（整机换出叠加 some 的增量合计）/
     `zram_peak_kb`（共享 zram 峰值）/ `donor_steps_total`（各组被整机回收动过的步数合计）/ `sys_psi_*` 四项；
     `zram_compress_ms` / `zram_compress_cost_some`（7.26：非线性 zram 压缩耗时 ms 与对应 some 增量百分点；
-    只有 `link.zram_compress` 已配置时才非 0；7.27 起两键进默认 `PARETO_METRICS`，本模块仍不把它们做成扫描轴——
-    扫 `link.zram_compress.*` / `group.<组名>.compressibility` 请直接用 `memcg_global_whatif`）；
-  - 轴快照：`compress_ms_per_mb` / `swap_cost_some_per_mb`（没扫该轴时取 `base link` 的值）；
-- `MemcgGlobalCostBenefitReport` 提供 `find(low_kb, protect_low, *, compress_ms_per_mb=None, swap_cost_some_per_mb=None)`、
+    只有 `link.zram_compress` 已配置时才非 0；7.27 起两键进默认 `PARETO_METRICS`；7.28 起可由
+    `link.zram_compress.*` / `group.<组名>.compressibility` 扫描轴驱动）；
+  - 轴快照：`compress_ms_per_mb` / `swap_cost_some_per_mb`（没扫该轴时取 `base link` 的值）与 7.28 加的
+    `zram_compress_ms_per_mb` / `zram_compress_incompressible_ms_per_mb` / `zram_compress_some_per_compress_ms`
+    （未配 `link.zram_compress` 时为 `None`，配了没扫则取 base 值）/ `group_compressibility`（未指定
+    `compressibility_group` 时为 `None`，指定了没扫则取该组 base 值）；
+- `MemcgGlobalCostBenefitReport` 提供 `find(low_kb, protect_low, *, compress_ms_per_mb=None, swap_cost_some_per_mb=None,
+  zram_compress_ms_per_mb=None, zram_compress_incompressible_ms_per_mb=None, zram_compress_some_per_compress_ms=None,
+  group_compressibility=None)`、
   `pareto(metrics=PARETO_METRICS, maximize=())`、`score(weights, maximize=())` 与 `grid`（底层
   `MemcgGlobalWhatIfResult`，可继续做 `marginal / pivot / pivot_n`）；`pareto / score` 委托公共查询层
   `whatif_query.py`（与 `lmkd_whatif` / `memcg_whatif` / `memcg_cost_benefit` 同一份实现，报错文案一致）。
@@ -57,6 +67,17 @@ LOW_KB_AXIS = "link.low_kb"
 PROTECT_LOW_AXIS = "link.protect_low"
 COMPRESS_MS_AXIS = "link.compress_ms_per_mb"
 SWAP_COST_SOME_AXIS = "link.swap_cost_some_per_mb"
+# 7.28：非线性 zram 扫描轴（与 memcg_global_whatif 4.12 同一套轴写法）
+ZRAM_COMPRESS_MS_AXIS = "link.zram_compress.compress_ms_per_mb"
+ZRAM_COMPRESS_INCOMPRESSIBLE_AXIS = "link.zram_compress.incompressible_ms_per_mb"
+ZRAM_COMPRESS_SOME_AXIS = "link.zram_compress.some_per_compress_ms"
+GROUP_COMPRESSIBILITY_AXIS_TEMPLATE = "group.{group}.compressibility"
+
+
+def group_compressibility_axis(group: str) -> str:
+    """`group.<组名>.compressibility` 轴名。"""
+    return GROUP_COMPRESSIBILITY_AXIS_TEMPLATE.format(group=group)
+
 
 # 默认帕累托指标：整机缺口（体验）+ 线性换出 CPU 耗时 + 线性换出 some 代价 + zram 峰值 + 非线性 zram 压缩耗时与
 # some 代价（7.27 补入两本账并列的非线性两键），全部越小越好
@@ -69,10 +90,14 @@ PARETO_METRICS: Tuple[str, ...] = (
     "zram_compress_cost_some",
 )
 
-# report.find 里按固定顺序补全的「可选轴」
+# report.find 里按固定顺序补全的「可选轴」（7.28 加 4 条非线性轴快照）
 OPTIONAL_AXES: Tuple[str, ...] = (
     "compress_ms_per_mb",
     "swap_cost_some_per_mb",
+    "zram_compress_ms_per_mb",
+    "zram_compress_incompressible_ms_per_mb",
+    "zram_compress_some_per_compress_ms",
+    "group_compressibility",
 )
 
 
@@ -100,6 +125,10 @@ class MemcgGlobalCostBenefitRow:
     swap_cost_some_per_mb: float = 0.0  # 本点整机换出 some 代价系数（未扫该轴时取 base link）
     zram_compress_ms: float = 0.0  # 代价：非线性 zram 压缩耗时 ms（7.26；未配置 link.zram_compress 时恒 0.0）
     zram_compress_cost_some: float = 0.0  # 代价：非线性压缩耗时叠加 some 的增量合计（7.26；同上恒 0.0）
+    zram_compress_ms_per_mb: Optional[float] = None  # 轴快照（7.28）：可压缩页压缩耗时系数（未配 zram_compress → None）
+    zram_compress_incompressible_ms_per_mb: Optional[float] = None  # 轴快照（7.28）：不可压缩页压缩耗时系数（同上）
+    zram_compress_some_per_compress_ms: Optional[float] = None  # 轴快照（7.28）：压缩耗时 → some 反馈系数（同上）
+    group_compressibility: Optional[float] = None  # 轴快照（7.28）：compressibility_group 的可压缩性（未指定组 → None）
 
     @property
     def total_reclaimed_kb(self) -> int:
@@ -151,6 +180,10 @@ def _row_view(row: MemcgGlobalCostBenefitRow) -> _RowView:
         "protect_low": row.protect_low,
         "compress_ms_per_mb": row.compress_ms_per_mb,
         "swap_cost_some_per_mb": row.swap_cost_some_per_mb,
+        "zram_compress_ms_per_mb": row.zram_compress_ms_per_mb,
+        "zram_compress_incompressible_ms_per_mb": row.zram_compress_incompressible_ms_per_mb,
+        "zram_compress_some_per_compress_ms": row.zram_compress_some_per_compress_ms,
+        "group_compressibility": row.group_compressibility,
     }
     return _RowView(params=params, summary=_row_summary(row), row=row)
 
@@ -165,6 +198,11 @@ class MemcgGlobalCostBenefitReport:
     rows: Tuple[MemcgGlobalCostBenefitRow, ...]
     compress_ms_per_mb: Tuple[float, ...] = ()
     swap_cost_some_per_mb: Tuple[float, ...] = ()
+    zram_compress_ms_per_mb: Tuple[float, ...] = ()
+    zram_compress_incompressible_ms_per_mb: Tuple[float, ...] = ()
+    zram_compress_some_per_compress_ms: Tuple[float, ...] = ()
+    compressibility_group: Optional[str] = None
+    group_compressibility: Tuple[float, ...] = ()
 
     def __len__(self) -> int:
         return len(self.rows)
@@ -181,6 +219,10 @@ class MemcgGlobalCostBenefitReport:
         *,
         compress_ms_per_mb: Optional[float] = None,
         swap_cost_some_per_mb: Optional[float] = None,
+        zram_compress_ms_per_mb: Optional[float] = None,
+        zram_compress_incompressible_ms_per_mb: Optional[float] = None,
+        zram_compress_some_per_compress_ms: Optional[float] = None,
+        group_compressibility: Optional[float] = None,
     ) -> MemcgGlobalCostBenefitRow:
         """按轴取值查唯一的行；未给的可选轴不参与匹配。
 
@@ -192,6 +234,18 @@ class MemcgGlobalCostBenefitReport:
             wanted["compress_ms_per_mb"] = compress_ms_per_mb
         if swap_cost_some_per_mb is not None:
             wanted["swap_cost_some_per_mb"] = swap_cost_some_per_mb
+        if zram_compress_ms_per_mb is not None:
+            wanted["zram_compress_ms_per_mb"] = zram_compress_ms_per_mb
+        if zram_compress_incompressible_ms_per_mb is not None:
+            wanted["zram_compress_incompressible_ms_per_mb"] = (
+                zram_compress_incompressible_ms_per_mb
+            )
+        if zram_compress_some_per_compress_ms is not None:
+            wanted["zram_compress_some_per_compress_ms"] = (
+                zram_compress_some_per_compress_ms
+            )
+        if group_compressibility is not None:
+            wanted["group_compressibility"] = group_compressibility
         matched = [
             row
             for row in self.rows
@@ -248,11 +302,16 @@ class MemcgGlobalCostBenefitReport:
 
 
 def _row_from_point(
-    point: MemcgGlobalWhatIfPoint, base_link: GlobalLinkConfig
+    point: MemcgGlobalWhatIfPoint,
+    base_link: GlobalLinkConfig,
+    *,
+    compressibility_group: Optional[str] = None,
+    base_group_compressibility: Optional[float] = None,
 ) -> MemcgGlobalCostBenefitRow:
-    """把一个网格点展开成 `MemcgGlobalCostBenefitRow`（未扫的可选轴取 `base_link` 的值）。"""
+    """把一个网格点展开成 `MemcgGlobalCostBenefitRow`（未扫的可选轴取 `base_link` / 基准组的值）。"""
     params = point.params
     summary = point.summary
+    zc = base_link.zram_compress
     return MemcgGlobalCostBenefitRow(
         low_kb=params[LOW_KB_AXIS],
         protect_low=params[PROTECT_LOW_AXIS],
@@ -278,6 +337,26 @@ def _row_from_point(
         ),
         zram_compress_ms=summary["global_zram_compress_ms"],
         zram_compress_cost_some=summary["global_zram_compress_cost_some"],
+        zram_compress_ms_per_mb=params.get(
+            ZRAM_COMPRESS_MS_AXIS,
+            zc.compress_ms_per_mb if zc is not None else None,
+        ),
+        zram_compress_incompressible_ms_per_mb=params.get(
+            ZRAM_COMPRESS_INCOMPRESSIBLE_AXIS,
+            zc.incompressible_ms_per_mb if zc is not None else None,
+        ),
+        zram_compress_some_per_compress_ms=params.get(
+            ZRAM_COMPRESS_SOME_AXIS,
+            zc.some_per_compress_ms if zc is not None else None,
+        ),
+        group_compressibility=(
+            None
+            if compressibility_group is None
+            else params.get(
+                group_compressibility_axis(compressibility_group),
+                base_group_compressibility,
+            )
+        ),
     )
 
 
@@ -290,19 +369,36 @@ def run_memcg_global_cost_benefit_scan(
     protect_low: Sequence[bool] = DEFAULT_PROTECT_LOW,
     compress_ms_per_mb: Optional[Sequence[float]] = None,
     swap_cost_some_per_mb: Optional[Sequence[float]] = None,
+    zram_compress_ms_per_mb: Optional[Sequence[float]] = None,
+    zram_compress_incompressible_ms_per_mb: Optional[Sequence[float]] = None,
+    zram_compress_some_per_compress_ms: Optional[Sequence[float]] = None,
+    compressibility_group: Optional[str] = None,
+    group_compressibility: Optional[Sequence[float]] = None,
     config: Optional[MemcgConfig] = None,
     link: Optional[GlobalLinkConfig] = None,
     free_kb: int = 0,
     max_points: int = DEFAULT_MAX_POINTS,
 ) -> MemcgGlobalCostBenefitReport:
-    """扫 `link.low_kb × link.protect_low`（可选追加整机换出代价轴），展开成代价-收益账本。
+    """扫 `link.low_kb × link.protect_low`（可选追加整机换出代价轴 / 非线性 zram 轴），展开成代价-收益账本。
 
     - `low_kb` / `protect_low`：两个必扫轴的取值序列（默认 `(400, 500, 600)` / `(True, False)`），
       空序列 → `ValueError("<名> 不能为空")`；
     - `compress_ms_per_mb` / `swap_cost_some_per_mb`：可选整机换出代价轴（`None` = 不扫，所有行取 `link` 的基准值；
-      空序列 → `ValueError("<名> 不能为空")`）；轴顺序固定：`low_kb → protect_low → [compress_ms_per_mb] →
-      [swap_cost_some_per_mb]`；其余校验（非法组合 `参数组合 {...} 非法: ...`（如 `low_kb < min_kb`、系数为负、
-      `protect_low=1`）、超 `max_points`）由 `run_memcg_global_grid` 给出；
+      空序列 → `ValueError("<名> 不能为空")`）；
+    - 7.28 的 4 条非线性轴（`None` = 不扫，空序列 → `<名> 不能为空`）：
+      `zram_compress_ms_per_mb` → `link.zram_compress.compress_ms_per_mb`、
+      `zram_compress_incompressible_ms_per_mb` → `link.zram_compress.incompressible_ms_per_mb`、
+      `zram_compress_some_per_compress_ms` → `link.zram_compress.some_per_compress_ms`（三条都要求基准
+      `link.zram_compress` 非 None，否则网格首个点报 `参数组合 {...} 非法: link.zram_compress.* 轴需要 base link
+      已配置 zram_compress（ZramCompressConfig）`）；`group_compressibility` → `group.<compressibility_group>.compressibility`
+      （`group_compressibility` 给了但 `compressibility_group` 为 None → `group_compressibility 轴需要同时指定
+      compressibility_group`；`compressibility_group` 给了但 `group_compressibility` 为 None → `compressibility_group
+      需要同时提供 group_compressibility`；组名不在 `base_groups` → `未知的组: '<名>'（可用的组: …）`）；
+    - 轴顺序固定：`low_kb → protect_low → [compress_ms_per_mb] → [swap_cost_some_per_mb] →
+      [link.zram_compress.compress_ms_per_mb] → [link.zram_compress.incompressible_ms_per_mb] →
+      [link.zram_compress.some_per_compress_ms] → [group.<组>.compressibility]`；其余校验（非法组合
+      `参数组合 {...} 非法: ...`（如 `low_kb < min_kb`、系数为负、`protect_low=1`、非法 `order` / `compressibility`）、
+      超 `max_points`）由 `run_memcg_global_grid` 给出；
     - `config` / `link` / `free_kb` / `max_points`：透传 `run_memcg_global_grid`（`link=None` → 默认
       `GlobalLinkConfig()`：min 0 / low 0 / 系数 0.0）；
     - 底层回放仍是 `run_memcg_global_grid`（每点新建成员账本、回放同一 `steps`），结果放在 `report.grid`。
@@ -324,6 +420,43 @@ def run_memcg_global_cost_benefit_scan(
         if not some_values:
             raise ValueError("swap_cost_some_per_mb 不能为空")
 
+    zc_ms_values: Optional[Tuple[float, ...]] = None
+    if zram_compress_ms_per_mb is not None:
+        zc_ms_values = tuple(zram_compress_ms_per_mb)
+        if not zc_ms_values:
+            raise ValueError("zram_compress_ms_per_mb 不能为空")
+    zc_incomp_values: Optional[Tuple[float, ...]] = None
+    if zram_compress_incompressible_ms_per_mb is not None:
+        zc_incomp_values = tuple(zram_compress_incompressible_ms_per_mb)
+        if not zc_incomp_values:
+            raise ValueError("zram_compress_incompressible_ms_per_mb 不能为空")
+    zc_some_values: Optional[Tuple[float, ...]] = None
+    if zram_compress_some_per_compress_ms is not None:
+        zc_some_values = tuple(zram_compress_some_per_compress_ms)
+        if not zc_some_values:
+            raise ValueError("zram_compress_some_per_compress_ms 不能为空")
+
+    comp_values: Optional[Tuple[float, ...]] = None
+    if group_compressibility is not None:
+        comp_values = tuple(group_compressibility)
+        if not comp_values:
+            raise ValueError("group_compressibility 不能为空")
+        if compressibility_group is None:
+            raise ValueError("group_compressibility 轴需要同时指定 compressibility_group")
+    elif compressibility_group is not None:
+        raise ValueError("compressibility_group 需要同时提供 group_compressibility")
+
+    base_names = [g.name for g in base_groups]
+    base_group_c: Optional[float] = None
+    if compressibility_group is not None:
+        if compressibility_group not in base_names:
+            raise ValueError(
+                f"未知的组: {compressibility_group!r}（可用的组: {', '.join(base_names)}）"
+            )
+        base_group_c = next(
+            g.compressibility for g in base_groups if g.name == compressibility_group
+        )
+
     axes: Dict[str, Sequence[Any]] = {
         LOW_KB_AXIS: lows,
         PROTECT_LOW_AXIS: protects,
@@ -332,6 +465,14 @@ def run_memcg_global_cost_benefit_scan(
         axes[COMPRESS_MS_AXIS] = cost_values
     if some_values is not None:
         axes[SWAP_COST_SOME_AXIS] = some_values
+    if zc_ms_values is not None:
+        axes[ZRAM_COMPRESS_MS_AXIS] = zc_ms_values
+    if zc_incomp_values is not None:
+        axes[ZRAM_COMPRESS_INCOMPRESSIBLE_AXIS] = zc_incomp_values
+    if zc_some_values is not None:
+        axes[ZRAM_COMPRESS_SOME_AXIS] = zc_some_values
+    if comp_values is not None:
+        axes[group_compressibility_axis(compressibility_group)] = comp_values
 
     grid = run_memcg_global_grid(
         base_groups,
@@ -344,7 +485,15 @@ def run_memcg_global_cost_benefit_scan(
         max_points=max_points,
     )
     base_link = link if link is not None else GlobalLinkConfig()
-    rows = tuple(_row_from_point(point, base_link) for point in grid.points)
+    rows = tuple(
+        _row_from_point(
+            point,
+            base_link,
+            compressibility_group=compressibility_group,
+            base_group_compressibility=base_group_c,
+        )
+        for point in grid.points
+    )
     return MemcgGlobalCostBenefitReport(
         grid=grid,
         low_kb=lows,
@@ -352,4 +501,13 @@ def run_memcg_global_cost_benefit_scan(
         rows=rows,
         compress_ms_per_mb=cost_values if cost_values is not None else (),
         swap_cost_some_per_mb=some_values if some_values is not None else (),
+        zram_compress_ms_per_mb=zc_ms_values if zc_ms_values is not None else (),
+        zram_compress_incompressible_ms_per_mb=(
+            zc_incomp_values if zc_incomp_values is not None else ()
+        ),
+        zram_compress_some_per_compress_ms=(
+            zc_some_values if zc_some_values is not None else ()
+        ),
+        compressibility_group=compressibility_group,
+        group_compressibility=comp_values if comp_values is not None else (),
     )

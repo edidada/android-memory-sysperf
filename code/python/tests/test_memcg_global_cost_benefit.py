@@ -121,7 +121,14 @@ def test_constants_and_axis_names():
     assert (LOW_KB_AXIS, PROTECT_LOW_AXIS) == ("link.low_kb", "link.protect_low")
     assert COMPRESS_MS_AXIS == "link.compress_ms_per_mb"
     assert SWAP_COST_SOME_AXIS == "link.swap_cost_some_per_mb"
-    assert OPTIONAL_AXES == ("compress_ms_per_mb", "swap_cost_some_per_mb")
+    assert OPTIONAL_AXES == (
+        "compress_ms_per_mb",
+        "swap_cost_some_per_mb",
+        "zram_compress_ms_per_mb",
+        "zram_compress_incompressible_ms_per_mb",
+        "zram_compress_some_per_compress_ms",
+        "group_compressibility",
+    )
     assert PARETO_METRICS == (
         "under_min_peak_kb",
         "compress_ms",

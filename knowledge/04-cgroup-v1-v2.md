@@ -1227,7 +1227,7 @@ min 从 300 降到 200 后步 2 的 action 从 direct 变 kswapd（同一份场�
   - `group.<组>.compressibility`：改 `r_eff` → 改 `x_need`、换出量、压缩块、峰值、耗时与 some（走查 BV）；
   - `decompress_ms_per_mb` / `copy_ms_per_mb` / `order`：整机层**惰性**——整机回收没有换入模型（压完即写回，`ZramCompressModel.decompress_ms` 只在 `reclaim_sim` 的换入里用），供体顺序仍是 `(−excess, 组配置顺序)`、组内成员仍是 `(−oom_score_adj, pid)`（`order="cost"` 只在 `reclaim_sim` 生效）。
 - 错误包络与旧轴一致：组合非法时 `参数组合 {...} 非法: <原始信息>`、`__cause__` 保留原 `ValueError`；`groups` / `link` / `link.zram_compress` 都不被修改（frozen `replace`），未改字段原样保留（如只扫 `some_per_compress_ms` 时 b/h/d/k/order 仍是 5.12 / 10.24 / 5.12 / 0.512 / "adj"）。
-- `memcg_global_cost_benefit.PARETO_METRICS` 4 → 6 键：`under_min_peak_kb / compress_ms / swap_cost_some / zram_peak_kb / zram_compress_ms / zram_compress_cost_some`（全部越小越好）。未配 `link.zram_compress` 的报告里两新键恒 0.0 → 既有前沿结果不变（走查 AY / BA / BB 逐字不变）；配了 `zram_compress` 的报告里两新键会把「同样缺口、但非线性耗时 / some 代价更高」的行淘汰（走查 CA）。`OPTIONAL_AXES` 不变（仍只有 `compress_ms_per_mb / swap_cost_some_per_mb`，要扫 zram 轴请直接用 `memcg_global_whatif`）。
+- `memcg_global_cost_benefit.PARETO_METRICS` 4 → 6 键：`under_min_peak_kb / compress_ms / swap_cost_some / zram_peak_kb / zram_compress_ms / zram_compress_cost_some`（全部越小越好）。未配 `link.zram_compress` 的报告里两新键恒 0.0 → 既有前沿结果不变（走查 AY / BA / BB 逐字不变）；配了 `zram_compress` 的报告里两新键会把「同样缺口、但非线性耗时 / some 代价更高」的行淘汰（走查 CA）。`OPTIONAL_AXES` 不变（仍只有 `compress_ms_per_mb / swap_cost_some_per_mb`，要扫 zram 轴请直接用 `memcg_global_whatif`；7.28 起扩到 6 条、4 条非线性轴已接进本模块，见 4.13）。
 
 #### 4.12.2 走查 BU ~ CA（`memcg_global_whatif` / `memcg_global_cost_benefit`，`tests/test_memcg_global_zram_whatif.py`）
 
@@ -1291,6 +1291,105 @@ min 从 300 降到 200 后步 2 的 action 从 direct 变 kswapd（同一份场�
   `memcg_global_zram_whatif_mixed`（走查 BX 网格 150 轮：swapped `[300, 299, 300, 299]`、free_floor `[400, 500, 400, 500]`、zram_peak `[200, 99, 200, 99]`、ms `[2.25, 1.495, 2.25, 1.495]`、cost_some `[0.0, 0.0, 9.0, 5.98]`、some `[2.0, 2.0, 11.0, 7.98]`，每轮合计 swapped 1 198 / free_floor 1 800 / zram_peak 598 / ms 7.49 / cost_some 14.98 / some 22.98）；
   `memcg_global_zram_whatif_queries`（BX 网格结果上 2 000 轮：2 × marginal + pivot + pareto + score + find，每轮 marginal 合计 14.48 / pivot 合计 18.98 / score(−1) 1.0 / 前沿 1 点 / swapped 300）。
 
+### 4.13 整机联动代价-收益预设扫描接入非线性 zram 轴（7.28）
+
+4.12 把两条新轴接到了 `memcg_global_whatif`，并把非线性两本账补进 `memcg_global_cost_benefit.PARETO_METRICS`，但预设扫描 `run_memcg_global_cost_benefit_scan` 自己还只能扫 `link.low_kb × link.protect_low` + 两条线性代价轴（`link.compress_ms_per_mb / link.swap_cost_some_per_mb`）——想在同一张代价-收益账本里比较「c 低 / k 高时同一个 low 水位的前沿怎么挪」还得手工改用 what-if 网格自己摊账。7.28 把 4.12 的 4 条轴原样接进预设扫描：`run_memcg_global_cost_benefit_scan` 加 5 个关键字参数、`MemcgGlobalCostBenefitRow` 末尾加 4 个轴快照、`MemcgGlobalCostBenefitReport` 末尾加 5 个属性、`find` 加 4 个同名关键字、`OPTIONAL_AXES` 2 → 6；`PARETO_METRICS` 仍 6 键、`_row_summary` 仍 17 键。
+
+#### 4.13.1 4 条新轴的口径与边界
+
+| 函数参数 | 轴名（`axes` 键） | 前提 / 报错 | 回放里改什么 |
+| --- | --- | --- | --- |
+| `zram_compress_ms_per_mb` | `link.zram_compress.compress_ms_per_mb` | 空序列 → `zram_compress_ms_per_mb 不能为空`；基准 `link.zram_compress` 为 None → 网格首点 `参数组合 {...} 非法: link.zram_compress.* 轴需要 base link 已配置 zram_compress（ZramCompressConfig）` | `replace(link.zram_compress, compress_ms_per_mb=…)` → `validate_zram_compress_config`（负值 / NaN → `compress_ms_per_mb 不能为负`） |
+| `zram_compress_incompressible_ms_per_mb` | `link.zram_compress.incompressible_ms_per_mb` | 同上（空序列 → `zram_compress_incompressible_ms_per_mb 不能为空`） | 改不可压缩页耗时系数 `h` |
+| `zram_compress_some_per_compress_ms` | `link.zram_compress.some_per_compress_ms` | 同上（空序列 → `zram_compress_some_per_compress_ms 不能为空`） | 改 `cost_some = round(ms × k, 3)` 与整机 some 反馈 |
+| `compressibility_group` + `group_compressibility` | `group.<compressibility_group>.compressibility` | 成对给：`group_compressibility` 非 None 但 `compressibility_group` 为 None → `group_compressibility 轴需要同时指定 compressibility_group`；`compressibility_group` 非 None 但 `group_compressibility` 为 None → `compressibility_group 需要同时提供 group_compressibility`；空序列 → `group_compressibility 不能为空`（先于配对检查）；组名不在 `base_groups` → `未知的组: '<名>'（可用的组: bg, fg）`（入口直接抛、不包 `参数组合`，与 `run_memcg_global_grid` 一致）；c ∉ (0, 1] → 网格 `参数组合 {link.low_kb=…, link.protect_low=…, group.fg.compressibility=0.0} 非法: compressibility 必须在 (0, 1] 内` | 只换该组 `compressibility` → 有效压缩比 `r_eff`、`x_need`、换出量、压缩块、`zram_compress_ms / zram_compress_cost_some` |
+
+- 常量：`ZRAM_COMPRESS_MS_AXIS == "link.zram_compress.compress_ms_per_mb"`、`ZRAM_COMPRESS_INCOMPRESSIBLE_AXIS == "link.zram_compress.incompressible_ms_per_mb"`、`ZRAM_COMPRESS_SOME_AXIS == "link.zram_compress.some_per_compress_ms"`、`GROUP_COMPRESSIBILITY_AXIS_TEMPLATE == "group.{group}.compressibility"` 与 `group_compressibility_axis(group)`；4 条都是 `memcg_global_whatif.canonical_global_axis_name` 的规范名（原样回写）——预设扫描把轴名直接交给 `run_memcg_global_grid`，解析 / `apply_global_axes` / frozen `replace` 全部复用 4.12 那一套，不重复实现。
+- 轴序固定：`low_kb → protect_low → [link.compress_ms_per_mb] → [link.swap_cost_some_per_mb] → [link.zram_compress.compress_ms_per_mb] → [link.zram_compress.incompressible_ms_per_mb] → [link.zram_compress.some_per_compress_ms] → [group.<组名>.compressibility]`（`None` = 不扫；点序 = `itertools.product`，最后一个轴变化最快）；其余校验（非法组合 `参数组合 {...} 非法: ...`、超 `max_points`）仍由 `run_memcg_global_grid` 给出。
+- 行快照（`MemcgGlobalCostBenefitRow` 末尾 4 键，默认 `None`）：`zram_compress_ms_per_mb / zram_compress_incompressible_ms_per_mb / zram_compress_some_per_compress_ms` 未配 `link.zram_compress` → `None`、配了没扫 → 取 base `link.zram_compress` 的值、扫了 → 取本点 params；`group_compressibility` 未指定 `compressibility_group` → `None`、指定了没扫 → 取该组在 `base_groups` 里的 `compressibility`、扫了 → 取本点 params。`_row_view.params` 同键名 8 键同步。快照**不进** `_row_summary`（与 `compress_ms_per_mb / swap_cost_some_per_mb` 一样只是轴快照、不是指标）。
+- 报告层：`MemcgGlobalCostBenefitReport` 末尾 5 个属性 `zram_compress_ms_per_mb / zram_compress_incompressible_ms_per_mb / zram_compress_some_per_compress_ms / group_compressibility`（元组，未扫为 `()`）与 `compressibility_group`（`Optional[str]`，未指定 `None`）；`find` 加 4 个同名关键字（`None` = 不参与匹配），`OPTIONAL_AXES` 2 → 6（`compress_ms_per_mb, swap_cost_some_per_mb, zram_compress_ms_per_mb, zram_compress_incompressible_ms_per_mb, zram_compress_some_per_compress_ms, group_compressibility`）。
+- 边界（教学简化）：未配 `link.zram_compress` 时 `group.<组>.compressibility` 轴仍可扫但纯空转（c 被忽略，三点逐字段相同）；`link.zram_compress.decompress_ms_per_mb / copy_ms_per_mb / order` 三条整机层惰性轴仍**不**做成预设参数（要扫请直接用 `memcg_global_whatif`，4.12 走查 BY）；压缩耗时仍按组求和、some 反馈在线性 `swap_cost_some` 的 `add_some` 之后叠加（4.11 口径）；新轴默认 `None` 不扫、新快照默认 `None`，旧调用逐字段等价（向后兼容）。
+
+#### 4.13.2 走查 CB ~ CG（`tests/test_memcg_global_cost_benefit_zram_axes.py`）
+
+共用底座同走查 BN：`bg(low_kb=600)` + `fg(compressibility=0.5)`（走查 CE / CF 与 plain 用例用 `_groups_default_c()` 即 fg 默认 c=1.0）、成员 `bg_worker(201, bg, adj 900, anon 600, CACHED)` / `fg_cached(301, fg, adj 500, anon 300, CACHED)` / `fg_app(302, fg, adj 0, anon 100, ACTIVE)`、`MemcgConfig(zram_limit_kb=1_000, compress_ratio=3.0)`、`link=GlobalLinkConfig(min_kb=200, low_kb=500, zram_compress=_zc())`（`_zc()` = b 5.12 / h 10.24 / d 5.12 / k 0.512 / some 4.0）、free 800、一步 `charge(302, anon 500)`。
+
+**走查 CB：默认扫描（BS 底座 `low_kb (400, 500) × protect_low (True,)`）的新快照**
+
+| 项 | 值 |
+| --- | --- |
+| 报告属性 | `zram_compress_ms_per_mb / zram_compress_incompressible_ms_per_mb / zram_compress_some_per_compress_ms == ()`、`compressibility_group is None`、`group_compressibility == ()`；两次调用 `report == report` |
+| 行快照 | `zram_compress_ms_per_mb [5.12, 5.12]`、`zram_compress_incompressible_ms_per_mb [10.24, 10.24]`、`zram_compress_some_per_compress_ms [4.0, 4.0]`、`group_compressibility [None, None]` |
+| 两行指标（同走查 BS） | swapped `[298, 300]`、free_floor `[400, 400]`、zram_peak `[198, 200]`、`zram_compress_ms [2.235, 2.25]`、`zram_compress_cost_some [8.94, 9.0]`、some（峰）`[10.94, 11.0]`、protected / donor `[1, 1]`、full `[0.0, 0.0]`、under_min `[0, 0]` |
+| 查询 | `find(400, True) is rows[0]`、`find(500, True) is rows[1]`、`pareto() == [rows[0]]`（low 400 行严格支配 low 500 行） |
+
+未配 `link.zram_compress`（`GlobalLinkConfig(min_kb=200, low_kb=500)` + `_groups_default_c()` + `compressibility_group="fg"` + `group_compressibility [0.25, 0.5, 1.0]`）：3 行逐字段相同 —— swapped `[299]×3`、free_floor `[500]×3`、zram_peak `[99]×3`、`zram_compress_ms / cost_some [0.0]×3`、some `[2.0]×3`；三条 zram 快照 `[None]×3`、`group_compressibility [0.25, 0.5, 1.0]`；默认前沿只留先出现的 c=0.25（三行向量相同）；`find(500, True, group_compressibility=0.5) is rows[1]`。
+
+**走查 CC：`zram_compress_some_per_compress_ms` [0.0, 2.0, 4.0] × low (400, 500)（6 行，点序 product(low, k)）**
+
+| (low, k) | swapped | zram_peak | `zram_compress_ms` | `cost_some` | some（峰） |
+| --- | --- | --- | --- | --- | --- |
+| (400, 0.0) | 298 | 198 | 2.235 | 0.0 | 2.0（2.0） |
+| (400, 2.0) | 298 | 198 | 2.235 | 4.47 | 6.47（6.47） |
+| (400, 4.0) | 298 | 198 | 2.235 | 8.94 | 10.94（10.94） |
+| (500, 0.0) | 300 | 200 | 2.25 | 0.0 | 2.0（2.0） |
+| (500, 2.0) | 300 | 200 | 2.25 | 4.5 | 6.5（6.5） |
+| (500, 4.0) | 300 | 200 | 2.25 | 9.0 | 11.0（11.0） |
+
+六行 `free_floor 400`、`under_min_peak_kb 0`、`protected_steps_total 1`、`full 0.0`；快照 `zram_compress_some_per_compress_ms [0.0, 2.0, 4.0, 0.0, 2.0, 4.0]`、`zram_compress_ms_per_mb [5.12]×6`、`zram_compress_incompressible_ms_per_mb [10.24]×6`、`group_compressibility [None]×6`。`pareto() == [rows[0]]`、`pareto(("zram_compress_cost_some", "under_min_peak_kb")) == [rows[0]]`；`score({"zram_compress_cost_some": 1.0})` 顺序 `(400, 0.0, 0.0) / (500, 0.0, 0.0) / (400, 2.0, 0.496667) / (500, 2.0, 0.5) / (400, 4.0, 0.993333) / (500, 4.0, 1.0)`（span 9、稳定升序）；`grid.marginal("link.zram_compress.some_per_compress_ms", "sys_psi_some_avg10")`（round 6）`{0.0: 2.0, 2.0: 6.485, 4.0: 10.97}`；`grid.values("global_swapped_kb") == [298, 298, 298, 300, 300, 300]`；`find(500, True, zram_compress_some_per_compress_ms=2.0) is rows[4]`、`find(400, True, zram_compress_some_per_compress_ms=4.0) is rows[2]`，`find(400, True)` → `匹配到 3 行，请补全其余轴: zram_compress_some_per_compress_ms`。
+
+读表：耗时由 b / h / c 决定（low 400 → 2.235、low 500 → 2.25），k 只在 > 0 时把 `round(ms × k, 3)` 经 `add_some` 叠到整机 some（k=0 不调 `add_some`）；some 与峰值会变，但回收量 / 峰值 / 缺口一动不动。
+
+**走查 CD：`zram_compress_ms_per_mb` [0.0, 5.12] × `zram_compress_incompressible_ms_per_mb` [10.24, 20.48]（low 500 保护开 2×2）**
+
+| (b, h) | 耗时 `(150b + 150h) / 1024` | `cost_some` | some（峰） |
+| --- | --- | --- | --- |
+| (0.0, 10.24) | 1.5 | 6.0 | 8.0（8.0） |
+| (0.0, 20.48) | 3.0 | 12.0 | 14.0（14.0） |
+| (5.12, 10.24) | 2.25 | 9.0 | 11.0（11.0） |
+| (5.12, 20.48) | 3.75 | 15.0 | 17.0（17.0） |
+
+四点 swapped `300` / free_floor `400` / zram_peak `200` / under_min `0`；快照跟随两轴；`pareto() == [rows[0]]`、`pareto(("zram_compress_ms", "zram_compress_cost_some")) == [rows[0]]`；`marginal("link.zram_compress.compress_ms_per_mb", "global_zram_compress_ms") == {0.0: 2.25, 5.12: 3.0}`、`marginal("link.zram_compress.incompressible_ms_per_mb", "global_zram_compress_ms") == {10.24: 1.875, 20.48: 3.375}`、`pivot(…, "global_zram_compress_cost_some") == {(0.0, 10.24): 6.0, (0.0, 20.48): 12.0, (5.12, 10.24): 9.0, (5.12, 20.48): 15.0}`；`find(500, True, zram_compress_ms_per_mb=5.12, zram_compress_incompressible_ms_per_mb=20.48) is rows[3]`（ms 3.75 / cost_some 15.0 / some 17.0），只给 b → `匹配到 2 行，请补全其余轴: zram_compress_incompressible_ms_per_mb`。
+
+**走查 CE：`compressibility_group="fg"` + `group_compressibility` [0.25, 0.5, 1.0]（`_groups_default_c()`、low 500 保护开）**
+
+| c | `r_eff` | swapped | free_floor | zram_peak | `zram_compress_ms` | `cost_some` | some（峰） |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 0.25 | 1.2 | 300（`fg_cached` 只有 300） | 350 | 250 | 2.625 | 10.5 | 12.5（12.5） |
+| 0.5 | 1.5 | 300 | 400 | 200 | 2.25 | 9.0 | 11.0（11.0） |
+| 1.0 | 3.0 | 299 | 500 | 99 | 1.495 | 5.98 | 7.98（7.98） |
+
+`report.compressibility_group == "fg"`、`report.group_compressibility == (0.25, 0.5, 1.0)`、`axis_names == ("link.low_kb", "link.protect_low", "group.fg.compressibility")`；未扫三条 zram 快照取 base（5.12 / 10.24 / 4.0）；`pareto() == [rows[2]]`、`pareto(("free_floor_kb",), maximize=("free_floor_kb",)) == [rows[2]]`、`score({"free_floor_kb": 1.0}, maximize=("free_floor_kb",))` 为 `[(1.0, 0.0), (0.5, 0.666667), (0.25, 1.0)]`（`(500 − x) / 150`）；`marginal("group.fg.compressibility", "free_floor_kb") == {0.25: 350.0, 0.5: 400.0, 1.0: 500.0}`、`marginal(…, "global_zram_compress_ms") == {0.25: 2.625, 0.5: 2.25, 1.0: 1.495}`；`find(500, True, group_compressibility=0.5) is rows[1]`，`find(500, True)` → `匹配到 3 行，请补全其余轴: group_compressibility`。
+
+读表：与走查 BV 同数值（c=0.25 时 `x_need 1195` 被 `fg_cached` 300 kB 截断 → free 只到 350、zram 250、some 12.5；c=1.0 与走查 BN 对照逐字段一致 299 / 500 / 99 / 1.495 / 5.98）；差别只在走的是代价-收益账本与报告查询（`pareto / score / find`）。
+
+**走查 CF：`zram_compress_some_per_compress_ms` [0.0, 4.0] × `group.fg.compressibility` [0.5, 1.0]（混合 2×2，点序 product(k, c)）**
+
+| (k, c) | swapped | free_floor | zram_peak | `zram_compress_ms` | `cost_some` | some（峰） |
+| --- | --- | --- | --- | --- | --- | --- |
+| (0.0, 0.5) | 300 | 400 | 200 | 2.25 | 0.0 | 2.0（2.0） |
+| (0.0, 1.0) | 299 | 500 | 99 | 1.495 | 0.0 | 2.0（2.0） |
+| (4.0, 0.5) | 300 | 400 | 200 | 2.25 | 9.0 | 11.0（11.0） |
+| (4.0, 1.0) | 299 | 500 | 99 | 1.495 | 5.98 | 7.98（7.98） |
+
+`axis_names == ("link.low_kb", "link.protect_low", "link.zram_compress.some_per_compress_ms", "group.fg.compressibility")`；未扫 b / h 取 base；`pareto() == [rows[1]]`、`pareto(("zram_compress_ms", "zram_compress_cost_some", "zram_peak_kb")) == [rows[1]]`；`score({"zram_compress_cost_some": 1.0})` 顺序 `(0.0, 0.5, 0.0) / (0.0, 1.0, 0.0) / (4.0, 1.0, 0.664444) / (4.0, 0.5, 1.0)`；`marginal("group.fg.compressibility", "sys_psi_some_avg10")`（round 6）`{0.5: 6.5, 1.0: 4.99}`、`marginal("link.zram_compress.some_per_compress_ms", "sys_psi_some_avg10")`（round 6）`{0.0: 2.0, 4.0: 9.49}`、`pivot(…, "sys_psi_some_avg10") == {(0.0, 0.5): 2.0, (0.0, 1.0): 2.0, (4.0, 0.5): 11.0, (4.0, 1.0): 7.98}`；`find(500, True, zram_compress_some_per_compress_ms=4.0, group_compressibility=1.0) is rows[3]`（cost_some 5.98 / some 7.98 / free_floor 500），只给 some 轴 → `匹配到 2 行，请补全其余轴: group_compressibility`，只给 c → `匹配到 2 行，请补全其余轴: zram_compress_some_per_compress_ms`。与走查 BX 同 4 个点数值。
+
+**走查 CG：校验与护栏（`test_walkthrough_cg_zram_axis_validation_and_guards`）**
+
+- 空轴：`zram_compress_ms_per_mb=()` → `zram_compress_ms_per_mb 不能为空`；`zram_compress_incompressible_ms_per_mb=()` / `zram_compress_some_per_compress_ms=()` 同理；`compressibility_group="fg", group_compressibility=()` → `group_compressibility 不能为空`。
+- 组轴配对：`group_compressibility=(0.5,)`（无组名）→ `group_compressibility 轴需要同时指定 compressibility_group`；`compressibility_group="fg"`（无取值）→ `compressibility_group 需要同时提供 group_compressibility`；`compressibility_group="nope", group_compressibility=(0.5,)` → `未知的组: 'nope'（可用的组: bg, fg）`。
+- 非法系数 / c：`zram_compress_some_per_compress_ms=(-0.5,)` → `参数组合 {link.low_kb=500, link.protect_low=True, link.zram_compress.some_per_compress_ms=-0.5} 非法: some_per_compress_ms 不能为负`（`__cause__` 是 `ValueError`）；`compressibility_group="fg", group_compressibility=(0.0,)` → `参数组合 {link.low_kb=500, link.protect_low=True, group.fg.compressibility=0.0} 非法: compressibility 必须在 (0, 1] 内`；未配 `link.zram_compress` 扫 `zram_compress_some_per_compress_ms=(1.0,)` → `参数组合 {link.low_kb=500, link.protect_low=True, link.zram_compress.some_per_compress_ms=1.0} 非法: link.zram_compress.* 轴需要 base link 已配置 zram_compress（ZramCompressConfig）`。
+- 护栏：`low_kb (400, 500) × protect_low (True, False) × some (0.0, 4.0) × c (0.5, 1.0)` + `max_points=2` → `参数网格共 16 个点，超过 max_points=2`。
+- 混排轴序：`compress_ms_per_mb=(4.0,)` + `zram_compress_some_per_compress_ms=(0.0, 4.0)` + `zram_compress_ms_per_mb=(5.12,)` + `compressibility_group="fg"` + `group_compressibility=(0.5,)` → `axis_names == ("link.low_kb", "link.protect_low", "link.compress_ms_per_mb", "link.zram_compress.some_per_compress_ms", "link.zram_compress.compress_ms_per_mb", "group.fg.compressibility")`；两行 `compress_ms [1.172, 1.172]`（线性只记账、`round(300 × 4 / 1024, 3)`）、`zram_compress_ms [2.25, 2.25]`、`cost_some [0.0, 9.0]`、some `[2.0, 11.0]`、`group_compressibility [0.5, 0.5]`。
+
+**连带同步、测试与基准**
+
+- 连带同步：`tests/test_memcg_global_cost_benefit.py` 的 `OPTIONAL_AXES` 改成 6 条（`PARETO_METRICS` 仍 6 键）；其余旧测试（走查 AY ~ BC / BS / CA 与 `bench_memcg_global_cost_benefit.py` / `bench_memcg_global_zram_whatif.py`）逐字段不变（新参数默认 `None` 不扫、新快照默认 `None`）。
+- 测试与基准：新建 `tests/test_memcg_global_cost_benefit_zram_axes.py` 8 例（`test_zram_axis_constants_and_canonical_names` + 走查 CB / plain / CC / CD / CE / CF / CG 各一例）；新建 `benchmarks/bench_memcg_global_cost_benefit_zram_axes.py` 三项（预算各 3 000 ms，由 GitHub Actions 运行）：
+  `memcg_global_cost_benefit_compressibility`（走查 CE 网格 200 轮：swapped `[300, 300, 299]`、free_floor `[350, 400, 500]`、zram_peak `[250, 200, 99]`、ms `[2.625, 2.25, 1.495]`、cost_some `[10.5, 9.0, 5.98]`、some `[12.5, 11.0, 7.98]`，每轮合计 swapped 899 / free_floor 1 250 / zram_peak 549 / ms 6.37 / cost_some 25.48 / some 31.48，`pareto()` 只留 c=1.0、`score({"free_floor_kb": 1.0}, maximize=("free_floor_kb",))` 分值 `[0.0, 0.666667, 1.0]`）；
+  `memcg_global_cost_benefit_mixed`（走查 CF 网格 150 轮：swapped `[300, 299, 300, 299]`、free_floor `[400, 500, 400, 500]`、zram_peak `[200, 99, 200, 99]`、ms `[2.25, 1.495, 2.25, 1.495]`、cost_some `[0.0, 0.0, 9.0, 5.98]`、some `[2.0, 2.0, 11.0, 7.98]`，每轮合计 swapped 1 198 / free_floor 1 800 / zram_peak 598 / ms 7.49 / cost_some 14.98 / some 22.98）；
+  `memcg_global_cost_benefit_queries`（CF 报告上 2 000 轮：2 × marginal + pivot + pareto + score + find，每轮 marginal 合计 14.48 / pivot 7.98 / score(−1) 1.0 / 前沿 1 点 / cost_some 5.98）。
+
 ## 5. 实操
 
 ```bash
@@ -1328,6 +1427,8 @@ adb shell cat /proc/cgroups                       # 查看各控制器启用情�
 17. 为什么「整机回收」换了组级可压缩性以后，低可压缩性的后台组会让整机 some 反而升得更高？组内 `memory.high` 回收会看 `compressibility` 吗？怎么建模？（答：见 knowledge/04 4.11 / 走查 BN ~ BR：`MemcgGroupConfig.compressibility` c ∈ (0, 1] 是组匿名页里可压缩页的比例；启用 `GlobalLinkConfig.zram_compress` 后，整机回收阶梯二按有效压缩比 `r_eff = R / (R − c·(R − 1))` 申请原始页——c 越低，同样的 gap 要换出更多原始页且压缩块占比更高（走查 BO：beta c=0.5 补 166 gap 要换出 400 而不是 248），同时压缩耗时按 `compress_ms(kb, c) = round((c·kb·b + (1−c)·kb·h) / 1024, 3)` 计算（不可压缩页按更高的 `incompressible_ms_per_mb` 计），再按 `some_per_compress_ms` 经 `add_some` 叠加到整机 some（走查 BN：c=0.5 时换出 300 kB 压缩块 200、耗时 2.25 ms → 9.0 点 → some 2.0 + 9.0 = 11.0；c=1.0 时换出 299 kB、压缩块 99、1.495 ms → 5.98 → some 7.98）。组内 `memory.high` / `memory.max` 回收**不看** c、也不记非线性账本（走查 BR：high 200 / c=0.5 时组内仍按 `compress_ratio` 3.0 换出 300 → zram 100 而不是 200，组 PSI 15.0 而整机 some 0.0）；`zram_compress=None` 时 c 被忽略、非线性两键恒 0.0（向后兼容）；`ZramCompressConfig.order` 在整机层不生效；线性的 `compress_ms / swap_cost_some` 与非线性 `zram_compress_ms / zram_compress_cost_some` 两本账并列，且都只记整机 `global_*`、不进组内账）
 18. 整机联动的 what-if 里怎么把「组可压缩性 c」和「非线性 zram 压缩配置」做成扫描轴？哪些字段扫了也不生效、为什么？默认帕累托指标多了哪两键、会不会把旧前沿结论改掉？（答：见 knowledge/04 4.12 / 走查 BU ~ CA：`link.zram_compress.<ZramCompressConfig 字段>` 6 字段（`compress_ms_per_mb / incompressible_ms_per_mb / decompress_ms_per_mb / copy_ms_per_mb / order / some_per_compress_ms`，`ZRAM_COMPRESS_FIELDS` 由 dataclass 字段自动推导）**要求基准 `link.zram_compress` 非 None**（否则 `link.zram_compress.* 轴需要 base link 已配置 zram_compress（ZramCompressConfig）`，网格里包成 `参数组合 {...} 非法:`），`replace` 派生新 `ZramCompressConfig` 并在 `GlobalLinkConfig` 构造期走 `validate_zram_compress_config`；`group.<组名>.compressibility` 加进 `GLOBAL_GROUP_FIELDS`，c ∈ (0, 1] 非法报 `compressibility 必须在 (0, 1] 内`，`zram_compress=None` 时纯空转（走查 BZ 三点逐字段相同）。`compress_ms_per_mb / incompressible_ms_per_mb / some_per_compress_ms` 只改非线性耗时与 some 反馈（走查 BU：k 0 / 2 / 4 → 耗时恒 2.25 ms、some 2.0 / 6.5 / 11.0；走查 BW 2×2 → 1.5 / 3.0 / 2.25 / 3.75 ms → some 8.0 / 14.0 / 11.0 / 17.0，回收逐点不变）；`group.<组>.compressibility` 改有效压缩比与换出量（走查 BV：c 0.25 / 0.5 / 1.0 → free 350 / 400 / 500、zram 250 / 200 / 99、2.625 / 2.25 / 1.495 ms → some 12.5 / 11.0 / 7.98，c=0.25 时 `x_need 1195` 被成员 300 kB 截断）；`decompress_ms_per_mb / copy_ms_per_mb / order` 在整机层**惰性**（整机回收没有换入模型，压完即写回；供体顺序仍是 `(−excess, 组配置顺序)`、组内 `(−oom_score_adj, pid)`，`order="cost"` 只在 `reclaim_sim` 生效，走查 BY 两 / 四点逐字段相同）。`memcg_global_cost_benefit.PARETO_METRICS` 4 → 6 键（补 `zram_compress_ms / zram_compress_cost_some`）；未配 `zram_compress` 时两键恒 0.0 → 走查 AY / BA / BB 前沿逐字不变，配了时走查 CA 的 low 400 行（峰值 198 / 2.235 ms / 8.94 点）仍严格支配 low 500 行（200 / 2.25 / 9.0））
 
+19. 整机联动代价-收益预设扫描（`memcg_global_cost_benefit`）怎么接上非线性 zram 轴？4 条新轴各改哪本账？为什么 `OPTIONAL_AXES` 扩到 6 条、`PARETO_METRICS` 仍是 6 键？（答：见 knowledge/04 4.13 / 走查 CB ~ CG：`run_memcg_global_cost_benefit_scan` 新增 `zram_compress_ms_per_mb / zram_compress_incompressible_ms_per_mb / zram_compress_some_per_compress_ms` 三条映射到 `link.zram_compress.<字段>`（要求基准 `link.zram_compress` 非 None，否则网格报 `参数组合 {...} 非法: link.zram_compress.* 轴需要 base link 已配置 zram_compress（ZramCompressConfig）`）与 `compressibility_group` + `group_compressibility` 映射到 `group.<组名>.compressibility`（必须成对给，缺一报 `group_compressibility 轴需要同时指定 compressibility_group` / `compressibility_group 需要同时提供 group_compressibility`，未知组报 `未知的组: '<名>'（可用的组: bg, fg）`），轴序固定追加在 `link.compress_ms_per_mb / swap_cost_some_per_mb` 之后，解析与 `replace` 复用 4.12 的 `parse_global_axis / apply_global_axes`；b / h / k 三条只改 `zram_compress_ms / zram_compress_cost_some` 与 some 反馈（走查 CC：k 0 / 2 / 4 → 耗时恒 2.235 / 2.25 ms、low 400 行 some 2.0 / 6.47 / 10.94、low 500 行 2.0 / 6.5 / 11.0；走查 CD 2×2 → 1.5 / 3.0 / 2.25 / 3.75 ms、some 8.0 / 14.0 / 11.0 / 17.0），c 轴改有效压缩比与换出量（走查 CE：c 0.25 / 0.5 / 1.0 → free 350 / 400 / 500、zram 250 / 200 / 99、2.625 / 2.25 / 1.495 ms → some 12.5 / 11.0 / 7.98；走查 CF 混合 2×2 → some 2.0 / 2.0 / 11.0 / 7.98、前沿只留 (0.0, 1.0)）。行末尾加 4 个轴快照（`zram_compress_*` 未配 `link.zram_compress` → None、`group_compressibility` 未指定组 → None），报告末尾加 4 条轴上界 + `compressibility_group`，`find` 加同名关键字，`OPTIONAL_AXES` 2 → 6（`find` 缺轴能提示 `请补全其余轴: group_compressibility` 等）；`PARETO_METRICS` 仍是 6 键、`_row_summary` 仍 17 键——非线性两本账 7.27 就已在前沿里，新轴只是给它们换取值，不需再加指标；未配 `link.zram_compress` 时 c 轴纯空转、旧报告逐字段不变）
+
 ## 7. 自查清单
 
 - [ ] 能用 `/proc/<pid>/cgroup` 判断一个 App 进程落在哪个组
@@ -1362,4 +1463,7 @@ adb shell cat /proc/cgroups                       # 查看各控制器启用情�
 - [ ] 能用 `memcg_global_whatif` 扫 7.27 两条新轴：`link.zram_compress.<6 字段>`（`ZRAM_COMPRESS_FIELDS`，要求基准 `link.zram_compress` 非 None）与 `group.<组名>.compressibility`（`GLOBAL_GROUP_FIELDS == {"low_kb", "compressibility"}`），并说出 `LINK_AXIS_FIELDS` 仍 5 项、`link.zram_compress` 单独出现 / `link.zram_compress.bogus` / `group.bg.high_kb` 各报什么错
 - [ ] 能复述走查 BU ~ BZ：BU（k 0 / 2 / 4 → ms 恒 2.25、cost_some 0.0 / 4.5 / 9.0、some 2.0 / 6.5 / 11.0）、BV（c 0.25 / 0.5 / 1.0 → r_eff 1.2 / 1.5 / 3.0、x_need 1 195 / 598 / 299、free 350 / 400 / 500、zram 250 / 200 / 99、2.625 / 2.25 / 1.495 ms → some 12.5 / 11.0 / 7.98）、BW（b × h 2×2 → 1.5 / 3.0 / 2.25 / 3.75 ms、some 8.0 / 14.0 / 11.0 / 17.0，swapped 全 300）、BX（k × c 2×2 → some 2.0 / 2.0 / 11.0 / 7.98，`score({"sys_psi_some_avg10": 1.0})` = `[0.0, 0.0, 0.664444, 1.0]`，`pareto((sys_psi_peak_some_avg10, zram_peak_kb))` 只留 (0.0, 1.0)）、BY（order / decompress / copy 三条惰性轴四点逐字段相同）与 BZ（非法 order / c=0.0 / 未配 zram 报 `参数组合 … 非法`，未配 zram 时 c 轴空转 299 / 500 / 99 / some 2.0）
 - [ ] 知道主效应 `marginal` 是 `sum / len` 算术均值（9.49 那格末位差 1 ulp，断言前统一 `round(v, 6)`），以及 `pivot_n` 的键列顺序按 `axes` 给定顺序而不是网格轴顺序
-- [ ] 知道 `memcg_global_cost_benefit.PARETO_METRICS` 7.27 起 6 键（补 `zram_compress_ms / zram_compress_cost_some`）、`OPTIONAL_AXES` 不变，并能复述走查 CA（默认 `pareto()` 仍只留 low 400；未配 zram 的旧报告前沿不变）与 `bench_memcg_global_zram_whatif.py` 三项基准的断言值（200 / 150 / 2 000 轮，预算各 3 000 ms）
+- [ ] 知道 `memcg_global_cost_benefit.PARETO_METRICS` 7.27 起 6 键（补 `zram_compress_ms / zram_compress_cost_some`）、`OPTIONAL_AXES` 7.27 时仍 2 条（7.28 起 6 条，见 4.13），并能复述走查 CA（默认 `pareto()` 仍只留 low 400；未配 zram 的旧报告前沿不变）与 `bench_memcg_global_zram_whatif.py` 三项基准的断言值（200 / 150 / 2 000 轮，预算各 3 000 ms）
+- [ ] 能用 `memcg_global_cost_benefit.run_memcg_global_cost_benefit_scan` 扫 7.28 的 4 条非线性轴：`zram_compress_ms_per_mb / zram_compress_incompressible_ms_per_mb / zram_compress_some_per_compress_ms` 与 `compressibility_group` + `group_compressibility`，说出轴序 `low_kb → protect_low → [compress_ms_per_mb] → [swap_cost_some_per_mb] → [zram 三轴] → [group.<组>.compressibility]`、`OPTIONAL_AXES` 6 条、行 4 个新快照与报告 5 个新属性 / `find` 4 个新关键字，以及 `group_compressibility 轴需要同时指定 compressibility_group` / `compressibility_group 需要同时提供 group_compressibility` / `未知的组: 'x'（可用的组: bg, fg）` / `<名> 不能为空` / `参数组合 … 非法` 各自的触发条件
+- [ ] 能复述走查 CB ~ CG：CB（默认扫描新快照 5.12 / 10.24 / 4.0、group_compressibility None；未配 zram 三条快照 None 且 c 轴空转 299 / 500 / 99 / some 2.0）、CC（k 0 / 2 / 4 × low 400 / 500 → cost_some 0.0 / 4.47 / 8.94 与 0.0 / 4.5 / 9.0、some 2.0 / 6.47 / 10.94 与 2.0 / 6.5 / 11.0、score `[0.0, 0.0, 0.496667, 0.5, 0.993333, 1.0]`）、CD（b × h 2×2 → 1.5 / 3.0 / 2.25 / 3.75 ms、some 8.0 / 14.0 / 11.0 / 17.0）、CE（c 0.25 / 0.5 / 1.0 → free 350 / 400 / 500、zram 250 / 200 / 99、ms 2.625 / 2.25 / 1.495、some 12.5 / 11.0 / 7.98、`score({"free_floor_kb": 1.0}, maximize=("free_floor_kb",))` = `[0.0, 0.666667, 1.0]`）、CF（k × c 2×2 → some 2.0 / 2.0 / 11.0 / 7.98、marginal round 6 `{0.5: 6.5, 1.0: 4.99}` / `{0.0: 2.0, 4.0: 9.49}`、`score({"zram_compress_cost_some": 1.0})` = `[0.0, 0.0, 0.664444, 1.0]`）与 CG（空轴 / 组轴配对 / 未知组 / 非法系数与 c / 未配 zram 扫 zram 轴 / max_points 16 点 / 混排轴序）
+- [ ] 知道 `bench_memcg_global_cost_benefit_zram_axes.py` 三项基准的断言值（CE 200 轮每轮合计 swapped 899 / free_floor 1 250 / zram_peak 549 / ms 6.37 / cost_some 25.48 / some 31.48；CF 150 轮每轮合计 swapped 1 198 / free_floor 1 800 / zram_peak 598 / ms 7.49 / cost_some 14.98 / some 22.98；查询 2 000 轮每轮 marginal 14.48 / pivot 7.98 / score(−1) 1.0 / 前沿 1 点 / cost_some 5.98；预算各 3 000 ms）

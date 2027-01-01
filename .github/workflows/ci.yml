@@ -54,6 +54,7 @@ jobs:
           python benchmarks/bench_cost_benefit_zram_some.py
           python benchmarks/bench_memcg_global_zram_compress.py
           python benchmarks/bench_memcg_global_zram_whatif.py
+          python benchmarks/bench_memcg_global_cost_benefit_zram_axes.py
 
   c-tests:
     name: C PSI 解析器 (gcc)
