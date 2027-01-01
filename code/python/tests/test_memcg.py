@@ -255,6 +255,7 @@ def test_walkthrough_m_high_throttle_and_isolation():
                 "max_events": 0,
                 "oom_events": 0,
                 "oom_kills": 0,
+                "oom_group_kills": 0,
                 "throttled_steps": 0,
                 "reclaimed_file_kb": 0,
                 "swapped_kb": 0,
