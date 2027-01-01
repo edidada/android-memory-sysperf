@@ -147,7 +147,7 @@ def bench_memcg_global_psi_grid() -> None:
     for _ in range(PSI_GRID_ROUNDS):
         res = run_memcg_global_grid(
             _aj_groups(),
-            _aj_members(),
+            _aj_members,
             steps,
             axes,
             config=MemcgConfig(zram_limit_kb=5_000, compress_ratio=2.0),
