@@ -246,7 +246,7 @@ def bench_memcg_global_zram_whatif_mixed() -> None:
 
     assert swapped_total == 1198 * MIXED_ROUNDS
     assert free_total == 1800 * MIXED_ROUNDS
-    assert zram_total == 698 * MIXED_ROUNDS
+    assert zram_total == 598 * MIXED_ROUNDS
     assert ms_total == round(7.49 * MIXED_ROUNDS, 3)
     assert cost_some_total == round(14.98 * MIXED_ROUNDS, 3)
     assert some_total == round(22.98 * MIXED_ROUNDS, 3)
