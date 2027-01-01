@@ -1859,7 +1859,9 @@ compress = (60 × 5.12 + 60 × 10.24) / 1024 = **0.9**；汇总 `swapped_kb=420`
   zram_used_kb=50 / zram_compress_ms=0.75 / min_free_kb=500 / kills=0`，累计换出 `300×200` vs `150×200`、zram `200×200` vs `50×200`、
   压缩耗时 `2.25×200 = 450` vs `0.75×200 = 150`；实测耗时见 `tests-reports/` 当轮报告；
 - 测试：新增 `code/python/tests/test_zram_compress.py` 18 例（常量 / 纯折算 4 例 / 校验 3 例 / 走查 AB 3 例 / 走查 AC 3 例 /
-  容量边界 1 例 / 排序回退 1 例 / 热度模式换入 1 例 / 回归 2 例）；`ci.yml` 微基准清单追加 `benchmarks/bench_zram_compress.py`（18 → 19 个脚本）。
+  容量边界 1 例 / 排序回退 1 例 / 热度模式换入 1 例 / 回归 2 例）；并给 `tests/test_reclaim_sim.py` 的
+  `test_run_replays_allocation_sequence_and_summarises` 精确 `summary()` 断言补上 `zram_compress_ms=0.0 / zram_decompress_ms=0.0`
+  两键（新增 summary 键的唯一旧断言破口）；`ci.yml` 微基准清单追加 `benchmarks/bench_zram_compress.py`（18 → 19 个脚本）。
 
 **边界与教学简化（本节）**：
 - 可压缩性是**进程级单标量** c（不是 per-page 分布 / 也不是随时间变化的熵），有效压缩比用线性混合

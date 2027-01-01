@@ -262,6 +262,9 @@ def test_run_replays_allocation_sequence_and_summarises():
         "swap_in_steps": 0,
         "swap_in_heat_mode": False,
         "swap_in_heat_peak": 0.0,
+        # 7.19：未设 zram_compress 时两个非线性耗时键恒 0.0
+        "zram_compress_ms": 0.0,
+        "zram_decompress_ms": 0.0,
     }
     assert len(sim.history) == 3
     assert sim.history[2].action == DIRECT_RECLAIM
