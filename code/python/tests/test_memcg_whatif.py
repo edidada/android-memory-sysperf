@@ -125,7 +125,7 @@ def test_parse_axis_and_fields():
         "swap_in_decompress_ms_per_mb",
         "swap_in_cost_some_per_mb",
     }
-    assert GROUP_FIELDS == {"high_kb", "max_kb", "oom_group", "low_kb"}
+    assert GROUP_FIELDS == {"high_kb", "max_kb", "oom_group", "low_kb", "compressibility"}
     assert DERIVED_METRICS == ("first_oom_kill_step", "oom_kill_steps")
 
     assert parse_axis("memcg.zram_limit_kb") == ("memcg", "", "zram_limit_kb")

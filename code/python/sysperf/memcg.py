@@ -75,6 +75,13 @@
    本模块只保存该字段（顺带自动进 `memcg_whatif.GROUP_FIELDS` 的 `group.<组名>.low_kb` 轴，在纯组内限额下不改变
    任何指标），真正读取它的是 `memcg_global.MemcgGlobalLink`（组 usage ≤ low 的组在全局回收里被跳过、组最多被
    全局回收 `usage − low_kb`）。
+10. 组可压缩页比例 `MemcgGroupConfig.compressibility`（默认 1.0 = 全部可压缩，`(0, 1]`，7.26）：
+   由 `zram_compress.validate_compressibility` 校验（非法报 `compressibility 必须在 (0, 1] 内`）。与 `low_kb`
+   一样**组内 high / max 触发的回收不看它**（组内 `_reclaim` 仍按 `compress_ratio` 折算），真正读取它的是
+   `memcg_global.MemcgGlobalLink` 的整机回收：配置了 `GlobalLinkConfig.zram_compress` 时，整机阶梯二按该组的
+   有效压缩比 `r_eff = R / (R − c·(R − 1))` 申请原始页并调用 `_swap_out(..., ratio=r_eff)`（临时覆盖压缩比，
+   不改进程级页面归属）；它会自动进 `memcg_whatif.GROUP_FIELDS` 的 `group.<组名>.compressibility` 轴，在纯组内
+   限额回放里不改变任何指标。
 
 所有默认值都是教学取值，不是真机标定。
 """
@@ -88,6 +95,7 @@ from .freezer_model import CACHED, FROZEN, VALID_STATES
 from .lmkd import select_victim
 from .psi_dynamics import PsiDynamics, PsiDynamicsConfig
 from .watermark import DIRECT_RECLAIM, OK
+from .zram_compress import validate_compressibility
 
 # 组内回收只动 cached / frozen 成员（与 reclaim_sim.RECLAIMABLE_STATES 同口径）
 RECLAIMABLE_STATES: Tuple[str, ...] = (CACHED, FROZEN)
@@ -117,6 +125,10 @@ class MemcgGroupConfig:
       整机 / 跨组回收（`memcg_global.MemcgGlobalLink`）跳过本组；组最多被全局回收 `usage − low_kb`。
       **组内 high / max 触发的回收不看它**；在只有 `MemcgSimulator` 的回放里它不改变任何指标。
       加在字段表末尾（`oom_group` 之后）以保持旧位置参数 `(name, high_kb, max_kb, oom_group)` 兼容。
+    - compressibility：组内匿名页的可压缩页比例 c ∈ (0, 1]（默认 1.0 = 全部可压缩，7.26；见模块 docstring
+      第 10 条）。**组内 high / max 触发的回收不看它**；只有 `memcg_global.MemcgGlobalLink` 在
+      `GlobalLinkConfig.zram_compress` 已设置时才读它（有效压缩比 `R / (R − c·(R − 1))` 与非线性压缩耗时）。
+      加在字段表末尾（`low_kb` 之后）以保持旧位置参数 `(name, high_kb, max_kb, oom_group, low_kb)` 兼容。
     """
 
     name: str
@@ -124,6 +136,7 @@ class MemcgGroupConfig:
     max_kb: int = 0
     oom_group: bool = False
     low_kb: int = 0
+    compressibility: float = 1.0
 
     def __post_init__(self) -> None:
         if not isinstance(self.name, str) or not self.name:
@@ -136,6 +149,8 @@ class MemcgGroupConfig:
             raise ValueError("oom_group 必须是 bool")
         if self.low_kb < 0:
             raise ValueError("low_kb 不能为负")
+        # 可压缩页比例 (0, 1]：not (c > 0 and c <= 1) 同时拦住 0、负数、> 1 与 NaN
+        validate_compressibility(self.compressibility)
 
 
 @dataclass
@@ -448,17 +463,22 @@ class MemcgSimulator:
             need -= take
         return reclaimed
 
-    def _swap_out(self, group: str, need_kb: int) -> int:
+    def _swap_out(self, group: str, need_kb: int, ratio: Optional[float] = None) -> int:
         """只在组内把**匿名页换出到共享 zram**（阶梯二），按 need_kb kB（原始匿名页口径）申请，返回换出的原始页 kB。
 
         候选为本组存活、`state in RECLAIMABLE_STATES` 且 `anon_kb > 0` 的成员，按 `oom_score_adj` 降序、pid 升序；
         每个成员 `x = min(anon_kb, 剩余 need, int(zram_free × ratio))`、压缩块 `cost = int(x / ratio)`（防御性钳到
         `zram_free`）：`anon_kb −= x`、`swapped_kb += x`、`zram_kb += cost`、`zram_used_kb += cost`（刷新峰值）、
         `free_kb += x − cost`。共享 zram 满（`zram_free <= 0`）即停。`MemcgGlobalLink` 的整机回收阶梯二直接调用它。
+
+        `ratio`（7.26）：本次换出用的压缩比，`None`（默认）= `self.config.compress_ratio`（组内 high / max 回收
+        与旧版逐字段一致）；`MemcgGlobalLink` 配置了 `GlobalLinkConfig.zram_compress` 时传该组的有效压缩比
+        `r_eff = R / (R − c·(R − 1))`（`c = MemcgGroupConfig.compressibility`），只影响本次换出的压缩块折算，
+        不改 `self.config.compress_ratio` 与成员页归属。
         """
         if need_kb <= 0:
             return 0
-        ratio = self.config.compress_ratio
+        ratio = self.config.compress_ratio if ratio is None else ratio
         need = need_kb
         swapped = 0
         anon_donors = [

@@ -996,7 +996,7 @@ min 从 300 降到 200 后步 2 的 action 从 direct 变 kswapd（同一份场�
 
 - `GlobalLinkConfig(min_kb=0, low_kb=0, protect_low=True, psi=PsiDynamicsConfig(), compress_ms_per_mb=0.0, swap_cost_some_per_mb=0.0)`：两个系数加在字段表末尾，旧位置参数 `GlobalLinkConfig(200, 500, False, PsiDynamicsConfig())` 仍兼容；校验用 `not (x >= 0.0)` → `compress_ms_per_mb 不能为负` / `swap_cost_some_per_mb 不能为负`（同时拦 NaN）。
 - `compress_ms(swapped_kb)` / `swap_cost_some(swapped_kb)` = `round(swapped_kb × 系数 / 1024.0, 3)`；`swapped_kb <= 0` 或系数为 0 → `0.0`（与 `memcg.py` 4.4 / `swap_cost.py` / `swapin.py` 的 `round(kb × 系数 / 1024, 3)` 口径一致，只是「1024」把 kB 折成 MB）。
-- `MemcgGlobalLink.step()`：先 `some, full = self.sys_psi.observe(action)`，再算本步代价；`swap_cost_some > 0.0` 时 `some = self.sys_psi.add_some(swap_cost_some)`（封顶 `some_max`、刷新 `peak_some_avg10`、不动 full 与连续 direct 计数）；`compress_ms` 只记账不反馈 PSI（压缩 CPU 耗时的非线性反馈仍是 4.12 / knowledge 后续可做项）。`GlobalLinkStep` 末尾加 `compress_ms: float = 0.0` / `swap_cost_some: float = 0.0`（旧位置参数兼容）。
+- `MemcgGlobalLink.step()`：先 `some, full = self.sys_psi.observe(action)`，再算本步代价；`swap_cost_some > 0.0` 时 `some = self.sys_psi.add_some(swap_cost_some)`（封顶 `some_max`、刷新 `peak_some_avg10`、不动 full 与连续 direct 计数）；`compress_ms` 只记账不反馈 PSI（压缩 CPU 耗时的非线性反馈由 4.11 / 7.26 补上：`GlobalLinkConfig.zram_compress` + `some_per_compress_ms`；`memcg_cost_benefit` 侧的非线性 zram 轴仍是后续可做项）。`GlobalLinkStep` 末尾加 `compress_ms: float = 0.0` / `swap_cost_some: float = 0.0`（旧位置参数兼容）。
 - 累计：`_global_compress_ms` / `_global_swap_cost_some` 逐 step `round(prev + x, 3)`；`summary()` 追加 `global_compress_ms / global_swap_cost_some / global_compress_ms_per_mb / global_swap_cost_some_per_mb`（后两个是系数快照）。
 - **只记整机账**：整机换出代价不进组内 `groups.<名>.compress_ms` / `groups.<名>.psi_*`（组内代价账本仍是 4.4 `MemcgSimulator` 自己的 `compress_ms_per_mb / swap_cost_some_per_mb`）；`memcg_global_whatif.py` 的 `LINK_AXIS_FIELDS` 3 → 5（加 `compress_ms_per_mb / swap_cost_some_per_mb`）、`GLOBAL_SUMMARY_KEYS` 13 → 17（加上述 4 键），4.9 的轴解析报错文案同步成 `支持 link.min_kb、low_kb、protect_low、compress_ms_per_mb 或 swap_cost_some_per_mb`。
 
@@ -1108,6 +1108,97 @@ min 从 300 降到 200 后步 2 的 action 从 direct 变 kswapd（同一份场�
   `memcg_global_cost_scan`（走查 AH + 系数 4.0 / 8.0，默认 6 点 `link.low_kb [400, 500, 600] × link.protect_low [True, False]`：swapped `[199, 199, 300, 399, 300, 599]`、free_floor `[400, 400, 450, 500, 450, 600]`、compress_ms `[0.777, 0.777, 1.172, 1.559, 1.172, 2.34]`、swap_cost_some `[1.555, 1.555, 2.344, 3.117, 2.344, 4.68]`、some `[3.555, 3.555, 4.344, 5.117, 4.344, 6.68]`、protected `[1, 0, 1, 0, 1, 0]`、donor `[1, 1, 1, 2, 1, 2]`、zram_peak `[99, 99, 150, 199, 150, 299]`，默认 `pareto()` 唯一前沿 `(400, True)`，每轮合计 swapped 1 996 / free 2 800 / compress 7.797 ms / swap_cost_some 15.595 / some 27.595）；
   `memcg_global_cost_psi_steps`（走查 AJ 5 步 + 系数 4.0 / 8.0：逐步 compress `[2.34, 3.121, 3.121, 0.402, 0.0]`、swap_cost_some `[4.68, 6.242, 6.242, 0.805, 0.0]`、some `[6.68, 27.922, 49.164, 51.969, 53.969]`、full `[0.0, 0.0, 12.0, 6.0, 3.0]`，summary 累计 `swapped 2 300 / compress 8.984 / swap_cost_some 17.969 / some 53.969 / full 3.0 / 峰值 53.969 · 12.0`），由 GitHub Actions 运行。
 
+### 4.11 整机联动层接入组可压缩性与非线性 zram 压缩（7.26）
+
+4.8 ~ 4.10 的整机回收都按全局 `compress_ratio` 线性折算（换出 x kB 的压缩块恒为 `int(x / r)`、压缩耗时恒按 `compress_ms_per_mb × 换出量` 线性计），4.10.1 也留了口子：`compress_ms` 只记账不反推 PSI，非线性压缩 CPU 反馈还没接。真实 zram 里不同组的页可压缩性差别很大（`zram_compress.py` 7.19 已对 `reclaim_sim` 做了进程级建模）：后台组若大都是已压缩图片 / 高熵数据（可压缩页比例 c 低），换出同样的原始页**既省不了多少内存**（有效压缩比趋近 1）**又更费 CPU**（不可压缩页要跑完整算法才判不可压缩）。7.26 把「非线性 zram + 压缩 CPU → some 反馈」接到整机联动层：
+
+① `MemcgGroupConfig` 末尾加组级可压缩页比例 `compressibility`（c ∈ (0, 1]，默认 1.0）；`MemcgSimulator._swap_out(group, need_kb, ratio=None)` 加可选压缩比；
+② `GlobalLinkConfig` 末尾加 `zram_compress: Optional[ZramCompressConfig] = None`（默认不启用，旧行为逐字段不变）；
+③ 启用后 `MemcgGlobalLink` 的整机回收阶梯二按组有效压缩比 `r_eff = R / (R − c·(R − 1))`（`R = MemcgConfig.compress_ratio`）申请与换出，本步换出再按 `ZramCompressModel.compress_ms(kb, c)` 折出 `zram_compress_ms`、按 `cost_some = round(zram_compress_ms × some_per_compress_ms, 3)` 叠加到整机 some（在**线性** `swap_cost_some` 的 `add_some` 之后，只在 > 0.0 时调用）；
+④ `GLOBAL_SUMMARY_KEYS` 17 → 19、`MemcgGlobalCostBenefitRow` 末尾加 `zram_compress_ms / zram_compress_cost_some`；`memcg_whatif.GROUP_FIELDS` 由字段自动推导，多出 `group.<组名>.compressibility` 轴（纯组内回放不改变任何指标）。
+
+#### 4.11.1 配置、口径与边界
+
+- `MemcgGroupConfig(name, high_kb=0, max_kb=0, oom_group=False, low_kb=0, compressibility=1.0)`：加在字段表末尾，旧位置参数 `(name, high_kb, max_kb, oom_group, low_kb)` 仍兼容；校验复用 `zram_compress.validate_compressibility`（`not (c > 0.0 and c <= 1.0)` 一起拦住 0、负数、> 1 与 NaN）→ `compressibility 必须在 (0, 1] 内`。
+- `GlobalLinkConfig(..., zram_compress=None)`：加在字段表末尾；`validate_global_link_config` 里 `zram_compress is not None` 时调用 `validate_zram_compress_config`（order 非法 → `order 必须是 'adj' 或 'cost' 之一`；五系数为负或 NaN → `<名> 不能为负`），`MemcgGlobalLink.__init__` 构造期即报错。
+- `MemcgSimulator._swap_out(group, need_kb, ratio=None)`：`ratio=None`（默认）= `self.config.compress_ratio`（组内 high / max 回收与旧版逐字段一致）；`MemcgGlobalLink` 启用 zram 时传该组 `r_eff`，只影响本次换出的 `orig_capacity = int(zram_free × ratio)` 与 `cost = int(x / ratio)`，不改 `self.config.compress_ratio` 与成员页归属。
+- `MemcgGlobalLink._global_reclaim(target_kb)` 阶梯二：`ratio = self._zram.effective_ratio(base_ratio, group_cfg.compressibility) if self._zram else base_ratio`；`x_need = ceil(gap × ratio / (ratio − 1.0))` 再回退到满足 `x − int(x / ratio) >= gap` 的最小整数（与 4.8 同一套回退，只是 r 换成 `r_eff`）；`_swap_out(name, min(excess, x_need), ratio=ratio)`；返回值多带 `swapped_by_group: Dict[str, kB]`（只含本步实际换出 > 0 的组，供非线性耗时按组取 c）。
+- `MemcgGlobalLink.step()` 顺序：组内结算 → 水位判定 → 全局回收（得 `swapped` 与 `swapped_by_group`）→ `sys_psi.observe(action)` → `compress_ms = link.compress_ms(swapped)` → `swap_cost_some = link.swap_cost_some(swapped)`（> 0.0 时 `add_some`）→ **非线性**：`zram_compress_ms = round(Σ_groups zram.compress_ms(kb, c_group), 3)`（`self._zram is not None and swapped > 0` 才进）→ `zram_cost_some = zram.cost_some(zram_compress_ms)`（> 0.0 时 `add_some`，封顶 some_max、刷新峰值、不改 full 与连续 direct 计数）→ `under_min_kb` → 累计 → `GlobalLinkStep`。
+- 新字段：`GlobalLinkStep` 末尾 `zram_compress_ms: float = 0.0`、`zram_compress_cost_some: float = 0.0`；`summary()` 追加 `global_zram_compress_ms / global_zram_compress_cost_some`（逐 step `round(prev + x, 3)`，未配置 `zram_compress` 时恒 0.0）；`memcg_global_whatif.GLOBAL_SUMMARY_KEYS` 17 → 19（`flatten_global_link_summary` 原样搬入两键，模块 docstring 里的「17 个」同步改「19 个」，`GLOBAL_SUMMARY_KEYS` 测试集合同步）；`memcg_global_cost_benefit.MemcgGlobalCostBenefitRow` 末尾加 `zram_compress_ms / zram_compress_cost_some`（默认 0.0，`_row_summary` 15 → 17 键、`_row_from_point` 取 `summary["global_zram_compress_*"]`），本轮**不**把这两键加进 `PARETO_METRICS`、也**不**提供 `link.zram_compress.*` / `group.<组名>.compressibility` 的 what-if 轴（`memcg_global_whatif.GLOBAL_GROUP_FIELDS` 仍 `{"low_kb"}`、`LINK_AXIS_FIELDS` 仍 5 项）。
+- 边界（教学简化）：**组内** high / max 回收完全不看 `compressibility`（走查 BR：`high_kb=200`、c=0.5 时组内仍按 `compress_ratio=3.0` 换出 300 → zram 100 而不是 200，非线性两键仍 0.0）；`ZramCompressConfig.order`（"adj" / "cost"）在整机层**不生效**（供体顺序仍是 `(−excess, 组配置顺序)`、组内成员选择仍是 `(−oom_score_adj, pid)`）；线性的 `compress_ms / swap_cost_some` 账本口径不变（两本账并列，与 7.19 的 `swap_compress_ms` 并列 `zram_compress_ms` 同口径）；非线性代价只记整机账（不进组 `groups.*` 与组 PSI）；`swapped_by_group` 是本步每组的实际换出量（不是逐次 `_swap_out` 分笔，单组单步最多一次 `_swap_out`，等价）。
+
+#### 4.11.2 走查 BN ~ BS（`tests/test_memcg_global_zram_compress.py`）
+
+统一 zram 配置 `ZramCompressConfig(compress_ms_per_mb=5.12, incompressible_ms_per_mb=10.24, decompress_ms_per_mb=5.12, copy_ms_per_mb=0.512, some_per_compress_ms=4.0)`，默认 PSI（kswapd +2.0、direct +15.0、ok ×0.5）。
+
+**走查 BN：单组 c = 0.5（走查 AH 场景 + `MemcgConfig(zram_limit_kb=1_000, compress_ratio=3.0)`、`GlobalLinkConfig(min_kb=200, low_kb=500, zram_compress=…)`、free 800、charge(302, anon 500)）**
+
+| 组配置 | `r_eff` | `x_need` | 步 `(action, free, zram, swapped)` | donors / protected | 步 some（full） | `zram_compress_ms` / `zram_compress_cost_some` |
+| --- | --- | --- | --- | --- | --- | --- |
+| fg c=0.5（主场景） | `3/(3−0.5×2)=1.5` | 598 | `(KSWAPD, 400, 200, 300)` | `("fg",)` / `("bg",)` | **11.0**（0.0） | 2.25 / 9.0 |
+| fg c=1.0 + zram | 3.0 | 299 | `(KSWAPD, 500, 99, 299)` | `("fg",)` / `("bg",)` | **7.98**（0.0） | 1.495 / 5.98 |
+| fg c=0.5 + `zram_compress=None` | —（忽略 c，按 3.0） | 299 | `(KSWAPD, 500, 99, 299)` | `("fg",)` / `("bg",)` | 2.0（0.0） | 0.0 / 0.0 |
+
+读表：c=0.5 时 `r_eff = 3/(3 − 0.5×2) = 1.5`，同样把 free 从 300 补到 low 500（gap 200）需要 `x_need 598`（598 − int(598/1.5) = 200）；fg 可换出的只有 `fg_cached` 300 → 只换出 300、压缩块 `int(300/1.5) = 200`（比 c=1.0 多占 101 kB zram、少剩 100 kB free）；`compress_ms(300, 0.5) = (150×5.12 + 150×10.24)/1024 = 2.25` ms → `× 4.0 = 9.0` 点 → 整机 some `2.0 + 9.0 = 11.0`。c=1.0（或 `zram_compress=None`）时 `r_eff = R = 3.0` → 与 4.8 旧行为逐字段一致（299 / 500 / 99），只是多出 `compress_ms(299, 1.0) = 1.495 ms → 5.98 点 → some 7.98`。summary 两键 `global_zram_compress_ms = 2.25 / global_zram_compress_cost_some = 9.0`（c=0.5），`global_donor_steps = {"bg": 0, "fg": 1}`、`zram_peak_kb = 200`；组内 `groups.fg.swapped_kb / compress_ms / psi_some_avg10` 仍 0（整机账不进组内）。
+
+**走查 BO：两组不同 c（groups `alpha()` / `beta(compressibility=0.5)`；members `alpha_cached(501, adj 300, anon 200, CACHED)`、`alpha_app(502, adj 0, ACTIVE)` 承接 charge 400、`beta_cached(503, adj 800, anon 400, CACHED)`；config ratio 3.0 / zram 1 000；link min 200 / low 600 + zram；free 700）**
+
+| 版本 | alpha（r_eff 3.0） | beta（r_eff 1.5 · 3.0） | 步 `(free, zram, swapped)` | 步 some | `zram_compress_ms` / `cost_some` |
+| --- | --- | --- | --- | --- | --- |
+| 启用 zram | gap 300、x_need 449 → 换出 200（cost 66）→ free 434 / zram 66 | gap 166、x_need 496 → 换出 400（cost 266）→ free 568 / zram 332 | `(KSWAPD, 568, 332, 600)` | **18.0**（0.0） | 4.0 / 16.0 |
+| 无 zram 对照 | 同上 → free 434 / zram 66 | gap 166、r 3.0、x_need 248 → 换出 248（cost 82） | `(KSWAPD, 600, 148, 448)` | 2.0（0.0） | 0.0 / 0.0 |
+
+读表：供体按未保护余量降序 `alpha(600) → beta(400)`；alpha 只有 200 kB 可换出（`alpha_app` 是 ACTIVE 不可换），成本 66；beta 因 c=0.5 有效压缩比只有 1.5 → `x_need 496` 把 gap 166 补齐（换出 400、成本 266、free 从 434 一步到 568）。非线性耗时按组取 c 求和：`alpha 200×5.12/1024 = 1.0` + `beta (200×5.12 + 200×10.24)/1024 = 3.0` = `4.0 ms` → `× 4.0 = 16.0` 点 → some `2.0 + 16.0 = 18.0`；`global_donor_steps = {"alpha": 1, "beta": 1}`、`zram_peak_kb = 332`。无 zram 对照说明同样的 gap 下「c 低 → 要换出更多原始页才够」：beta 只需 248 kB（总 448）而不是 400 kB（总 600）。
+
+**走查 BP：线性代价 + 非线性 zram 代价叠加（groups `app(compressibility=0.5)`；members `app_cached(501, adj 500, anon 600, CACHED)` + `app_top(502, adj 0, anon 100, ACTIVE)`；config zram 1 000 / ratio 3.0；link `min_kb=300, low_kb=600, compress_ms_per_mb=5.12, swap_cost_some_per_mb=2.0` + zram；free 1 000；2 步：charge(502, anon 500) → 空）**
+
+| 步 | action | swapped / free / zram | `compress_ms` | `swap_cost_some` | `zram_compress_ms` | `zram_compress_cost_some` | 整机 some（full） |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | KSWAPD | 298 / 600 / 198 | 1.49 | 0.582 | 2.235 | 8.94 | **11.522**（0.0） |
+| 2（ok 步） | OK | 0 / 600 / 198 | 0.0 | 0.0 | 0.0 | 0.0 | 5.761（0.0） |
+
+`summary()`：`global_swapped_kb=298`、`global_compress_ms=1.49`、`global_swap_cost_some=0.582`、`global_zram_compress_ms=2.235`、`global_zram_compress_cost_some=8.94`、`sys_psi_some_avg10=5.761`（`round(11.522×0.5, 3)`）、峰值 `some 11.522` / `full 0.0`、`global_kswapd_steps=1` / `global_ok_steps=1`、`under_min_steps=0`、`zram_peak_kb=198`。读表：步 1 free 500 → gap 100 → `r_eff 1.5` → `x_need 298` → 换出 298（cost 198）→ free 600；线性两键先算（`298×5.12/1024 = 1.49`、`298×2/1024 = 0.582` → some `2.0 + 0.582 = 2.582`），非线性再叠加（`compress_ms(298, 0.5) = (149×5.12 + 149×10.24)/1024 = 2.235` → `8.94` → `2.582 + 8.94 = 11.522`）。线性-only 对照（不配 zram）：`x_need 149` → 换出 149（cost 49）→ free 600 / zram 49、`compress_ms 0.745` / `swap_cost_some 0.291` → some `2.291`。
+
+**走查 BQ：zram 上限饱和 + under_min（groups `app(compressibility=0.5)`；members `app_cache(101, adj 500, anon 400, CACHED)`；config zram **100** / ratio 3.0；link `min_kb=100, low_kb=500` + zram；free 600；2 步各 charge(101, anon 300)）**
+
+| 步 | action | free / zram | swapped（cost） | `zram_compress_ms` / `cost_some` | 整机 some（full） | under_min_kb |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | KSWAPD | 350 / 100 | 150（100） | 1.125 / 4.5 | **6.5**（0.0） | 0 |
+| 2 | DIRECT_RECLAIM | 50 / 100 | 0（0） | 0.0 / 0.0 | **21.5**（0.0） | **50** |
+
+`summary()`：`global_swapped_kb=150`、`global_zram_compress_ms=1.125`、`global_zram_compress_cost_some=4.5`、`sys_psi_some_avg10=21.5`、峰值 some 21.5 / full 0.0、`under_min_steps=1`、`global_kswapd_steps=1`、`global_direct_steps=1`、`zram_peak_kb=100`、`free_kb=50`。读表：步 1 free 300 → gap 200 → `x_need 598`，但 zram 只剩 100 kB → `orig_capacity = int(100×1.5) = 150` → 只换出 150（cost 100）→ free 350；`compress_ms(150, 0.5) = (75×5.12 + 75×10.24)/1024 = 1.125` → `4.5` 点 → some `2.0 + 4.5 = 6.5`。步 2 free 50 < min 100 → direct；zram 已满（`zram_free = 0`）→ 换出 0、donors 空、非线性两键 0.0；some `6.5 + 15.0 = 21.5`，连续 direct 仅 1 步（阈值 2）→ full 仍 0.0；缺口 `under_min_kb = 100 − 50 = 50`。
+
+**走查 BR：组内 high 回收不看 `compressibility`（groups `app(high_kb=200, compressibility=0.5)`；members `app_cache(501, adj 500, anon 300, CACHED)`；config zram 1 000 / ratio 3.0；link min 0 / low 0 + zram；free 1 000；charge(501, anon 200)）**
+
+| 项 | 值 |
+| --- | --- |
+| 组内 high 回收 | usage 500 > high 200 → 回收 300 → `_swap_out(app, 300)` 默认 ratio **3.0** → cost `int(300/3) = 100`（不是 c=0.5 的 200） |
+| 步 | `(OK, free 1_000, zram 100, swapped 0, donors (), under_min 0)`；`zram_compress_ms=0.0` / `cost_some=0.0`；整机 some 0.0 / full 0.0 |
+| 组快照 `groups.app` | `(high_hit True, high_throttled False, max_hit False, usage_kb 200, reclaimed_file_kb 0, swapped_kb 300, compress_ms 0.0, swap_cost_some 0.0, psi_some_avg10 15.0, psi_full_avg10 0.0)` |
+| `summary()` | `global_swapped_kb=0`、`global_zram_compress_ms=0.0`、`global_zram_compress_cost_some=0.0`、`sys_psi_some_avg10=0.0`、`groups.app.psi_some_avg10=15.0`、`zram_peak_kb=100` |
+
+读表：`compressibility` 与 `low_kb` 一样只服务整机回收；组内 high / max 触发的回收按组自己的限额走，不读 c、也不记非线性账本（组 PSI direct 15.0 而整机 some 仍 0.0，与 4.8 的口径一致）。
+
+**走查 BS：`memcg_global_cost_benefit` 行指标与两新键（走查 BN 底座；`low_kb=(400, 500)`、`protect_low=(True,)`、config ratio 3.0 / zram 1 000、`link=GlobalLinkConfig(min_kb=200, low_kb=500, zram_compress=…)`、free 800、charge(302, anon 500)）**
+
+| 行 | swapped | free_floor | zram_peak | `zram_compress_ms` | `zram_compress_cost_some` | some（峰） | protected / donor | 线性 `compress_ms / swap_cost_some` |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| low 400 | 298 | 400 | 198 | 2.235 | 8.94 | 10.94（10.94） | 1 / 1 | 0.0 / 0.0 |
+| low 500 | 300 | 400 | 200 | 2.25 | 9.0 | 11.0（11.0） | 1 / 1 | 0.0 / 0.0 |
+
+两行 `reclaimed_file_kb = 0`、`under_min_steps = 0` / `under_min_peak_kb = 0`、`sys_psi_full_avg10 = 0.0`、`total_reclaimed_kb = swapped_kb`；`report.pareto(("zram_compress_ms", "under_min_peak_kb")) == [low 400 行]`（2.235 < 2.25 且 gap 同为 0）、`report.score({"zram_compress_cost_some": 1.0})` 为 `[low 400 → 0.0, low 500 → 1.0]`；`report.grid.points[0].summary` 含 `global_zram_compress_ms=2.235`、`global_zram_compress_cost_some=8.94`（`GLOBAL_SUMMARY_KEYS` 19 键经 `flatten_global_link_summary` 原样搬入），`run_memcg_global_grid` 的 `values("global_zram_compress_ms") == [2.25]`、`values("global_zram_compress_cost_some") == [9.0]`（`link.low_kb [500]`）。
+
+**校验、边界与测试/基准（`test_group_compressibility_field_and_validation` / `test_global_link_zram_compress_config_validation` / `test_zram_compress_none_ignores_compressibility` / `test_zram_some_zero_does_not_raise_peak`）**
+
+- `MemcgGroupConfig("app")` 默认 `compressibility == 1.0`、`MemcgGroupConfig("app", 100, 200, True, 300)` 旧位置参数兼容（c 仍 1.0）；`0 / 0.0 / -0.1 / 1.5 / NaN` → `compressibility 必须在 (0, 1] 内`；`MemcgSimulator.group_config("app").compressibility` 可读。
+- `GlobalLinkConfig().zram_compress is None`；旧位置参数 `GlobalLinkConfig(200, 500, True, psi=…)` 仍兼容；非法配置在 `validate_global_link_config` 与 `MemcgGlobalLink(...)` 构造期即 `ValueError`（order 非法 / `compress_ms_per_mb`、`incompressible_ms_per_mb`（NaN）、`some_per_compress_ms` 为负）。
+- `zram_compress=None` 时组 c 被忽略（走查 BN 第三行）；`some_per_compress_ms=0.0` 时仍记 `zram_compress_ms=2.25`，但 `zram_compress_cost_some=0.0`、不调 `add_some`、`sys_psi_peak_some_avg10` 保持 2.0。
+- 连带同步：`tests/test_memcg_whatif.py` 的 `GROUP_FIELDS == {"high_kb", "max_kb", "oom_group", "low_kb", "compressibility"}`；`tests/test_memcg_global_whatif.py` 的 `GLOBAL_SUMMARY_KEYS` 19 键（`LINK_AXIS_FIELDS` 5 项、`GLOBAL_GROUP_FIELDS == {"low_kb"}` 不变）；其余旧测试（`test_memcg.py` / `test_memcg_swap_in.py` / `test_memcg_oom_group.py` 的 `sim.summary()` 全等、`test_memcg_global.py` 走查 AH ~ AN）逐字段不变（新字段默认 0.0 / None、旧位置参数兼容）。
+- 测试与基准：新建 `tests/test_memcg_global_zram_compress.py` 11 例（`test_group_compressibility_field_and_validation`、`test_global_link_zram_compress_config_validation`、`test_zram_compress_none_ignores_compressibility`、走查 BN 两例、BO、BP、BQ、BR、BS 各一例、`test_zram_some_zero_does_not_raise_peak`）；新建 `benchmarks/bench_memcg_global_zram_compress.py` 三项（预算各 3 000 ms，由 GitHub Actions 运行）：
+  `memcg_global_zram_compress_bn`（走查 BN 主场景 500 轮：每轮 `(free 400, zram 200, swapped 300, some 11.0, ms 2.25, cost_some 9.0)`）；
+  `memcg_global_zram_compress_bo`（走查 BO 500 轮：每轮 `(free 568, zram 332, swapped 600, donors ("alpha","beta"), some 18.0, ms 4.0, cost_some 16.0)`）；
+  `memcg_global_zram_compress_cost_scan`（走查 BS 底座 `low_kb (400, 500) × protect_low (True, False)` 100 轮：swapped `[298, 298, 300, 300]`、free_floor 全 400、zram_peak `[198, 198, 200, 200]`、`zram_compress_ms [2.235, 2.235, 2.25, 2.25]`、`cost_some [8.94, 8.94, 9.0, 9.0]`、some `[10.94, 10.94, 11.0, 11.0]`、protected `[1, 0, 1, 0]`，每轮合计 swapped 1 196 / ms 8.97 / cost_some 35.88 / some 43.88）。
+
 ## 5. 实操
 
 ```bash
@@ -1142,6 +1233,8 @@ adb shell cat /proc/cgroups                       # 查看各控制器启用情�
 
 16. 整机回收时「换出多少页」除了让宿主 free 回升，还带来哪两类代价？整机换出代价为什么只记整机账、不进组内账？做整机调参的代价-收益评估时，`compress_ms_per_mb` 与 `swap_cost_some_per_mb` 两条轴各能改什么？（答：见 knowledge/04 4.10：代价一是 CPU 压缩耗时 `compress_ms(swapped_kb) = round(swapped_kb × compress_ms_per_mb / 1024, 3)`，代价二是换出压力代价 `swap_cost_some(swapped_kb)` 经 `sys_psi.add_some` 叠加到**整机** some（`observe(action)` 之后），并刷新整机 `sys_psi_peak_some_avg10`。回收是整机水位（kswapd / direct）触发的跨组行为、供体是被动被拿页的组——它没收到 charge、也没被自己的 high / max 节流，所以代价记在整机 `global_compress_ms / global_swap_cost_some` 与 `sys_psi_*`，组内 `groups.<组>.compress_ms / psi_*` 保持 0.0（走查 AW：walkthrough AH 保护开 300 kB → 1.172 ms / 2.344 点 → 整机 some 2.0 → 4.344，保护关 399 kB → 1.559 / 3.117 → 5.117）。在 `memcg_global_cost_benefit` 的预设扫描里两条可选轴分工不同（走查 AZ）：`link.compress_ms_per_mb` 只改 CPU 耗时账本（`compress_ms` 0.0 → 1.172），回收量、zram 峰值与 PSI 全不动；`link.swap_cost_some_per_mb` 经 `add_some` 真正改写整机 some 与峰值（2.0 → 4.344）；默认 `pareto()` 用 `under_min_peak_kb / compress_ms / swap_cost_some / zram_peak_kb` 四指标把「缺口小、压缩省、压力代价低、zram 占得少」放在一起，`free_floor_kb` 这类收益指标要显式标 `maximize`（走查 BB）；走查 BA 则说明 `under_min_*` 行（zram 满、两步都没补满 min）为什么会被默认前沿只留先出现的 low 400（两行向量相同））
 
+17. 为什么「整机回收」换了组级可压缩性以后，低可压缩性的后台组会让整机 some 反而升得更高？组内 `memory.high` 回收会看 `compressibility` 吗？怎么建模？（答：见 knowledge/04 4.11 / 走查 BN ~ BR：`MemcgGroupConfig.compressibility` c ∈ (0, 1] 是组匿名页里可压缩页的比例；启用 `GlobalLinkConfig.zram_compress` 后，整机回收阶梯二按有效压缩比 `r_eff = R / (R − c·(R − 1))` 申请原始页——c 越低，同样的 gap 要换出更多原始页且压缩块占比更高（走查 BO：beta c=0.5 补 166 gap 要换出 400 而不是 248），同时压缩耗时按 `compress_ms(kb, c) = round((c·kb·b + (1−c)·kb·h) / 1024, 3)` 计算（不可压缩页按更高的 `incompressible_ms_per_mb` 计），再按 `some_per_compress_ms` 经 `add_some` 叠加到整机 some（走查 BN：c=0.5 时换出 300 kB 压缩块 200、耗时 2.25 ms → 9.0 点 → some 2.0 + 9.0 = 11.0；c=1.0 时换出 299 kB、压缩块 99、1.495 ms → 5.98 → some 7.98）。组内 `memory.high` / `memory.max` 回收**不看** c、也不记非线性账本（走查 BR：high 200 / c=0.5 时组内仍按 `compress_ratio` 3.0 换出 300 → zram 100 而不是 200，组 PSI 15.0 而整机 some 0.0）；`zram_compress=None` 时 c 被忽略、非线性两键恒 0.0（向后兼容）；`ZramCompressConfig.order` 在整机层不生效；线性的 `compress_ms / swap_cost_some` 与非线性 `zram_compress_ms / zram_compress_cost_some` 两本账并列，且都只记整机 `global_*`、不进组内账）
+
 ## 7. 自查清单
 
 - [ ] 能用 `/proc/<pid>/cgroup` 判断一个 App 进程落在哪个组
@@ -1169,3 +1262,7 @@ adb shell cat /proc/cgroups                       # 查看各控制器启用情�
 - [ ] 能复述走查 AO ~ AV：AO（`protect_low` True → 300 / 450 / 150 / protected 1，False → 399 / 500 / 199 / 0）、AP（`group.bg.low_kb` 0 / 600 与 `protect_low` 关 / 开逐字段等价）、AQ（`link.low_kb` 400 / 500 / 600 → 换出 199 / 300 / 300、free 400 / 450 / 450、`group.fg.usage_kb` 701 / 600 / 600）、AR（`marginal("link.protect_low", "global_swapped_kb") = {True: 249.5, False: 299.0}`；low 400 时保护开 / 关 swapped 都是 199、只有 `protected_steps_total` 区分）、AS（gamma low 0 → 400：换出 199 / free 600 / 文件页 200 全相同，但供体从 gamma 换成 beta，`global_donor_steps.gamma` 1 → 0）、AU（走查 AL 上 min 200 vs 300：`under_min_steps` 0 vs 2、`under_min_peak_kb` 0 vs 100、`first_under_min_step` None vs 1、some 17.0 vs 30.0 / full 0.0 vs 12.0）、AV（`free_kb` 必须标 `maximize=["free_kb"]`，否则 `pareto(["global_swapped_kb", "free_kb"])` 只剩 `group.bg.low_kb=600`）
 - [ ] 能说清整机换出代价的折算口径（`GlobalLinkConfig.compress_ms_per_mb / swap_cost_some_per_mb` 默认 0.0，`round(swapped_kb × 系数 / 1024, 3)`；`observe(action)` 之后 `add_some(swap_cost_some)`，`compress_ms` 只记账不反推 PSI；只记整机 `global_compress_ms / global_swap_cost_some`，组内 `groups.*.compress_ms / psi_*` 保持 0.0），并复述走查 AW（保护开 300 kB → 1.172 ms / 2.344 → some 4.344；保护关 399 kB → 1.559 / 3.117 → some 5.117；系数 0 回 2.0）与走查 AX（走查 AJ 5 步累计 compress 8.984 ms / swap_cost_some 17.969 → some 53.969 / full 3.0、峰值 53.969 / 12.0）
 - [ ] 能用 `memcg_global_cost_benefit.run_memcg_global_cost_benefit_scan`（`code/python/sysperf/memcg_global_cost_benefit.py`）做整机联动的代价-收益预设扫描：固定 `link.low_kb × link.protect_low` + 可选 `link.compress_ms_per_mb / link.swap_cost_some_per_mb` 两轴、`MemcgGlobalCostBenefitReport` 的 `find`（可选轴须给齐）/ `pareto`（默认 `under_min_peak_kb / compress_ms / swap_cost_some / zram_peak_kb`，可 `maximize`）/ `score` / `grid`，并复述走查 AY（4 行 swapped `[199, 199, 300, 399]`、compress `[0.777, 0.777, 1.172, 1.559]`、some `[3.555, 3.555, 4.344, 5.117]`）、AZ（compress 轴只动 `compress_ms [0.0, 0.0, 1.172, 1.172]`、swap_cost_some 轴改整机 some `[2.0, 4.344, 2.0, 4.344]`）、BA（走查 AL 场景两行同为 free_floor 200 / under_min 2 步峰值 100 / compress 0.781 / some 31.172 / full 12.0，默认 `pareto()` 只留 low 400）、BB（默认前沿 `[(400, True)]`、带 `maximize=("free_floor_kb",)` 3 行前沿、`score({"zram_peak_kb": 1.0, "protected_steps_total": 0.5})` = `[0.0, 0.5, 1.0, 1.01]`）与 BC（`find` 缺轴报 `匹配到 n 行，请补全其余轴: …`、无匹配 `KeyError`）
+- [ ] 能说清整机联动层的组可压缩性口径：`MemcgGroupConfig.compressibility`（c ∈ (0, 1]、默认 1.0、加在字段表末尾、非法报 `compressibility 必须在 (0, 1] 内`，自动进 `memcg_whatif.GROUP_FIELDS` 的 `group.<组名>.compressibility` 轴但纯组内回放不改变任何指标）与 `GlobalLinkConfig.zram_compress: Optional[ZramCompressConfig] = None`（默认不启用；构造期调 `validate_zram_compress_config`：order 非法 / 系数为负或 NaN 即 `ValueError`），以及 `MemcgSimulator._swap_out(group, need_kb, ratio=None)` 的临时压缩比只影响 `orig_capacity` 与 `cost = int(x / ratio)`
+- [ ] 能复述整机回收阶梯二的非线性口径与顺序：`r_eff = R / (R − c·(R − 1))`、`x_need` 回退到满足 `x − int(x / r_eff) >= gap` 的最小整数、`swapped_by_group` 按组取 c 求和 `zram_compress_ms`、`cost_some = round(ms × some_per_compress_ms, 3)` 在**线性** `swap_cost_some` 的 `add_some` 之后叠加（只在 > 0.0 时调用、封顶 some_max、不改 full 与连续 direct 计数），新字段 `GlobalLinkStep.zram_compress_ms / zram_compress_cost_some`、`summary()` 的 `global_zram_compress_ms / global_zram_compress_cost_some`、`GLOBAL_SUMMARY_KEYS` 17 → 19、`MemcgGlobalCostBenefitRow` 两新键
+- [ ] 能复述走查 BN（c=0.5：r_eff 1.5、x_need 598、换出 300 / cost 200 → free 400 / zram 200、耗时 2.25 ms → some 11.0；c=1.0：299 / 500 / 99、1.495 ms → some 7.98；`zram_compress=None` 忽略 c、some 2.0）、BO（alpha 1.0 换 200 cost 66 → beta 0.5 gap 166 换 400 cost 266 → free 568 / zram 332 / swapped 600；耗时 1.0 + 3.0 = 4.0 ms → some 18.0；无 zram 对照 448 / 600 / 148）、BP（步 1 线性 1.49 ms / 0.582 → 2.582，非线性 2.235 ms / 8.94 → some 11.522；步 2 ok 衰减 5.761；线性-only 对照 149 / 600 / 49 / 0.745 / 0.291 → some 2.291）
+- [ ] 能复述走查 BQ（zram 只有 100：步 1 `orig_capacity int(100×1.5)=150` → 换出 150 cost 100 → free 350、耗时 1.125 ms → some 6.5；步 2 free 50 < min 100 → direct、zram 满换出 0 → `under_min_kb=50`、some 21.5 / full 0.0、`under_min_steps=1`）、BR（组内 high 200 回收 300 仍按 ratio 3.0 → zram 100 而非 200，非线性两键 0.0、组 PSI 15.0、整机 some 0.0）与 BS（`memcg_global_cost_benefit` 两行：low 400 → swapped 298 / ms 2.235 / cost_some 8.94 / some 10.94；low 500 → 300 / 2.25 / 9.0 / 11.0；`pareto(("zram_compress_ms", "under_min_peak_kb"))` 只留 low 400、`score({"zram_compress_cost_some": 1.0})` = `[0.0, 1.0]`），以及 `bench_memcg_global_zram_compress.py` 三项基准的断言值

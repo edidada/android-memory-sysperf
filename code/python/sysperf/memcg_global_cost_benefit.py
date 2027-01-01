@@ -18,6 +18,8 @@
     `total_reclaimed_kb = reclaimed_file_kb + swapped_kb`；
   - 代价侧：`compress_ms`（整机换出压缩 CPU 耗时 ms）/ `swap_cost_some`（整机换出叠加 some 的增量合计）/
     `zram_peak_kb`（共享 zram 峰值）/ `donor_steps_total`（各组被整机回收动过的步数合计）/ `sys_psi_*` 四项；
+    `zram_compress_ms` / `zram_compress_cost_some`（7.26：非线性 zram 压缩耗时 ms 与对应 some 增量百分点；
+    只有 `link.zram_compress` 已配置时才非 0，本轮不把它做成扫描轴）；
   - 轴快照：`compress_ms_per_mb` / `swap_cost_some_per_mb`（没扫该轴时取 `base link` 的值）；
 - `MemcgGlobalCostBenefitReport` 提供 `find(low_kb, protect_low, *, compress_ms_per_mb=None, swap_cost_some_per_mb=None)`、
   `pareto(metrics=PARETO_METRICS, maximize=())`、`score(weights, maximize=())` 与 `grid`（底层
@@ -91,6 +93,8 @@ class MemcgGlobalCostBenefitRow:
     sys_psi_peak_full_avg10: float  # 体验：整机 full avg10 峰值
     compress_ms_per_mb: float = 0.0  # 本点整机换出压缩耗时系数（未扫该轴时取 base link）
     swap_cost_some_per_mb: float = 0.0  # 本点整机换出 some 代价系数（未扫该轴时取 base link）
+    zram_compress_ms: float = 0.0  # 代价：非线性 zram 压缩耗时 ms（7.26；未配置 link.zram_compress 时恒 0.0）
+    zram_compress_cost_some: float = 0.0  # 代价：非线性压缩耗时叠加 some 的增量合计（7.26；同上恒 0.0）
 
     @property
     def total_reclaimed_kb(self) -> int:
@@ -116,6 +120,8 @@ def _row_summary(row: MemcgGlobalCostBenefitRow) -> Dict[str, Any]:
         "sys_psi_full_avg10": row.sys_psi_full_avg10,
         "sys_psi_peak_some_avg10": row.sys_psi_peak_some_avg10,
         "sys_psi_peak_full_avg10": row.sys_psi_peak_full_avg10,
+        "zram_compress_ms": row.zram_compress_ms,
+        "zram_compress_cost_some": row.zram_compress_cost_some,
     }
 
 
@@ -265,6 +271,8 @@ def _row_from_point(
         swap_cost_some_per_mb=params.get(
             SWAP_COST_SOME_AXIS, base_link.swap_cost_some_per_mb
         ),
+        zram_compress_ms=summary["global_zram_compress_ms"],
+        zram_compress_cost_some=summary["global_zram_compress_cost_some"],
     )
 
 

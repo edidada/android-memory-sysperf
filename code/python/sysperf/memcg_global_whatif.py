@@ -27,6 +27,8 @@
     global_direct_steps / under_min_steps / global_min_kb / global_low_kb / protect_low`；
   - 整机换出代价：`global_compress_ms`（换出压缩 CPU 耗时合计 ms）/ `global_swap_cost_some`（换出叠加到整机 some
     的增量合计百分点）/ `global_compress_ms_per_mb / global_swap_cost_some_per_mb`（本点两个系数快照）；
+    `global_zram_compress_ms / global_zram_compress_cost_some`（7.26：非线性 zram 压缩耗时合计 ms 与对应
+    some 增量合计百分点；回放底座未配置 `link.zram_compress` 时恒 0.0，本轮也不提供 `link.zram_compress.*` 轴）；
   - 整机 PSI：`sys_psi_some_avg10 / sys_psi_full_avg10 / sys_psi_peak_some_avg10 / sys_psi_peak_full_avg10`；
   - 供体计数：`global_donor_steps.<组名>`（该组被整机回收动过的步数）与 `global_donor_steps_total`（Σ 各组）；
   - 派生：`free_floor_kb / under_min_peak_kb / protected_steps_total`，以及 `first_under_min_step`（首次
@@ -102,6 +104,8 @@ GLOBAL_SUMMARY_KEYS = (
     "global_swap_cost_some",
     "global_compress_ms_per_mb",
     "global_swap_cost_some_per_mb",
+    "global_zram_compress_ms",
+    "global_zram_compress_cost_some",
 )
 
 # 派生指标（不在扁平化 summary 里）
@@ -183,7 +187,7 @@ def flatten_global_link_summary(summary: Mapping[str, Any]) -> Dict[str, Any]:
 
     - 先复用 `memcg_whatif.flatten_memcg_summary`：`steps / free_kb / zram_used_kb / zram_peak_kb`、
       `group.<组名>.<组内字段>`（组内回收 / 组内 PSI，不含整机回收）、`*_total`（组内合计）；
-    - 再搬入 `GLOBAL_SUMMARY_KEYS` 的 17 个整机联动键（`global_* / under_min_steps / global_min_kb /
+    - 再搬入 `GLOBAL_SUMMARY_KEYS` 的 19 个整机联动键（`global_* / under_min_steps / global_min_kb /
       global_low_kb / protect_low / sys_psi_*` 四项 / `global_compress_ms / global_swap_cost_some` 与两个系数快照）；
     - 供体计数拆成 `global_donor_steps.<组名>` 与合计 `global_donor_steps_total`。
     """

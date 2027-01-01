@@ -2,7 +2,8 @@
 
 覆盖：轴解析与规范名（`link.min_kb / link.low_kb / link.protect_low / link.compress_ms_per_mb /
 link.swap_cost_some_per_mb / group.<组名>.low_kb`）与非法轴名报错、
-`apply_global_axes` 替换与校验（不改原对象）、`flatten_global_link_summary` 的整机键（17 键，含整机换出代价 4 键）/
+`apply_global_axes` 替换与校验（不改原对象）、`flatten_global_link_summary` 的整机键（19 键，含整机换出代价 4 键
+与 7.26 非线性 zram 压缩 2 键）/
 供体计数 / 组内合计口径、
 走查 AO（`link.protect_low` 轴 = 走查 AH 保护开 / 关两版）、走查 AP（`group.bg.low_kb` 轴 0 / 600 等价保护开关）、
 走查 AQ（`link.low_kb` 轴 400 / 500 / 600）、走查 AR（两轴 4 点 + marginal + pivot + pivot_n）、走查 AS
@@ -148,6 +149,8 @@ def test_parse_global_axis_and_canonical_names():
         "global_swap_cost_some",
         "global_compress_ms_per_mb",
         "global_swap_cost_some_per_mb",
+        "global_zram_compress_ms",
+        "global_zram_compress_cost_some",
     }
 
     with pytest.raises(ValueError, match="轴名必须是非空字符串"):
