@@ -1,6 +1,6 @@
-"""cgroup v2 内存控制（memcg）的教学模型：`memory.high` 节流、`memory.max` 组内 OOM 与按组 PSI。
+"""cgroup v2 内存控制（memcg）的教学模型：`memory.high` 节流、`memory.max` 组内 OOM（含 `memory.oom.group` 整组杀）与按组 PSI。
 
-对应知识点：`knowledge/04-cgroup-v1-v2.md` 第 4.2 节；`knowledge/12-end-to-end-reclaim-simulation.md` 第 8 节（差距项）。
+对应知识点：`knowledge/04-cgroup-v1-v2.md` 第 4.2 / 4.5 节；`knowledge/12-end-to-end-reclaim-simulation.md` 第 8 节（差距项）。
 
 `reclaim_sim.py` 建模的是**整机**视角（一个全局 `free_kb` + 所有进程 + zram + LMKD）；
 真机上还有另一层——**每个 cgroup 自己的内存限额**（Android 上每个 App 通常落在独立的
@@ -23,15 +23,21 @@
 2. 组内回收的候选与整机回收同口径：只回收 cached / frozen 成员的页，按 `oom_score_adj` 降序、pid 升序；
    先文件页（直接释放），不够再把匿名页换出到**全机共享**的 zram（上限 `zram_limit_kb`、压缩比
    `compress_ratio`，净释放 `x − int(x / ratio)`，压缩块占 `int(x / ratio)`）；
-3. 每次 charge 触发**最多一次**组内 OOM kill（与 reclaim_sim 一步最多杀一个同口径）：候选为组内存活且
-   `oom_score_adj >= kill_adj` 的成员，按 `lmkd.select_victim` 规则选（`oom_score_adj` 最大，同分
-   `kill_heaviest=True` 取 rss 最大、再取 pid 最大）；被杀释放 `anon_kb + file_kb + zram_kb`；
+3. 每次 charge 触发**最多一次**组内 OOM 触发（与 reclaim_sim 一步最多杀一个同口径）：候选为组内存活且
+   `oom_score_adj >= kill_adj` 的成员，按 `lmkd.select_victim` 规则选出触发者（`oom_score_adj` 最大，同分
+   `kill_heaviest=True` 取 rss 最大、再取 pid 最大）；没有够格候选就只记 `oom`、不杀；
+   - `MemcgGroupConfig.oom_group=False`（默认，对应 `memory.oom.group=0`）：只杀触发者一个；
+   - `oom_group=True`（对应 `memory.oom.group=1`）：**整组一起杀**——先杀触发者，再把组内其余仍存活且
+     `oom_score_adj >= kill_adj` 的成员按 `(-oom_score_adj, pid)` 顺序全部杀掉（一次 OOM 触发只做一次整组判定，
+     `oom_group_kill += 1`；触发者记在 `MemcgOomKill`、其余被杀 pid 记在 `group_killed_pids`）；
+   被杀释放 `anon_kb + file_kb + zram_kb`（`MemcgOomKill.freed_kb` 是本次 OOM 触发的释放总量）；
 4. `memory.events` 计数口径（**本模型按"步"计数**，不是内核内部事件次数）：
    - `high`：本步该组入口 usage 超过 `high_kb` 的次数（触发 memory.high 组内回收）；
    - `max`：本步该组 max 检查时 usage 超过 `max_kb` 的次数；
    - `oom`：本步 max 回收后 usage 仍超过 `max_kb` 的次数（OOM 条件成立，无论是否真的杀到进程）；
-   - `oom_kill`：本步确实杀掉一个组内进程的次数；
-   - `low` / `oom_group_kill`：本模型不产生（恒 0）；
+   - `oom_kill`：本步确实杀到的**进程数**（单杀 +1；整组杀 N 个 +N，因此 `oom_kills == len(killed_pids)`）；
+   - `oom_group_kill`：本步发生整组 OOM 击杀（`oom_group=True` 且确实杀到了进程）的次数；
+   - `low`：本模型不产生（恒 0）；
 5. per-cgroup PSI 直接复用 `psi_dynamics.PsiDynamics`（每组一个实例）：本步触发过 high 或 max 回收 →
    记一次 direct reclaim（some +`some_gain_direct`，连续 `full_after_consecutive_direct` 步起 full
    开始累加）；本步发生了组内 OOM kill → 在 direct 之后再 `relieve()` 折扣；本步未触发任何限额 →
@@ -81,12 +87,16 @@ class MemcgGroupConfig:
 
     - name：组名（如 `uid_10123` / `top-app`）；
     - high_kb：`memory.high` 软上限（超过 → 组内回收 + 节流，不直接杀）；
-    - max_kb：`memory.max` 硬上限（回收后仍超过 → 组内 OOM kill）。
+    - max_kb：`memory.max` 硬上限（回收后仍超过 → 组内 OOM kill）；
+    - oom_group：`memory.oom.group`：True 时本组触发 OOM 会**整组一起杀**（先杀触发者，再把组内其余
+      `oom_score_adj >= kill_adj` 的存活成员按 `(-oom_score_adj, pid)` 全部杀掉，`oom_group_kill` 递增）；
+      False（默认）只杀触发者一个。必须传 bool（0 / 1 不自动转换）。
     """
 
     name: str
     high_kb: int = 0
     max_kb: int = 0
+    oom_group: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.name, str) or not self.name:
@@ -95,6 +105,8 @@ class MemcgGroupConfig:
             raise ValueError("high_kb 不能为负")
         if self.max_kb < 0:
             raise ValueError("max_kb 不能为负")
+        if not isinstance(self.oom_group, bool):
+            raise ValueError("oom_group 必须是 bool")
 
 
 @dataclass
@@ -190,7 +202,11 @@ class MemcgCharge:
 
 @dataclass(frozen=True)
 class MemcgOomKill:
-    """一次组内 OOM kill 的记录。"""
+    """一次组内 OOM kill 的记录（整组杀时 `pid` 为触发者，`group_killed_pids` 为随后一起被杀的其他成员）。
+
+    `freed_kb` 是本次 OOM 触发释放的常驻 anon + file + zram 压缩块总量（单杀 = 该 victim 的释放量；
+    整组杀 = 触发者 + `group_killed_pids` 之和）。
+    """
 
     ts_ms: int
     group: str
@@ -198,6 +214,7 @@ class MemcgOomKill:
     name: str
     oom_score_adj: int
     freed_kb: int  # 释放的常驻 anon + file + zram 压缩块（同 reclaim_sim._kill 口径）
+    group_killed_pids: Tuple[int, ...] = ()  # 整组杀时随触发者一起被杀的其他 pid（单杀为空）
 
 
 @dataclass(frozen=True)
@@ -216,6 +233,7 @@ class MemcgGroupStep:
     psi_full_avg10: float  # 本步结束该组 memory.pressure full avg10
     compress_ms: float = 0.0  # 本步该组换出压缩 CPU 耗时（ms，按 compress_ms_per_mb 折算）
     swap_cost_some: float = 0.0  # 本步该组换出叠加到 some avg10 的增量（百分点）
+    oom_group_kill: bool = False  # 本步该组发生了整组 OOM 击杀（oom_group=True 且确实杀到了）
 
 
 @dataclass(frozen=True)
@@ -432,6 +450,7 @@ class MemcgSimulator:
         high_hit = False
         high_throttled = False
         max_hit = False
+        oom_group_kill = False
         killed: Optional[MemcgOomKill] = None
         ev = self._events[group]
         # 1) memory.high：软上限 → 组内回收 + 节流
@@ -464,6 +483,25 @@ class MemcgSimulator:
                     freed = self._kill(victim)
                     ev["oom_kill"] += 1
                     self._killed_pids[group].append(victim.pid)
+                    group_pids: List[int] = []
+                    if cfg.oom_group:
+                        # memory.oom.group=1：整组一起杀——触发者已先杀，再把其余 adj >= kill_adj 的存活成员
+                        # 按 (-adj, pid) 顺序全部杀掉；低于门槛的成员受 kill_adj 保护，不参与整组杀
+                        others = sorted(
+                            (
+                                m
+                                for m in self._members_of(group)
+                                if m.oom_score_adj >= self.config.kill_adj
+                            ),
+                            key=lambda m: (-m.oom_score_adj, m.pid),
+                        )
+                        for m in others:
+                            freed += self._kill(m)
+                            ev["oom_kill"] += 1
+                            group_pids.append(m.pid)
+                        self._killed_pids[group].extend(group_pids)
+                        ev["oom_group_kill"] += 1
+                        oom_group_kill = True
                     killed = MemcgOomKill(
                         ts_ms=ts_ms,
                         group=group,
@@ -471,6 +509,7 @@ class MemcgSimulator:
                         name=victim.name,
                         oom_score_adj=victim.oom_score_adj,
                         freed_kb=freed,
+                        group_killed_pids=tuple(group_pids),
                     )
                     usage = self.usage_kb(group)
         self._reclaimed_file_kb[group] += reclaimed_file
@@ -501,6 +540,7 @@ class MemcgSimulator:
             psi_full_avg10=psi.full_avg10,
             compress_ms=compress_ms,
             swap_cost_some=swap_cost_some,
+            oom_group_kill=oom_group_kill,
         )
 
     def step(self, charges: Iterable[MemcgCharge], ts_ms: int) -> MemcgStepResult:
@@ -564,7 +604,7 @@ class MemcgSimulator:
         return results
 
     def summary(self) -> Dict[str, object]:
-        """汇总：步数、宿主 free / zram 与每组累计（事件、回收量、换出代价 compress_ms / swap_cost_some、PSI 峰值、被杀 pid）。"""
+        """汇总：步数、宿主 free / zram 与每组累计（事件、回收量、换出代价 compress_ms / swap_cost_some、PSI 峰值、被杀 pid；`oom_group_kills` 为整组 OOM 击杀步数）。"""
         groups: Dict[str, Dict[str, object]] = {}
         for name in self._groups:
             ev = self._events[name]
@@ -576,6 +616,7 @@ class MemcgSimulator:
                 "max_events": ev["max"],
                 "oom_events": ev["oom"],
                 "oom_kills": ev["oom_kill"],
+                "oom_group_kills": ev["oom_group_kill"],
                 "throttled_steps": self._throttled_steps[name],
                 "reclaimed_file_kb": self._reclaimed_file_kb[name],
                 "swapped_kb": self._swapped_kb[name],

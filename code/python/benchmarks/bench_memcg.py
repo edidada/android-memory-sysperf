@@ -13,6 +13,10 @@
 - memcg_many_groups：100 轮 × 4 组 × 25 成员（100 进程）× 15 步（每步 4 次 charge，cached 成员
   anon 200 + file 100、active 成员只 anon 200；每组 `high=4 000 / max=6 000`，共享 zram 上限 20 000、
   压缩比 2.0、free 50 000），断言步数、组名、台账守恒 `== 72 800`、`zram_used <= zram_limit`、`free >= 0`
+- memcg_oom_group_cycle：200 轮 × 走查 S（`app` 组只有 `memory.max=1 000` 且 `oom_group=True`，3 步），
+  断言每轮 `max_events=1 / oom_events=1 / oom_kills=2 / oom_group_kills=1 / killed_pids=[401, 402]`、
+  步 1 `oom_group_kill=True` 且 `oom_killed.freed_kb=1 200 / group_killed_pids=(402,)`、
+  `psi_peak_some_avg10=15.0 / psi_some_avg10=1.5`、`free_kb=4 000`，台账守恒 `== 4 800`
 
 用法（在 code/python 目录下）:
     python benchmarks/bench_memcg.py
@@ -38,6 +42,7 @@ from sysperf.memcg import (  # noqa: E402
 MEMCG_HIGH_CYCLE_BUDGET_MS = 1500.0  # 200 轮 × 走查 M（5 步 × 2 组）
 MEMCG_OOM_CYCLE_BUDGET_MS = 1500.0  # 200 轮 × 走查 N（5 步）
 MEMCG_MANY_GROUPS_BUDGET_MS = 2500.0  # 100 轮 × 4 组 × 25 成员 × 15 步
+MEMCG_OOM_GROUP_BUDGET_MS = 1500.0  # 200 轮 × 走查 S（3 步，oom_group=True）
 
 # 走查 M 场景（与 tests/test_memcg.py 同口径）
 M_GROUPS = (("bg", 1_000, 0), ("fg", 0, 0))
@@ -67,6 +72,18 @@ N_STEPS = (
     (2_000, ((301, 500, 0),)),
     (3_000, ((301, 100, 0),)),
     (4_000, ()),
+)
+
+# 走查 S 场景（memory.oom.group：只有 max=1 000，两次触顶）
+S_MEMBERS = (
+    ("app_cache_hi", 401, "app", 900, 600, 0, CACHED),
+    ("app_cache_lo", 402, "app", 600, 600, 0, CACHED),
+    ("app_ui", 403, "app", 300, 600, 0, ACTIVE),
+)
+S_STEPS = (
+    (0, ((403, 100, 0),)),
+    (1_000, ((403, 100, 0),)),
+    (2_000, ()),
 )
 
 failures: list[str] = []
@@ -268,9 +285,62 @@ def bench_memcg_many_groups() -> None:
     check_budget("memcg_many_groups", elapsed, MEMCG_MANY_GROUPS_BUDGET_MS, detail)
 
 
+def bench_memcg_oom_group_cycle() -> None:
+    """200 轮 × 走查 S（oom_group=True）：验证 memory.oom.group 整组击杀账本、事件与 PSI 的确定性。"""
+    iterations = 200
+    steps = _steps(S_STEPS)
+    groups = [MemcgGroupConfig("app", high_kb=0, max_kb=1_000, oom_group=True)]
+    config = MemcgConfig(zram_limit_kb=0, compress_ratio=2.0, kill_adj=500)
+    total_group_kills = 0
+    total_killed = 0
+    total_freed = 0
+    start = time.perf_counter()
+    for _ in range(iterations):
+        sim = MemcgSimulator(
+            groups, _members(S_MEMBERS), config=config, free_kb=3_000
+        )
+        results = sim.run(steps)
+        summary = sim.summary()
+        app = summary["groups"]["app"]
+        assert len(results) == 3
+        assert app["usage_kb"] == 800 and app["peak_usage_kb"] == 1_900
+        assert app["high_events"] == 0 and app["max_events"] == 1 and app["oom_events"] == 1
+        assert app["oom_kills"] == 2 and app["oom_group_kills"] == 1
+        assert app["killed_pids"] == [401, 402]
+        assert (app["psi_some_avg10"], app["psi_full_avg10"]) == (1.5, 0.0)
+        assert (app["psi_peak_some_avg10"], app["psi_peak_full_avg10"]) == (15.0, 0.0)
+        step1 = results[0].groups[0]
+        assert step1.oom_group_kill is True
+        assert step1.oom_killed is not None
+        assert (step1.oom_killed.pid, step1.oom_killed.freed_kb) == (401, 1_200)
+        assert step1.oom_killed.group_killed_pids == (402,)
+        assert results[1].groups[0].max_hit is False
+        assert results[1].groups[0].oom_killed is None
+        assert results[1].groups[0].oom_group_kill is False
+        assert summary["free_kb"] == 4_000
+        assert summary["zram_used_kb"] == 0 and summary["zram_peak_kb"] == 0
+        assert _pool(sim) == 4_800
+        total_group_kills += app["oom_group_kills"]
+        total_killed += app["oom_kills"]
+        total_freed += step1.oom_killed.freed_kb
+    elapsed = (time.perf_counter() - start) * 1000.0
+
+    assert total_group_kills == iterations
+    assert total_killed == 2 * iterations
+    assert total_freed == 1_200 * iterations
+    detail = (
+        f"{iterations} iterations × walkthrough S ({len(steps)} steps, oom_group=True), "
+        f"avg {elapsed / iterations * 1000.0:.1f} us/round; "
+        f"oom_group_kills=1 oom_kills=2 freed=1200 killed=[401,402] "
+        f"psi_peak=15.0 final_some=1.5 free=4000"
+    )
+    check_budget("memcg_oom_group_cycle", elapsed, MEMCG_OOM_GROUP_BUDGET_MS, detail)
+
+
 def main() -> int:
     bench_memcg_high_cycle()
     bench_memcg_oom_cycle()
+    bench_memcg_oom_group_cycle()
     bench_memcg_many_groups()
     if failures:
         print("BENCH MEMCG FAILED: " + "; ".join(failures))

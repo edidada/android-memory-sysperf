@@ -64,7 +64,8 @@ def _pool(sim):
 
 def test_group_config_and_charge_validation():
     g = MemcgGroupConfig("bg")
-    assert (g.high_kb, g.max_kb) == (0, 0)
+    assert (g.high_kb, g.max_kb, g.oom_group) == (0, 0, False)
+    assert MemcgGroupConfig("app", oom_group=True).oom_group is True
     MemcgCharge(101)  # 全 0 合法
     with pytest.raises(ValueError, match="组名"):
         MemcgGroupConfig("")
@@ -72,6 +73,8 @@ def test_group_config_and_charge_validation():
         MemcgGroupConfig("bg", high_kb=-1)
     with pytest.raises(ValueError, match="max_kb"):
         MemcgGroupConfig("bg", max_kb=-1)
+    with pytest.raises(ValueError, match="oom_group"):
+        MemcgGroupConfig("bg", oom_group=1)
     with pytest.raises(ValueError, match="anon_kb"):
         MemcgCharge(101, anon_kb=-1)
     with pytest.raises(ValueError, match="file_kb"):
@@ -233,6 +236,7 @@ def test_walkthrough_m_high_throttle_and_isolation():
                 "max_events": 0,
                 "oom_events": 0,
                 "oom_kills": 0,
+                "oom_group_kills": 0,
                 "throttled_steps": 1,
                 "reclaimed_file_kb": 200,
                 "swapped_kb": 900,
@@ -413,6 +417,7 @@ def test_walkthrough_n_max_oom_kill():
                 "max_events": 2,
                 "oom_events": 2,
                 "oom_kills": 1,
+                "oom_group_kills": 0,
                 "throttled_steps": 2,
                 "reclaimed_file_kb": 400,
                 "swapped_kb": 500,

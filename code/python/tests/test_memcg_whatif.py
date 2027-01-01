@@ -122,7 +122,7 @@ def test_parse_axis_and_fields():
         "compress_ms_per_mb",
         "swap_cost_some_per_mb",
     }
-    assert GROUP_FIELDS == {"high_kb", "max_kb"}
+    assert GROUP_FIELDS == {"high_kb", "max_kb", "oom_group"}
     assert DERIVED_METRICS == ("first_oom_kill_step", "oom_kill_steps")
 
     assert parse_axis("memcg.zram_limit_kb") == ("memcg", "", "zram_limit_kb")
@@ -136,6 +136,7 @@ def test_parse_axis_and_fields():
     )
     assert parse_axis("group.bg.high_kb") == ("group", "bg", "high_kb")
     assert parse_axis("group.app_0.max_kb") == ("group", "app_0", "max_kb")
+    assert parse_axis("group.app.oom_group") == ("group", "app", "oom_group")
 
     assert canonical_axis_name("memcg.kill_adj") == "memcg.kill_adj"
     assert canonical_axis_name("group.bg.max_kb") == "group.bg.max_kb"

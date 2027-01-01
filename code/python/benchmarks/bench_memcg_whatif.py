@@ -10,6 +10,10 @@
   OOM kill（`killed_pids=[302]`）、`max=1 600` 与不设 max 完全等价、压缩比 4.0 的 `free_kb` 主效应 +125
 - memcg_whatif_queries：2 000 轮查询（`pareto` / `score` / `pivot` / `pivot3` / `marginal` / `find`）在预先
   回放好的走查 O 网格上的吞吐
+- memcg_whatif_oom_group：200 轮 × 2 点 bool 轴网格（走查 S：`group.app.oom_group ∈ {False, True}`，
+  3 步 charge），断言 False 点 `kill_steps=(1, 2) / max_events=2 / free_floor_kb=3 500`、True 点
+  `kill_steps=(1,) / max_events=1 / oom_group_kills=1 / psi_some_avg10=1.5 / free_floor_kb=4 000`，
+  `values("group.app.oom_group_kills") == [0, 1]`、`marginal("group.app.oom_group", "free_floor_kb") == {False: 3 500.0, True: 4 000.0}`
 
 用法（在 code/python 目录下）:
     python benchmarks/bench_memcg_whatif.py
@@ -35,6 +39,7 @@ from sysperf.memcg_whatif import run_memcg_grid  # noqa: E402
 MEMCG_WHATIF_HIGH_GRID_BUDGET_MS = 2500.0  # 100 轮 × 6 点 × 走查 M
 MEMCG_WHATIF_MAX_GRID_BUDGET_MS = 2500.0  # 100 轮 × 6 点 × 走查 N
 MEMCG_WHATIF_QUERIES_BUDGET_MS = 2000.0  # 2 000 轮查询
+MEMCG_WHATIF_OOM_GROUP_BUDGET_MS = 1500.0  # 200 轮 × 2 点 bool 轴网格（走查 S）
 
 # 走查 M 场景（与 tests/test_memcg.py 同口径）
 M_GROUPS = (("bg", 1_000, 0), ("fg", 0, 0))
@@ -64,6 +69,19 @@ N_STEPS = (
     (2_000, ((301, 500, 0),)),
     (3_000, ((301, 100, 0),)),
     (4_000, ()),
+)
+
+# 走查 S 场景（memory.oom.group：只有 max=1 000，两次触顶）
+S_GROUPS = (("app", 0, 1_000),)
+S_MEMBERS = (
+    ("app_cache_hi", 401, "app", 900, 600, 0, CACHED),
+    ("app_cache_lo", 402, "app", 600, 600, 0, CACHED),
+    ("app_ui", 403, "app", 300, 600, 0, ACTIVE),
+)
+S_STEPS = (
+    (0, ((403, 100, 0),)),
+    (1_000, ((403, 100, 0),)),
+    (2_000, ()),
 )
 
 failures: list[str] = []
@@ -259,10 +277,60 @@ def bench_memcg_whatif_queries() -> None:
     )
 
 
+def bench_memcg_whatif_oom_group() -> None:
+    """200 轮 × 2 点 bool 轴网格：`group.app.oom_group ∈ {False, True}`（走查 S）扫描吞吐与断言。"""
+    iterations = 200
+    steps = _steps(S_STEPS)
+    config = MemcgConfig(zram_limit_kb=0, compress_ratio=2.0, kill_adj=500)
+    total_floor = 0.0
+    start = time.perf_counter()
+    for _ in range(iterations):
+        result = run_memcg_grid(
+            _groups(S_GROUPS),
+            lambda: _members(S_MEMBERS),
+            steps,
+            {"group.app.oom_group": [False, True]},
+            config=config,
+            free_kb=3_000,
+        )
+        assert len(result) == 2
+        assert result.axis_names == ("group.app.oom_group",)
+        p_false = result.find({"group.app.oom_group": False})
+        p_true = result.find({"group.app.oom_group": True})
+        assert p_false.kill_steps == (1, 2) and p_true.kill_steps == (1,)
+        assert p_false.summary["group.app.max_events"] == 2
+        assert p_false.summary["group.app.oom_kills"] == 2
+        assert p_false.summary["group.app.oom_group_kills"] == 0
+        assert p_false.summary["free_floor_kb"] == 3_500
+        assert p_true.summary["group.app.max_events"] == 1
+        assert p_true.summary["group.app.oom_kills"] == 2
+        assert p_true.summary["group.app.oom_group_kills"] == 1
+        assert p_true.summary["group.app.killed_pids"] == [401, 402]
+        assert p_true.summary["group.app.psi_some_avg10"] == 1.5
+        assert p_true.summary["free_floor_kb"] == 4_000
+        assert result.values("group.app.oom_group_kills") == [0, 1]
+        marg = result.marginal("group.app.oom_group", "free_floor_kb")
+        assert marg == {False: 3_500.0, True: 4_000.0}
+        total_floor += sum(marg.values())
+    elapsed = (time.perf_counter() - start) * 1000.0
+
+    assert total_floor == 7_500.0 * iterations
+    detail = (
+        f"{iterations} iterations x 2-point bool grid (group.app.oom_group False/True, "
+        f"{len(steps)} steps), avg {elapsed / iterations * 1000.0:.1f} us/round; "
+        f"kill_steps=False:(1,2) True:(1,) max_events=False:2 True:1 "
+        f"oom_group_kills=[0,1] free_floor=[3500,4000]"
+    )
+    check_budget(
+        "memcg_whatif_oom_group", elapsed, MEMCG_WHATIF_OOM_GROUP_BUDGET_MS, detail
+    )
+
+
 def main() -> int:
     bench_memcg_whatif_high_grid()
     bench_memcg_whatif_max_grid()
     bench_memcg_whatif_queries()
+    bench_memcg_whatif_oom_group()
     if failures:
         print("BENCH MEMCG WHATIF FAILED: " + "; ".join(failures))
         return 1
