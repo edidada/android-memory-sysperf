@@ -910,7 +910,7 @@ fg 可回收的只有 `fg_cached` 的 300 kB（`fg_app` 是 ACTIVE 不参与）�
 - `marginal("link.protect_low", "global_swapped_kb")` = `{True: 249.5, False: 299.0}`（(199+300)/2、(199+399)/2）；`marginal("link.low_kb", "global_swapped_kb")` = `{400: 199.0, 500: 349.5}`；
   `marginal("link.protect_low", "free_kb")` = `{True: 425.0, False: 450.0}`；
 - `pivot("link.low_kb", "link.protect_low", "global_swapped_kb")` = `{(400, True): 199.0, (400, False): 199.0, (500, True): 300.0, (500, False): 399.0}`；`pivot(..., "free_kb")` = `{(400, True): 400.0, (400, False): 400.0, (500, True): 450.0, (500, False): 500.0}`；
-- `pivot_n(["link.low_kb"], "free_kb")` = `{400: 400.0, 500: 475.0}`（等价 `marginal("link.low_kb", "free_kb")`）；`pivot_n(["link.low_kb", "link.protect_low"], "free_kb") == pivot(...)`。
+- `pivot_n(["link.low_kb"], "free_kb")` = `{(400,): 400.0, (500,): 475.0}`（`pivot_n` 的键恒为元组，数值与 `marginal("link.low_kb", "free_kb") == {400: 400.0, 500: 475.0}` 相同）；`pivot_n(["link.low_kb", "link.protect_low"], "free_kb") == pivot(...)`。
 
 读表：**low 400 时保护开 / 关的换出量与空闲完全相同（199 / 400）**——此时 fg 是被动用的第一供体且刚好够补 gap，bg 只是「被记为受保护」而没轮上；只有 `protected_steps_total`（1 vs 0）能区分两点。
 low 500 时保护关让步数多 99 kB（399 vs 300）、free 高 50 kB（500 vs 450）——**保护开是用更低的 free 换「不牺牲受保护组」**；做 what-if 时 `global_swapped_kb` 与 `free_kb` 不是同向指标，不能只看一个。

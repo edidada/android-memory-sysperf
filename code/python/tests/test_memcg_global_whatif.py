@@ -343,7 +343,9 @@ def test_grid_two_axes_pivot_and_marginal_on_ah():
         (500, True): 450.0,
         (500, False): 500.0,
     }
-    assert res.pivot_n(["link.low_kb"], "free_kb") == {400: 400.0, 500: 475.0}
+    # pivot_n 的键恒为元组：1 个轴时键是 1 元组，数值与 marginal("link.low_kb", "free_kb") 相同
+    assert res.pivot_n(["link.low_kb"], "free_kb") == {(400,): 400.0, (500,): 475.0}
+    assert res.marginal("link.low_kb", "free_kb") == {400: 400.0, 500: 475.0}
     assert res.pivot_n(["link.low_kb", "link.protect_low"], "free_kb") == res.pivot(
         "link.low_kb", "link.protect_low", "free_kb"
     )
