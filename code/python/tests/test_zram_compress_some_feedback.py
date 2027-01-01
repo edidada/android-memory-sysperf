@@ -201,7 +201,7 @@ def test_walkthrough_bd_feedback_raises_some():
     for key in ("swapped_kb", "zram_used_kb", "zram_peak_kb", "swap_in_kb", "swap_in_pages", "min_free_kb", "kills"):
         assert summary[key] == bsum[key], key
     # 峰值抬升量 = 累计代价（代价叠加在当步 some 上并刷新峰值，最后一步即峰值）
-    assert summary["psi_peak_some_avg10"] - bsum["psi_peak_some_avg10"] == summary["zram_compress_cost_some"]
+    assert round(summary["psi_peak_some_avg10"] - bsum["psi_peak_some_avg10"], 3) == summary["zram_compress_cost_some"]
 
 
 # ---------------------------------------------------------------------------
@@ -323,7 +323,8 @@ def test_walkthrough_bg_what_if_axis_escalation():
     assert len(grid) == 5
     # 账本与代价无关：5 点都换出 300、占 200 zram、compress 2.25
     assert grid.values("swapped_kb") == [300] * 5
-    assert grid.values("zram_used_kb") == [200] * 5
+    # k=32 触发 psi_critical kill：进程被杀、zram 清空（前 4 点仍占 200）
+    assert grid.values("zram_used_kb") == [200, 200, 200, 200, 0]
     assert grid.values("zram_compress_ms") == [2.25] * 5
     assert grid.values("zram_compress_cost_some") == [0.0, 9.0, 36.0, 38.25, 72.0]
     # 2.0 + 代价：2.0 / 11.0（LOW）/ 38.0（LOW）/ 40.25（MEDIUM）/ 74.0（CRITICAL → kill → relieve 29.6）
@@ -399,7 +400,7 @@ def test_walkthrough_bh_backpressure_feedback_loop():
     assert summary["psi_peak_some_avg10"] == 25.06
     assert summary["swap_in_kb"] == 100
     assert summary["swap_in_pages"] == 25
-    assert summary["min_free_kb"] == 600
+    assert summary["min_free_kb"] == 500  # 步 1 末 free 500 低于步 2 末 600，全步最小值仍是 500
     assert summary["kswapd_steps"] == 2
     assert summary["kills"] == 0
 

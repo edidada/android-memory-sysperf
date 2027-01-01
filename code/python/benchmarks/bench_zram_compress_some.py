@@ -244,7 +244,7 @@ def bench_zram_some_backpressure_sim() -> None:
     assert last_summary["zram_compress_cost_some"] == 21.06
     assert last_summary["psi_some_avg10"] == 25.06
     assert last_summary["psi_peak_some_avg10"] == 25.06
-    assert last_summary["min_free_kb"] == 600
+    assert last_summary["min_free_kb"] == 500  # 步 1 末 free 500 < 步 2 末 600
     assert last_summary["kills"] == 0
     assert swapped_total == 702 * SIM_ROUNDS
     assert cost_total == round(21.06 * SIM_ROUNDS, 3)

@@ -2111,7 +2111,7 @@ BD 底座 + `psi_backpressure=PsiBackpressureConfig(some_threshold=10.0, full_th
 
 - 步 1：`observe` 时 some 只有 2.0 < 10.0 → 判过不反压 → `backpressure=False`；本步代价 9.0 只把 some 抬到 11.0；
 - 步 2：换入 100 → free 466 → kswapd 换出 102 → free 500 → `observe` 11.0 + 2.0 = 13.0 ≥ 10.0 且 free < 600 → **反压**再换出 300（free 600、zram 402）→ 本步 `zram_compress_ms = 0.765 + 2.25 = 3.015` → `cost_some = round(3.015×4, 3) = 12.06` → some **25.06**；`backpressure=True / backpressure_swapped_kb=300 / backpressure_compress_ms=0.0`（线性反压系数未设，反压耗时只走非线性口径）；
-- 汇总：`swapped_kb=702 / zram_used_kb=402 / zram_peak_kb=402 / backpressure_steps=1 / zram_compress_ms=5.265 / zram_compress_cost_some=21.06 / psi_some_avg10=psi_peak_some_avg10=25.06 / min_free_kb=600 / kills=0`；
+- 汇总：`swapped_kb=702 / zram_used_kb=402 / zram_peak_kb=402 / backpressure_steps=1 / zram_compress_ms=5.265 / zram_compress_cost_some=21.06 / psi_some_avg10=psi_peak_some_avg10=25.06 / min_free_kb=500 / kills=0`（步 1 末 free 500 低于步 2 末 600，全步最小值仍是 500）；
 - 系数 0 对照：some 只到 4.0 < 10.0 → 反压永不触发 → swapped 402 / zram 202 / `backpressure_steps=0` / some 峰值 4.0 / min_free 500。**反馈把「永不触发」变成了「触发一次反压」**。
 
 **走查 BI（线性 `swap_cost` 与非线性 zram 两套换出代价叠加）**
