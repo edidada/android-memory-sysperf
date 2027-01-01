@@ -1229,7 +1229,7 @@ direct_reclaim_steps=1`（第 1 步 direct 换出 500、zram 250；第 2/3 步�
    仿真运行时输入里建模；`workingset_refault` 已在 `refault.py`（knowledge/02 4.6 节）与第 7.6 节的
    `SimConfig.refault` 里按 lmkd 窗口口径建模（`pgscan/pgsteal` 口径仍保留在 `LmkdStrategy` 内，默认 `thrashing_source="pgscan"`；第 7.7 节可切到 `"refault"` 作为策略门槛）。
 7. **PSI 反压回收也是简化**：模型只在 some/full 达固定阈值时按"low + 固定 margin"提前回收 cached/frozen 页，
-   不算压缩 CPU 耗时与 per-cgroup PSI（`memory.pressure`）和 memcg 级回收（per-cgroup PSI 与 memcg 级回收已在独立模块 `memcg.py` 里建模，见 knowledge/04 第 4.2 节，但还没接进 `reclaim_sim` 的整机回放）；内核的 `watermark_boost` 是
+   不算压缩 CPU 耗时与 per-cgroup PSI（`memory.pressure`）和 memcg 级回收（per-cgroup PSI 与 memcg 级回收已在独立模块 `memcg.py` 里建模，见 knowledge/04 第 4.2 节，per-cgroup 限额（`memory.high` / `memory.max` / 共享 zram 上限 / 压缩比）的参数 what-if 扫描已由 `memcg_whatif.py` 覆盖，见 knowledge/04 第 4.3 节走查 O / P，但都还没接进 `reclaim_sim` 的整机回放）；内核的 `watermark_boost` 是
    动态抬升水位，模型用固定 `target_margin_kb` 近似；反压多换出的缓存进程匿名页与被回读的文件页
    （第 7.6 节）之间的交叉影响也尚未做联合 what-if。多参数联合 what-if 已由第 7.8 节的 `lmkd_whatif.run_grid`
    覆盖（`lmkd.*` / `ro.lmk.*` × `backpressure.*` 的笛卡尔积 + `marginal` / `pivot`），但仍只是教学模型上的方向性结论；

@@ -41,6 +41,7 @@ jobs:
           python benchmarks/bench_whatif.py
           python benchmarks/bench_cost_benefit.py
           python benchmarks/bench_memcg.py
+          python benchmarks/bench_memcg_whatif.py
 
   c-tests:
     name: C PSI 解析器 (gcc)
