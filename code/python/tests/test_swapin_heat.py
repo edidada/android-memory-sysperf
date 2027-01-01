@@ -188,7 +188,8 @@ def _run_walkthrough_m():
 def test_walkthrough_m_heat_driven_swap_in_single_process():
     """走查 M：热度 0.5 → 1.0 → 0.5 → 0.472222，换入 150 → 225 → 0 → 50（被访问量 50 封顶）。"""
     sim, r1, r2, r3, r4 = _run_walkthrough_m()
-    assert sim.zram_used_kb == 300 and sim.zram_peak_kb == 300
+    # 初始 zram 占用 300 即峰值（换入只释放压缩块、不新增）；4 步后 zram_used_kb 降到 88（见 r4）
+    assert sim.zram_peak_kb == 300 and sim.zram_used_kb == 88
 
     # 第 1 步：访问 300 / 已换出 600 → 密度 0.5 → heat 0.5；换入 150（c = int(150/2) = 75）
     assert r1.action == OK
