@@ -1,4 +1,4 @@
-"""整机水位 × cgroup 限额联动层的 what-if 扫描（`link.min_kb / link.low_kb / link.protect_low / group.<组名>.low_kb` → 指标表 / 主效应 / 交互表 / 帕累托前沿 / 评分）。
+"""整机水位 × cgroup 限额联动层的 what-if 扫描（`link.min_kb / link.low_kb / link.protect_low / link.compress_ms_per_mb / link.swap_cost_some_per_mb / group.<组名>.low_kb` → 指标表 / 主效应 / 交互表 / 帕累托前沿 / 评分）。
 
 对应知识点：`knowledge/04-cgroup-v1-v2.md` 第 4.9 节（4.8 的联调模型 + 4.3 的 what-if 方法）。
 
@@ -9,7 +9,9 @@
 
 - 轴（axis）是「参数名 → 取值序列」，支持两种写法：
   - `link.<GlobalLinkConfig 字段>`：`min_kb`（整机 min 水位）、`low_kb`（整机 low 水位，要求 `low_kb >= min_kb`）、
-    `protect_low`（bool 轴：`True` = 全局回收遵守各组 `memory.low`；`False` = 忽略各组 low_kb）；
+    `protect_low`（bool 轴：`True` = 全局回收遵守各组 `memory.low`；`False` = 忽略各组 low_kb）、
+    `compress_ms_per_mb` / `swap_cost_some_per_mb`（整机换出代价系数，非负；前者只改 CPU 耗时账本
+    `global_compress_ms`，后者经 `sys_psi.add_some` 改写整机 some 与峰值）；
   - `group.<组名>.low_kb`：某组的 `memory.low` 软保护线（默认 0）；组名必须出现在 `base_groups` 里，否则 `ValueError`。
     组内限额 `high_kb / max_kb / oom_group` 不是本模块的轴（它们属于 `memcg_whatif.py`；组内回收对整机水位的影响
     已经体现在整机回收前的 `sim.free_kb` 里，要看它们请用 `memcg_whatif`）。
@@ -23,6 +25,8 @@
   group.<组名>.<组内字段> / *_total` 之上追加整机联动的键）：
   - 整机累计：`global_reclaimed_file_kb / global_swapped_kb / global_ok_steps / global_kswapd_steps /
     global_direct_steps / under_min_steps / global_min_kb / global_low_kb / protect_low`；
+  - 整机换出代价：`global_compress_ms`（换出压缩 CPU 耗时合计 ms）/ `global_swap_cost_some`（换出叠加到整机 some
+    的增量合计百分点）/ `global_compress_ms_per_mb / global_swap_cost_some_per_mb`（本点两个系数快照）；
   - 整机 PSI：`sys_psi_some_avg10 / sys_psi_full_avg10 / sys_psi_peak_some_avg10 / sys_psi_peak_full_avg10`；
   - 供体计数：`global_donor_steps.<组名>`（该组被整机回收动过的步数）与 `global_donor_steps_total`（Σ 各组）；
   - 派生：`free_floor_kb / under_min_peak_kb / protected_steps_total`，以及 `first_under_min_step`（首次
@@ -67,7 +71,15 @@ LINK_AXIS_PREFIX = "link."
 GROUP_AXIS_PREFIX = "group."
 
 # GlobalLinkConfig 中可作为轴的字段（嵌套的 psi 配置不是轴）
-LINK_AXIS_FIELDS = frozenset({"min_kb", "low_kb", "protect_low"})
+LINK_AXIS_FIELDS = frozenset(
+    {
+        "min_kb",
+        "low_kb",
+        "protect_low",
+        "compress_ms_per_mb",
+        "swap_cost_some_per_mb",
+    }
+)
 # 组轴只扫 memory.low：组内 high_kb / max_kb / oom_group 归 memcg_whatif 管
 GLOBAL_GROUP_FIELDS = frozenset({"low_kb"})
 
@@ -86,6 +98,10 @@ GLOBAL_SUMMARY_KEYS = (
     "sys_psi_full_avg10",
     "sys_psi_peak_some_avg10",
     "sys_psi_peak_full_avg10",
+    "global_compress_ms",
+    "global_swap_cost_some",
+    "global_compress_ms_per_mb",
+    "global_swap_cost_some_per_mb",
 )
 
 # 派生指标（不在扁平化 summary 里）
@@ -97,7 +113,7 @@ DEFAULT_MAX_POINTS = 256
 def parse_global_axis(name: str) -> Tuple[str, str, str]:
     """解析整机联动轴名，返回 `(kind, group, field)`。
 
-    - `link.<字段>` → `("link", "", <min_kb|low_kb|protect_low>)`；
+    - `link.<字段>` → `("link", "", <min_kb|low_kb|protect_low|compress_ms_per_mb|swap_cost_some_per_mb>)`；
     - `group.<组名>.low_kb` → `("group", <组名>, "low_kb")`；
     - 其他写法 → `ValueError`。
     """
@@ -107,7 +123,7 @@ def parse_global_axis(name: str) -> Tuple[str, str, str]:
         field = name[len(LINK_AXIS_PREFIX):]
         if field not in LINK_AXIS_FIELDS:
             raise ValueError(
-                f"未知的 GlobalLinkConfig 轴字段: {name}（支持 link.min_kb、low_kb 或 protect_low）"
+                f"未知的 GlobalLinkConfig 轴字段: {name}（支持 link.min_kb、low_kb、protect_low、compress_ms_per_mb 或 swap_cost_some_per_mb）"
             )
         return "link", "", field
     if name.startswith(GROUP_AXIS_PREFIX):
@@ -119,7 +135,7 @@ def parse_global_axis(name: str) -> Tuple[str, str, str]:
             )
         return "group", group, field
     raise ValueError(
-        f"无法识别的轴名 {name!r}（支持 link.min_kb|low_kb|protect_low、group.<组名>.low_kb）"
+        f"无法识别的轴名 {name!r}（支持 link.min_kb|low_kb|protect_low|compress_ms_per_mb|swap_cost_some_per_mb、group.<组名>.low_kb）"
     )
 
 
@@ -139,7 +155,7 @@ def apply_global_axes(
     """按 `params`（轴名 → 值）替换整机联动配置与各组 `low_kb`，返回新的 `(groups, link)`，原对象不被修改。
 
     - `link.*` 轴写进 `GlobalLinkConfig`（`dataclasses.replace`，`__post_init__` 立即校验：`min_kb` / `low_kb` 为负、
-      `low_kb < min_kb`、`protect_low` 非 bool 都会 `ValueError`）；
+      `low_kb < min_kb`、`protect_low` 非 bool、`compress_ms_per_mb` / `swap_cost_some_per_mb` 为负或 NaN 都会 `ValueError`）；
     - `group.<组名>.low_kb` 只替换该组的 `low_kb`（为负 → `MemcgGroupConfig` 校验 `ValueError`）；组名不在
       `groups` 里 → `ValueError`。
     """
@@ -167,8 +183,8 @@ def flatten_global_link_summary(summary: Mapping[str, Any]) -> Dict[str, Any]:
 
     - 先复用 `memcg_whatif.flatten_memcg_summary`：`steps / free_kb / zram_used_kb / zram_peak_kb`、
       `group.<组名>.<组内字段>`（组内回收 / 组内 PSI，不含整机回收）、`*_total`（组内合计）；
-    - 再搬入 `GLOBAL_SUMMARY_KEYS` 的 13 个整机联动键（`global_* / under_min_steps / global_min_kb /
-      global_low_kb / protect_low / sys_psi_*` 四项）；
+    - 再搬入 `GLOBAL_SUMMARY_KEYS` 的 17 个整机联动键（`global_* / under_min_steps / global_min_kb /
+      global_low_kb / protect_low / sys_psi_*` 四项 / `global_compress_ms / global_swap_cost_some` 与两个系数快照）；
     - 供体计数拆成 `global_donor_steps.<组名>` 与合计 `global_donor_steps_total`。
     """
     flat: Dict[str, Any] = flatten_memcg_summary(summary)

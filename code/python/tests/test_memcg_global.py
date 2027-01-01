@@ -5,7 +5,10 @@
 走查 AH（`memory.low` 保护 vs `protect_low=False`）、走查 AI（供体按未保护余量降序 + 文件页 → 匿名页两段阶梯）、
 走查 AJ（整机 PSI：kswapd / 连续 direct 累 full / 补满 low 后 ok 衰减到 0）、走查 AK（组内 OOM kill 先把空闲拉回
 low 以上 → 整机 ok）、走查 AL（zram 满 → `under_min_kb` 缺口）、走查 AM（组内 high 回收先结算、整机再补 gap）、
-走查 AN（非整数压缩比 2.5 的原始页需求回退）、`_reclaim = _reclaim_files + _swap_out` 重构等价、确定性与 summary。
+走查 AN（非整数压缩比 2.5 的原始页需求回退）、`_reclaim = _reclaim_files + _swap_out` 重构等价、确定性与 summary、
+整机换出代价（`compress_ms_per_mb` / `swap_cost_some_per_mb`）：走查 AW（走查 AH 保护开 / 关：swapped 300 → 1.172 ms /
+2.344 点 → 整机 some 4.344；swapped 399 → 1.559 / 3.117 → some 5.117）与走查 AX（走查 AJ 5 步累计 8.984 ms /
+17.969 点 → some 53.969 / full 3.0、峰值 53.969 / 12.0）。
 """
 import pytest
 
@@ -640,3 +643,186 @@ def test_link_run_determinism_and_summary():
     assert summary["sys_psi_peak_full_avg10"] == 0.0
     assert summary["groups"]["fg"]["psi_peak_some_avg10"] == 0.0
     assert link_a.watermarks == {"min": 200, "low": 500}
+
+
+# ---------------------------------------------------------------------------
+# 整机换出代价（knowledge/04 4.10）：compress_ms_per_mb / swap_cost_some_per_mb
+# ---------------------------------------------------------------------------
+
+
+def test_global_link_cost_config_and_swap_cost_helpers():
+    cfg = GlobalLinkConfig()
+    assert (cfg.compress_ms_per_mb, cfg.swap_cost_some_per_mb) == (0.0, 0.0)
+    assert (cfg.compress_ms(300), cfg.swap_cost_some(300)) == (0.0, 0.0)
+    # 系数加在字段表末尾：旧位置参数 (min_kb, low_kb, protect_low, psi) 仍兼容
+    old = GlobalLinkConfig(200, 500, False, PsiDynamicsConfig())
+    assert (old.min_kb, old.low_kb, old.protect_low) == (200, 500, False)
+    assert (old.compress_ms_per_mb, old.swap_cost_some_per_mb) == (0.0, 0.0)
+
+    cost = GlobalLinkConfig(compress_ms_per_mb=4.0, swap_cost_some_per_mb=8.0)
+    # round(kb × 系数 / 1024, 3)：300 → 1.172 / 2.344，199 → 0.777 / 1.555，399 → 1.559 / 3.117
+    assert (cost.compress_ms(300), cost.compress_ms(199), cost.compress_ms(399)) == (
+        1.172,
+        0.777,
+        1.559,
+    )
+    assert (
+        cost.swap_cost_some(300),
+        cost.swap_cost_some(199),
+        cost.swap_cost_some(399),
+    ) == (2.344, 1.555, 3.117)
+    # 0 / 负值不折算
+    assert (
+        cost.compress_ms(0),
+        cost.compress_ms(-5),
+        cost.swap_cost_some(0),
+        cost.swap_cost_some(-5),
+    ) == (0.0, 0.0, 0.0, 0.0)
+
+    for bad in (-1, -0.5, float("nan")):
+        with pytest.raises(ValueError, match="compress_ms_per_mb 不能为负"):
+            GlobalLinkConfig(compress_ms_per_mb=bad)
+        with pytest.raises(ValueError, match="swap_cost_some_per_mb 不能为负"):
+            GlobalLinkConfig(swap_cost_some_per_mb=bad)
+
+    # 构造联动层时校验：负系数 → ValueError
+    with pytest.raises(ValueError, match="compress_ms_per_mb 不能为负"):
+        MemcgGlobalLink(
+            _ah_groups(),
+            _ah_members(),
+            config=_ah_config(),
+            link=GlobalLinkConfig(min_kb=200, low_kb=500, compress_ms_per_mb=-1.0),
+            free_kb=800,
+        )
+
+
+def test_walkthrough_aw_global_swap_cost_feeds_system_psi():
+    """走查 AW：走查 AH + 整机换出代价（compress_ms_per_mb=4.0 / swap_cost_some_per_mb=8.0）。"""
+
+    def _run(protect_low):
+        link = MemcgGlobalLink(
+            _ah_groups(),
+            _ah_members(),
+            config=_ah_config(),
+            link=GlobalLinkConfig(
+                min_kb=200,
+                low_kb=500,
+                protect_low=protect_low,
+                compress_ms_per_mb=4.0,
+                swap_cost_some_per_mb=8.0,
+            ),
+            free_kb=800,
+        )
+        step = link.step([MemcgCharge(302, anon_kb=500)], 0)
+        return link, step
+
+    # 保护开：swapped 300 → 压缩 1.172 ms、some 代价 2.344 点；observe(kswapd)=2.0 后 add_some → 4.344
+    link_on, s_on = _run(True)
+    assert (s_on.action, s_on.swapped_kb, s_on.free_kb, s_on.zram_used_kb) == (
+        KSWAPD,
+        300,
+        450,
+        150,
+    )
+    assert (s_on.compress_ms, s_on.swap_cost_some) == (1.172, 2.344)
+    assert (s_on.sys_psi_some_avg10, s_on.sys_psi_full_avg10) == (4.344, 0.0)
+    summary_on = link_on.summary()
+    assert summary_on["global_swapped_kb"] == 300
+    assert summary_on["global_compress_ms"] == 1.172
+    assert summary_on["global_swap_cost_some"] == 2.344
+    assert summary_on["global_compress_ms_per_mb"] == 4.0
+    assert summary_on["global_swap_cost_some_per_mb"] == 8.0
+    assert summary_on["sys_psi_some_avg10"] == 4.344
+    assert summary_on["sys_psi_peak_some_avg10"] == 4.344
+    assert summary_on["sys_psi_full_avg10"] == 0.0
+    assert summary_on["sys_psi_peak_full_avg10"] == 0.0
+    # 整机换出代价只记整机账：组内 compress_ms / 组 PSI 仍 0.0
+    assert summary_on["groups"]["fg"]["compress_ms"] == 0.0
+    assert summary_on["groups"]["fg"]["psi_some_avg10"] == 0.0
+    assert summary_on["groups"]["bg"]["psi_some_avg10"] == 0.0
+
+    # 保护关：swapped 399 → 压缩 1.559 ms、some 代价 3.117 点 → 整机 some 2.0 + 3.117 = 5.117
+    link_off, s_off = _run(False)
+    assert (s_off.action, s_off.swapped_kb, s_off.free_kb, s_off.zram_used_kb) == (
+        KSWAPD,
+        399,
+        500,
+        199,
+    )
+    assert (s_off.compress_ms, s_off.swap_cost_some) == (1.559, 3.117)
+    assert (s_off.sys_psi_some_avg10, s_off.sys_psi_full_avg10) == (5.117, 0.0)
+    summary_off = link_off.summary()
+    assert (
+        summary_off["global_compress_ms"],
+        summary_off["global_swap_cost_some"],
+    ) == (1.559, 3.117)
+    assert summary_off["sys_psi_peak_some_avg10"] == 5.117
+
+    # 系数 0.0（默认）= 不计代价：整机 some 回到 2.0，summary 新键为 0.0
+    link_zero = MemcgGlobalLink(
+        _ah_groups(),
+        _ah_members(),
+        config=_ah_config(),
+        link=GlobalLinkConfig(min_kb=200, low_kb=500),
+        free_kb=800,
+    )
+    sz = link_zero.step([MemcgCharge(302, anon_kb=500)], 0)
+    assert (sz.compress_ms, sz.swap_cost_some) == (0.0, 0.0)
+    assert (sz.sys_psi_some_avg10, sz.sys_psi_full_avg10) == (2.0, 0.0)
+    zs = link_zero.summary()
+    assert (zs["global_compress_ms"], zs["global_swap_cost_some"]) == (0.0, 0.0)
+    assert (zs["global_compress_ms_per_mb"], zs["global_swap_cost_some_per_mb"]) == (
+        0.0,
+        0.0,
+    )
+
+
+def test_walkthrough_ax_cost_accumulates_over_aj_steps():
+    """走查 AX：走查 AJ 5 步 + 换出代价系数 → 逐步代价 / 整机 PSI 序列与累计。"""
+    link = MemcgGlobalLink(
+        _psi_groups(),
+        _psi_members(),
+        config=MemcgConfig(zram_limit_kb=5_000, compress_ratio=2.0),
+        link=GlobalLinkConfig(
+            min_kb=200,
+            low_kb=500,
+            compress_ms_per_mb=4.0,
+            swap_cost_some_per_mb=8.0,
+        ),
+        free_kb=600,
+    )
+    out = link.run(
+        [
+            (0, [MemcgCharge(101, anon_kb=400)]),
+            (1_000, [MemcgCharge(101, anon_kb=400)]),
+            (2_000, [MemcgCharge(101, anon_kb=400)]),
+            (3_000, [MemcgCharge(101, anon_kb=100)]),
+            (4_000, []),
+        ]
+    )
+    # 换出量与走查 AJ 相同：代价只记账 + 叠加整机 some，不改回收决策
+    assert [s.swapped_kb for s in out] == [599, 799, 799, 103, 0]
+    assert [s.action for s in out] == [
+        KSWAPD,
+        DIRECT_RECLAIM,
+        DIRECT_RECLAIM,
+        KSWAPD,
+        KSWAPD,
+    ]
+    assert [s.compress_ms for s in out] == [2.34, 3.121, 3.121, 0.402, 0.0]
+    assert [s.swap_cost_some for s in out] == [4.68, 6.242, 6.242, 0.805, 0.0]
+    # some：kswapd 2.0 + 4.68 = 6.68；direct 21.68 + 6.242 = 27.922；42.922 + 6.242 = 49.164；
+    # kswapd 51.164 + 0.805 = 51.969；kswapd 53.969 + 0.0
+    assert [s.sys_psi_some_avg10 for s in out] == [6.68, 27.922, 49.164, 51.969, 53.969]
+    assert [s.sys_psi_full_avg10 for s in out] == [0.0, 0.0, 12.0, 6.0, 3.0]
+
+    summary = link.summary()
+    assert summary["global_swapped_kb"] == 2_300
+    assert summary["global_compress_ms"] == 8.984
+    assert summary["global_swap_cost_some"] == 17.969
+    assert summary["sys_psi_some_avg10"] == 53.969
+    assert summary["sys_psi_full_avg10"] == 3.0
+    assert summary["sys_psi_peak_some_avg10"] == 53.969
+    assert summary["sys_psi_peak_full_avg10"] == 12.0
+    assert summary["groups"]["app"]["compress_ms"] == 0.0
+    assert summary["groups"]["app"]["psi_some_avg10"] == 0.0

@@ -1,0 +1,342 @@
+"""整机联动层的代价-收益预设扫描：`link.low_kb` × `link.protect_low`（可选追加整机换出代价轴 `link.compress_ms_per_mb` / `link.swap_cost_some_per_mb`）。
+
+对应知识点：`knowledge/04-cgroup-v1-v2.md` 第 4.10 节（4.4 / 4.7 的组内代价-收益账本 + 4.8 / 4.9 的整机联动层）。
+
+4.9 的 `memcg_global_whatif` 能回答「整机 low 水位 / 保护开关 / 某组 low 换一个取值会怎样」，但把整机回收量
+直接当收益看会漏掉**代价**：整机换出的每一 kB 匿名页都要 zram 压缩（CPU 耗时 `compress_ms`）并把整机 some
+推高（`swap_cost_some`，4.8 起 `GlobalLinkConfig` 有这两个系数，默认 0.0 = 不计代价）。本模块在
+`run_memcg_global_grid`（4.9）之上做一层「代价-收益预设」：
+
+- 固定 2 个轴：`link.low_kb`（整机 low 水位：越高越想补满、换出越多）× `link.protect_low`（整机回收是否遵守
+  各组 `memory.low`：保护开 = 不牺牲受保护组，代价是可用供体更少、`free` 补得更低）；
+- 可选追加 2 条代价轴：`link.compress_ms_per_mb`（换出压缩 CPU 耗时系数，只改 `compress_ms` 账本、不改回收行为）、
+  `link.swap_cost_some_per_mb`（换出 some 代价系数，经 `sys_psi.add_some` 真正改写整机 some 与峰值）；
+- 每个网格点展开成一行 `MemcgGlobalCostBenefitRow`：
+  - 收益侧：`free_floor_kb`（全程宿主空闲最低点，**越高越好**）/ `under_min_steps`（整机回收后仍低于整机 min 的
+    步数）/ `under_min_peak_kb`（最深的缺口 kB）/ `protected_steps_total`（受保护组的「组·步」数 = 保护买到了多少）；
+  - 回收量：`reclaimed_file_kb`（整机收回文件页 kB）/ `swapped_kb`（整机换出原始匿名页 kB）与派生
+    `total_reclaimed_kb = reclaimed_file_kb + swapped_kb`；
+  - 代价侧：`compress_ms`（整机换出压缩 CPU 耗时 ms）/ `swap_cost_some`（整机换出叠加 some 的增量合计）/
+    `zram_peak_kb`（共享 zram 峰值）/ `donor_steps_total`（各组被整机回收动过的步数合计）/ `sys_psi_*` 四项；
+  - 轴快照：`compress_ms_per_mb` / `swap_cost_some_per_mb`（没扫该轴时取 `base link` 的值）；
+- `MemcgGlobalCostBenefitReport` 提供 `find(low_kb, protect_low, *, compress_ms_per_mb=None, swap_cost_some_per_mb=None)`、
+  `pareto(metrics=PARETO_METRICS, maximize=())`、`score(weights, maximize=())` 与 `grid`（底层
+  `MemcgGlobalWhatIfResult`，可继续做 `marginal / pivot / pivot_n`）；`pareto / score` 委托公共查询层
+  `whatif_query.py`（与 `lmkd_whatif` / `memcg_whatif` / `memcg_cost_benefit` 同一份实现，报错文案一致）。
+
+注意 `PARETO_METRICS` 默认是 `under_min_peak_kb / compress_ms / swap_cost_some / zram_peak_kb`（全部越小越好）；
+`free_floor_kb` 与 `protected_steps_total` 是「越大越好」的收益指标，做 `pareto / score` 时要放进 `maximize=`。
+所有数值都是教学模型的确定性回放结果，不是真机标定。
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+
+from .memcg import MemcgCharge, MemcgConfig, MemcgGroupConfig, MemcgMember
+from .memcg_global import GlobalLinkConfig
+from .memcg_global_whatif import (
+    MemcgGlobalWhatIfPoint,
+    MemcgGlobalWhatIfResult,
+    run_memcg_global_grid,
+)
+from .whatif_query import (
+    pareto as pareto_query,
+    score as score_query,
+)
+
+DEFAULT_LOW_KB: Tuple[int, ...] = (400, 500, 600)
+DEFAULT_PROTECT_LOW: Tuple[bool, ...] = (True, False)
+DEFAULT_MAX_POINTS = 256
+
+LOW_KB_AXIS = "link.low_kb"
+PROTECT_LOW_AXIS = "link.protect_low"
+COMPRESS_MS_AXIS = "link.compress_ms_per_mb"
+SWAP_COST_SOME_AXIS = "link.swap_cost_some_per_mb"
+
+# 默认帕累托指标：整机缺口（体验）+ 换出 CPU 耗时 + 换出 some 代价 + zram 峰值，全部越小越好
+PARETO_METRICS: Tuple[str, ...] = (
+    "under_min_peak_kb",
+    "compress_ms",
+    "swap_cost_some",
+    "zram_peak_kb",
+)
+
+# report.find 里按固定顺序补全的「可选轴」
+OPTIONAL_AXES: Tuple[str, ...] = (
+    "compress_ms_per_mb",
+    "swap_cost_some_per_mb",
+)
+
+
+@dataclass(frozen=True)
+class MemcgGlobalCostBenefitRow:
+    """`run_memcg_global_cost_benefit_scan` 网格里一个点的代价-收益展开。"""
+
+    low_kb: int  # 被扫轴的整机 low 水位（全局回收目标）
+    protect_low: bool  # 被扫轴的 memory.low 保护开关
+    free_floor_kb: int  # 收益：全程宿主空闲最低点（越高越好，pareto / score 时须标 maximize）
+    under_min_steps: int  # 体验：整机回收后仍低于 min 的步数（越小越好）
+    under_min_peak_kb: int  # 体验：全程 under_min_kb 最大值（越小越好）
+    protected_steps_total: int  # 保护收益：受保护组的「组·步」数（越大越好）
+    reclaimed_file_kb: int  # 整机回收的文件页 kB
+    swapped_kb: int  # 整机换出的原始匿名页 kB（同时是换出代价的来源）
+    compress_ms: float  # 代价：整机换出的 zram 压缩 CPU 耗时（ms）
+    swap_cost_some: float  # 代价：整机换出叠加到整机 some avg10 的增量合计（百分点）
+    zram_peak_kb: int  # 代价：全机共享 zram 峰值占用
+    donor_steps_total: int  # 代价：各组被整机回收动过的步数合计（Σ global_donor_steps.*）
+    sys_psi_some_avg10: float  # 体验：整机 some avg10 末态
+    sys_psi_full_avg10: float  # 体验：整机 full avg10 末态
+    sys_psi_peak_some_avg10: float  # 体验：整机 some avg10 峰值
+    sys_psi_peak_full_avg10: float  # 体验：整机 full avg10 峰值
+    compress_ms_per_mb: float = 0.0  # 本点整机换出压缩耗时系数（未扫该轴时取 base link）
+    swap_cost_some_per_mb: float = 0.0  # 本点整机换出 some 代价系数（未扫该轴时取 base link）
+
+    @property
+    def total_reclaimed_kb(self) -> int:
+        """整机总共回收的内存 kB（文件页 + 换出原始匿名页）。"""
+        return self.reclaimed_file_kb + self.swapped_kb
+
+
+def _row_summary(row: MemcgGlobalCostBenefitRow) -> Dict[str, Any]:
+    """把一行展开成 `指标名 → 数值`（供 `whatif_query.pareto / score` 读取）。"""
+    return {
+        "free_floor_kb": row.free_floor_kb,
+        "under_min_steps": row.under_min_steps,
+        "under_min_peak_kb": row.under_min_peak_kb,
+        "protected_steps_total": row.protected_steps_total,
+        "reclaimed_file_kb": row.reclaimed_file_kb,
+        "swapped_kb": row.swapped_kb,
+        "total_reclaimed_kb": row.total_reclaimed_kb,
+        "compress_ms": row.compress_ms,
+        "swap_cost_some": row.swap_cost_some,
+        "zram_peak_kb": row.zram_peak_kb,
+        "donor_steps_total": row.donor_steps_total,
+        "sys_psi_some_avg10": row.sys_psi_some_avg10,
+        "sys_psi_full_avg10": row.sys_psi_full_avg10,
+        "sys_psi_peak_some_avg10": row.sys_psi_peak_some_avg10,
+        "sys_psi_peak_full_avg10": row.sys_psi_peak_full_avg10,
+    }
+
+
+@dataclass(frozen=True)
+class _RowView:
+    """`whatif_query` 需要的点视图：`.params` + `.summary` + 原始 row。"""
+
+    params: Dict[str, Any]
+    summary: Dict[str, Any]
+    row: MemcgGlobalCostBenefitRow
+
+
+def _view_metric(view: _RowView, name: str) -> Any:
+    if name in view.summary:
+        return view.summary[name]
+    raise ValueError(f"未知的 MemcgGlobalCostBenefitRow 指标 {name!r}")
+
+
+def _row_view(row: MemcgGlobalCostBenefitRow) -> _RowView:
+    params = {
+        "low_kb": row.low_kb,
+        "protect_low": row.protect_low,
+        "compress_ms_per_mb": row.compress_ms_per_mb,
+        "swap_cost_some_per_mb": row.swap_cost_some_per_mb,
+    }
+    return _RowView(params=params, summary=_row_summary(row), row=row)
+
+
+@dataclass(frozen=True)
+class MemcgGlobalCostBenefitReport:
+    """`run_memcg_global_cost_benefit_scan` 的返回值：扫描轴 + 行 + 底层 `MemcgGlobalWhatIfResult`。"""
+
+    grid: MemcgGlobalWhatIfResult
+    low_kb: Tuple[int, ...]
+    protect_low: Tuple[bool, ...]
+    rows: Tuple[MemcgGlobalCostBenefitRow, ...]
+    compress_ms_per_mb: Tuple[float, ...] = ()
+    swap_cost_some_per_mb: Tuple[float, ...] = ()
+
+    def __len__(self) -> int:
+        return len(self.rows)
+
+    @property
+    def axis_names(self) -> Tuple[str, ...]:
+        """本次扫描的规范轴名（与 `grid.axis_names` 一致）。"""
+        return self.grid.axis_names
+
+    def find(
+        self,
+        low_kb: int,
+        protect_low: bool,
+        *,
+        compress_ms_per_mb: Optional[float] = None,
+        swap_cost_some_per_mb: Optional[float] = None,
+    ) -> MemcgGlobalCostBenefitRow:
+        """按轴取值查唯一的行；未给的可选轴不参与匹配。
+
+        - 给了不存在的取值 → `KeyError`；
+        - 没给齐可选轴且匹配到多行 → `ValueError`（提示补全 `OPTIONAL_AXES` 里的其余轴）。
+        """
+        wanted: Dict[str, Any] = {"low_kb": low_kb, "protect_low": protect_low}
+        if compress_ms_per_mb is not None:
+            wanted["compress_ms_per_mb"] = compress_ms_per_mb
+        if swap_cost_some_per_mb is not None:
+            wanted["swap_cost_some_per_mb"] = swap_cost_some_per_mb
+        matched = [
+            row
+            for row in self.rows
+            if all(getattr(row, key) == value for key, value in wanted.items())
+        ]
+        if not matched:
+            given = ", ".join(f"{k}={v!r}" for k, v in wanted.items())
+            raise KeyError(f"没有 {given} 对应的行")
+        if len(matched) > 1:
+            rest = [
+                name
+                for name in OPTIONAL_AXES
+                if name not in wanted
+                and len({getattr(row, name) for row in matched}) > 1
+            ]
+            raise ValueError(
+                f"参数 {wanted} 匹配到 {len(matched)} 行，请补全其余轴: {', '.join(rest)}"
+            )
+        return matched[0]
+
+    def pareto(
+        self,
+        metrics: Sequence[str] = PARETO_METRICS,
+        *,
+        maximize: Sequence[str] = (),
+    ) -> List[MemcgGlobalCostBenefitRow]:
+        """多指标帕累托前沿（默认越小越好，`maximize` 里的指标越大越好），保持行顺序。
+
+        直接委托 `whatif_query.pareto`：`a` 支配 `b` ⇔ 全部指标不差于 `b` 且至少一项严格更优，
+        向量完全相同的行只留先出现的；`metrics` 为空 / `maximize` 越界 / 指标未知 → `ValueError`。
+        """
+        views = [_row_view(row) for row in self.rows]
+        front = pareto_query(
+            views, metrics, maximize=maximize, metric_value=_view_metric
+        )
+        return [view.row for view in front]
+
+    def score(
+        self,
+        weights: Mapping[str, float],
+        *,
+        maximize: Sequence[str] = (),
+    ) -> List[Tuple[MemcgGlobalCostBenefitRow, float]]:
+        """多指标 min–max 归一化加权评分（越小越好），返回 `[(row, score)]` 按分数升序稳定排序。
+
+        直接委托 `whatif_query.score`：`score = round(Σ weight × norm, 6)`，`max == min` → `norm = 0.0`；
+        `weights` 为空 / 非数值 / 为负、`maximize` 越界、指标未知 → `ValueError`。
+        """
+        views = [_row_view(row) for row in self.rows]
+        ranked = score_query(
+            views, weights, maximize=maximize, metric_value=_view_metric
+        )
+        return [(view.row, score) for view, score in ranked]
+
+
+def _row_from_point(
+    point: MemcgGlobalWhatIfPoint, base_link: GlobalLinkConfig
+) -> MemcgGlobalCostBenefitRow:
+    """把一个网格点展开成 `MemcgGlobalCostBenefitRow`（未扫的可选轴取 `base_link` 的值）。"""
+    params = point.params
+    summary = point.summary
+    return MemcgGlobalCostBenefitRow(
+        low_kb=params[LOW_KB_AXIS],
+        protect_low=params[PROTECT_LOW_AXIS],
+        free_floor_kb=summary["free_floor_kb"],
+        under_min_steps=summary["under_min_steps"],
+        under_min_peak_kb=summary["under_min_peak_kb"],
+        protected_steps_total=summary["protected_steps_total"],
+        reclaimed_file_kb=summary["global_reclaimed_file_kb"],
+        swapped_kb=summary["global_swapped_kb"],
+        compress_ms=summary["global_compress_ms"],
+        swap_cost_some=summary["global_swap_cost_some"],
+        zram_peak_kb=summary["zram_peak_kb"],
+        donor_steps_total=summary["global_donor_steps_total"],
+        sys_psi_some_avg10=summary["sys_psi_some_avg10"],
+        sys_psi_full_avg10=summary["sys_psi_full_avg10"],
+        sys_psi_peak_some_avg10=summary["sys_psi_peak_some_avg10"],
+        sys_psi_peak_full_avg10=summary["sys_psi_peak_full_avg10"],
+        compress_ms_per_mb=params.get(
+            COMPRESS_MS_AXIS, base_link.compress_ms_per_mb
+        ),
+        swap_cost_some_per_mb=params.get(
+            SWAP_COST_SOME_AXIS, base_link.swap_cost_some_per_mb
+        ),
+    )
+
+
+def run_memcg_global_cost_benefit_scan(
+    base_groups: Sequence[MemcgGroupConfig],
+    members_factory: Callable[[], Iterable[MemcgMember]],
+    steps: Iterable[Tuple[int, Sequence[MemcgCharge]]],
+    *,
+    low_kb: Sequence[int] = DEFAULT_LOW_KB,
+    protect_low: Sequence[bool] = DEFAULT_PROTECT_LOW,
+    compress_ms_per_mb: Optional[Sequence[float]] = None,
+    swap_cost_some_per_mb: Optional[Sequence[float]] = None,
+    config: Optional[MemcgConfig] = None,
+    link: Optional[GlobalLinkConfig] = None,
+    free_kb: int = 0,
+    max_points: int = DEFAULT_MAX_POINTS,
+) -> MemcgGlobalCostBenefitReport:
+    """扫 `link.low_kb × link.protect_low`（可选追加整机换出代价轴），展开成代价-收益账本。
+
+    - `low_kb` / `protect_low`：两个必扫轴的取值序列（默认 `(400, 500, 600)` / `(True, False)`），
+      空序列 → `ValueError("<名> 不能为空")`；
+    - `compress_ms_per_mb` / `swap_cost_some_per_mb`：可选整机换出代价轴（`None` = 不扫，所有行取 `link` 的基准值；
+      空序列 → `ValueError("<名> 不能为空")`）；轴顺序固定：`low_kb → protect_low → [compress_ms_per_mb] →
+      [swap_cost_some_per_mb]`；其余校验（非法组合 `参数组合 {...} 非法: ...`（如 `low_kb < min_kb`、系数为负、
+      `protect_low=1`）、超 `max_points`）由 `run_memcg_global_grid` 给出；
+    - `config` / `link` / `free_kb` / `max_points`：透传 `run_memcg_global_grid`（`link=None` → 默认
+      `GlobalLinkConfig()`：min 0 / low 0 / 系数 0.0）；
+    - 底层回放仍是 `run_memcg_global_grid`（每点新建成员账本、回放同一 `steps`），结果放在 `report.grid`。
+    """
+    lows = tuple(low_kb)
+    if not lows:
+        raise ValueError("low_kb 不能为空")
+    protects = tuple(protect_low)
+    if not protects:
+        raise ValueError("protect_low 不能为空")
+    cost_values: Optional[Tuple[float, ...]] = None
+    if compress_ms_per_mb is not None:
+        cost_values = tuple(compress_ms_per_mb)
+        if not cost_values:
+            raise ValueError("compress_ms_per_mb 不能为空")
+    some_values: Optional[Tuple[float, ...]] = None
+    if swap_cost_some_per_mb is not None:
+        some_values = tuple(swap_cost_some_per_mb)
+        if not some_values:
+            raise ValueError("swap_cost_some_per_mb 不能为空")
+
+    axes: Dict[str, Sequence[Any]] = {
+        LOW_KB_AXIS: lows,
+        PROTECT_LOW_AXIS: protects,
+    }
+    if cost_values is not None:
+        axes[COMPRESS_MS_AXIS] = cost_values
+    if some_values is not None:
+        axes[SWAP_COST_SOME_AXIS] = some_values
+
+    grid = run_memcg_global_grid(
+        base_groups,
+        members_factory,
+        steps,
+        axes,
+        config=config,
+        link=link,
+        free_kb=free_kb,
+        max_points=max_points,
+    )
+    base_link = link if link is not None else GlobalLinkConfig()
+    rows = tuple(_row_from_point(point, base_link) for point in grid.points)
+    return MemcgGlobalCostBenefitReport(
+        grid=grid,
+        low_kb=lows,
+        protect_low=protects,
+        rows=rows,
+        compress_ms_per_mb=cost_values if cost_values is not None else (),
+        swap_cost_some_per_mb=some_values if some_values is not None else (),
+    )

@@ -986,6 +986,128 @@ min 从 300 降到 200 后步 2 的 action 从 direct 变 kswapd（同一份场�
   `sys_psi_some_avg10 = [17.0, 36.0, 23.5, 49.0]`、`sys_psi_full_avg10 = [3.0, 3.0, 6.0, 6.0]`、`sys_psi_peak_full_avg10 = [12.0, 12.0, 24.0, 24.0]`、`global_kswapd_steps = [2, 3, 1, 2]`、`global_direct_steps = [2, 2, 3, 3]`、
   `free_floor_kb = [400, 452, 400, 452]`，每轮换出合计 8 992 kB、some 末态合计 125.5、some 峰合计 166.0），预算 3 000 ms / 3 000 ms，由 GitHub Actions 运行。
 
+### 4.10 整机联动的换出代价账本与代价-收益预设扫描（7.23）
+
+4.9 的整机联动只算「换出了多少页、整机 PSI 怎么走」，没有给换出定价——走查 AO ~ AV 的所有前沿里，换出多和换出少的点在「代价」维度上是平手，帕累托前沿只能靠 `under_min_*` 与 zram 峰值区分。4.10 补两件事：
+① `memcg_global.py` 的 `GlobalLinkConfig` 新增两个整机换出代价系数（`compress_ms_per_mb` / `swap_cost_some_per_mb`，默认 0.0 不计），把整机回收每步换出的 `swapped_kb` 折成 CPU 压缩耗时与叠加到整机 some 的压力代价；`memcg_global_whatif.py` 的 `LINK_AXIS_FIELDS` 3 → 5、`GLOBAL_SUMMARY_KEYS` 13 → 17（4.9 的「13 键 / 3 轴」说法以本节为准）；
+② 新建 `memcg_global_cost_benefit.py`，把「整机 low 水位 × `protect_low` 保护开关」做成固定的代价-收益预设扫描（可选追加两条整机换出代价轴），每行带轴快照 / 收益 / 代价 / 体验四段账本，支持 `pareto` / `score` / `find`。
+
+#### 4.10.1 整机换出代价的配置与折算口径
+
+- `GlobalLinkConfig(min_kb=0, low_kb=0, protect_low=True, psi=PsiDynamicsConfig(), compress_ms_per_mb=0.0, swap_cost_some_per_mb=0.0)`：两个系数加在字段表末尾，旧位置参数 `GlobalLinkConfig(200, 500, False, PsiDynamicsConfig())` 仍兼容；校验用 `not (x >= 0.0)` → `compress_ms_per_mb 不能为负` / `swap_cost_some_per_mb 不能为负`（同时拦 NaN）。
+- `compress_ms(swapped_kb)` / `swap_cost_some(swapped_kb)` = `round(swapped_kb × 系数 / 1024.0, 3)`；`swapped_kb <= 0` 或系数为 0 → `0.0`（与 `memcg.py` 4.4 / `swap_cost.py` / `swapin.py` 的 `round(kb × 系数 / 1024, 3)` 口径一致，只是「1024」把 kB 折成 MB）。
+- `MemcgGlobalLink.step()`：先 `some, full = self.sys_psi.observe(action)`，再算本步代价；`swap_cost_some > 0.0` 时 `some = self.sys_psi.add_some(swap_cost_some)`（封顶 `some_max`、刷新 `peak_some_avg10`、不动 full 与连续 direct 计数）；`compress_ms` 只记账不反馈 PSI（压缩 CPU 耗时的非线性反馈仍是 4.12 / knowledge 后续可做项）。`GlobalLinkStep` 末尾加 `compress_ms: float = 0.0` / `swap_cost_some: float = 0.0`（旧位置参数兼容）。
+- 累计：`_global_compress_ms` / `_global_swap_cost_some` 逐 step `round(prev + x, 3)`；`summary()` 追加 `global_compress_ms / global_swap_cost_some / global_compress_ms_per_mb / global_swap_cost_some_per_mb`（后两个是系数快照）。
+- **只记整机账**：整机换出代价不进组内 `groups.<名>.compress_ms` / `groups.<名>.psi_*`（组内代价账本仍是 4.4 `MemcgSimulator` 自己的 `compress_ms_per_mb / swap_cost_some_per_mb`）；`memcg_global_whatif.py` 的 `LINK_AXIS_FIELDS` 3 → 5（加 `compress_ms_per_mb / swap_cost_some_per_mb`）、`GLOBAL_SUMMARY_KEYS` 13 → 17（加上述 4 键），4.9 的轴解析报错文案同步成 `支持 link.min_kb、low_kb、protect_low、compress_ms_per_mb 或 swap_cost_some_per_mb`。
+
+**走查 AW：走查 AH 场景 + 整机换出代价 4.0 ms/MB、8.0 点/MB（`test_walkthrough_aw_global_swap_cost_feeds_system_psi`）**
+
+| `protect_low` | 步 `(action, swapped_kb, free_kb, zram_used_kb)` | 步 `compress_ms` / `swap_cost_some` | 整机 some / full | `summary` 4 键 `(compress_ms, swap_cost_some, 系数, 系数)` |
+| --- | --- | --- | --- | --- |
+| True（保护开） | `(KSWAPD, 300, 450, 150)` | 1.172 / 2.344 | **4.344** / 0.0（峰 4.344 / 0.0） | `(1.172, 2.344, 4.0, 8.0)` |
+| False（保护关） | `(KSWAPD, 399, 500, 199)` | 1.559 / 3.117 | **5.117** / 0.0（峰 5.117 / 0.0） | `(1.559, 3.117, 4.0, 8.0)` |
+| 系数 0.0（默认 `GlobalLinkConfig(min_kb=200, low_kb=500)`） | `(KSWAPD, 300, 450, 150)` | 0.0 / 0.0 | 2.0 / 0.0 | `(0.0, 0.0, 0.0, 0.0)` |
+
+读表：整机 some = `observe(kswapd)` 的 2.0 + `add_some(换出代价)`（300 kB → `round(300×8/1024, 3) = 2.344`，2.0 + 2.344 = 4.344；399 kB → 3.117 → 5.117）；保护关换出 399 kB 比保护开多 99 kB，some 也从 4.344 抬到 5.117。
+组内仍是空白账：`summary["groups"]["fg"]["compress_ms"] == 0.0`、`summary["groups"]["fg"]["psi_some_avg10"] == 0.0`（bg 同理）。
+
+**走查 AX：走查 AJ 5 步场景 + 系数 4.0 / 8.0（`test_walkthrough_ax_cost_accumulates_over_aj_steps`）**
+
+| 步 | action | `swapped_kb` | 步 `compress_ms` | 步 `swap_cost_some` | 整机 some | 整机 full |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | KSWAPD | 599 | 2.34 | 4.68 | 6.68 | 0.0 |
+| 2 | DIRECT_RECLAIM | 799 | 3.121 | 6.242 | 27.922 | 0.0 |
+| 3 | DIRECT_RECLAIM | 799 | 3.121 | 6.242 | 49.164 | 12.0 |
+| 4 | KSWAPD | 103 | 0.402 | 0.805 | 51.969 | 6.0 |
+| 5 | KSWAPD | 0 | 0.0 | 0.0 | 53.969 | 3.0 |
+
+`summary()`：`global_swapped_kb=2 300`、`global_compress_ms=8.984`、`global_swap_cost_some=17.969`、`sys_psi_some_avg10=53.969` / `sys_psi_full_avg10=3.0`、峰值 `some 53.969 / full 12.0`；组内 `groups.app.compress_ms == 0.0`、`groups.app.psi_some_avg10 == 0.0`。
+读表：换出量序列与走查 AJ 逐项相同（代价只记账 + 叠加整机 some，不改回收决策）；步 2 是 direct：`6.68 + 15.0 = 21.68` 再 `+ 6.242 = 27.922`，full 要等连续第 2 步 direct（步 3）才到 12.0。
+
+#### 4.10.2 代价-收益预设扫描 `memcg_global_cost_benefit.py`
+
+`run_memcg_global_cost_benefit_scan(base_groups, members_factory, steps, *, low_kb=(400, 500, 600), protect_low=(True, False), compress_ms_per_mb=None, swap_cost_some_per_mb=None, config=None, link=None, free_kb=0, max_points=256)`：
+
+- 固定扫 `link.low_kb` × `link.protect_low`，可选追加 `link.compress_ms_per_mb` / `link.swap_cost_some_per_mb` 两条整机换出代价轴（`None` = 不扫、行里取 `link` 基准值；空序列报 `low_kb 不能为空` / `protect_low 不能为空` / `compress_ms_per_mb 不能为空` / `swap_cost_some_per_mb 不能为空`）；底层直接委托 4.9 的 `run_memcg_global_grid`，轴顺序 `low_kb → protect_low → [compress_ms_per_mb] → [swap_cost_some_per_mb]`（点序 = `itertools.product`，最后一个轴变化最快），非法组合 / 超 `max_points` 的报错与 4.9 同一套（负系数是 `参数组合 {link.low_kb=…, link.protect_low=…, link.compress_ms_per_mb=-1.0} 非法: compress_ms_per_mb 不能为负`，`__cause__` 是 `GlobalLinkConfig` 的 `ValueError`）。
+- `MemcgGlobalCostBenefitRow`（frozen dataclass）：轴快照 `low_kb / protect_low / compress_ms_per_mb=0.0 / swap_cost_some_per_mb=0.0`；收益 `free_floor_kb / under_min_peak_kb / protected_steps_total / reclaimed_file_kb / swapped_kb` + 属性 `total_reclaimed_kb = reclaimed_file_kb + swapped_kb`；代价 `compress_ms / swap_cost_some`；体验 `under_min_steps / zram_peak_kb / sys_psi_some_avg10 / sys_psi_full_avg10 / sys_psi_peak_some_avg10 / sys_psi_peak_full_avg10 / donor_steps_total`。
+- `MemcgGlobalCostBenefitReport(grid, low_kb, protect_low, rows, compress_ms_per_mb=(), swap_cost_some_per_mb=())`：`__len__`、`axis_names`（= `grid.axis_names`）、`find(low_kb, protect_low, *, compress_ms_per_mb=None, swap_cost_some_per_mb=None)`（扫了可选轴时必须给齐才能唯一命中，多行匹配报 `参数 {…} 匹配到 {n} 行，请补全其余轴: …`、无匹配 `KeyError("没有 … 对应的行")`）、`pareto(metrics=PARETO_METRICS, *, maximize=())`（默认 `("under_min_peak_kb", "compress_ms", "swap_cost_some", "zram_peak_kb")` 全部越小越好）、`score(weights, *, maximize=())`、`grid`；`pareto / score / 指标取值` 都委托 `whatif_query.py`（指标名不在 `_row_summary` 报 `未知的 MemcgGlobalCostBenefitRow 指标 …`）。`grid` 的 `free_kb` 仍是末态空闲、`free_floor_kb` 是全程最低点（同 4.9）。
+
+**走查 AY：走查 AH + 系数 4.0 / 8.0，默认两轴 4 行（`test_cost_benefit_scan_default_axes_on_ah`）**
+
+`low_kb=(400, 500)`、`protect_low=(True, False)`、`config=MemcgConfig(zram_limit_kb=1_000, compress_ratio=2.0)`、`link=GlobalLinkConfig(min_kb=200, low_kb=500, compress_ms_per_mb=4.0, swap_cost_some_per_mb=8.0)`、`free_kb=800`，点序 `(400, True) (400, False) (500, True) (500, False)`：
+
+| 点 | swapped | free_floor | protected | donor | zram_peak | compress_ms | swap_cost_some | some（峰） | full | 系数快照 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `(400, True)` | 199 | 400 | 1 | 1 | 99 | 0.777 | 1.555 | 3.555（3.555） | 0.0 | `(4.0, 8.0)` |
+| `(400, False)` | 199 | 400 | 0 | 1 | 99 | 0.777 | 1.555 | 3.555（3.555） | 0.0 | `(4.0, 8.0)` |
+| `(500, True)` | 300 | 450 | 1 | 1 | 150 | 1.172 | 2.344 | 4.344（4.344） | 0.0 | `(4.0, 8.0)` |
+| `(500, False)` | 399 | 500 | 0 | 2 | 199 | 1.559 | 3.117 | 5.117（5.117） | 0.0 | `(4.0, 8.0)` |
+
+四行 `reclaimed_file_kb = 0`、`total_reclaimed_kb = swapped_kb`、`under_min_steps = 0` / `under_min_peak_kb = 0`；`report.compress_ms_per_mb == ()`、`report.swap_cost_some_per_mb == ()`（没扫代价轴 → 行里取 base link 的两系数）；两轴都在网格里所以 `report.find(400, True) is report.rows[0]` 等四行都能直接定位。读表：`protect_low` 只在 low 500 档产生账面差异（swapped 300 vs 399），low 400 档保护开 / 关换出同为 199（fg 的未保护余量已经卡住），只有 `protected_steps_total` 1 vs 0 区分。
+
+**走查 AZ：两条整机换出代价轴 4 点（`test_cost_benefit_optional_cost_axes_on_ah`）**
+
+走查 AH、`low_kb=(500,)`、`protect_low=(True,)`、`compress_ms_per_mb=(0.0, 4.0)`、`swap_cost_some_per_mb=(0.0, 8.0)`，base `link=GlobalLinkConfig(min_kb=200, low_kb=500)`（两系数 0.0）；点序 `(0,0) (0,8) (4,0) (4,8)`：
+
+| 点 `(compress, swap_cost)` | swapped / free_floor / zram_peak / protected / donor | compress_ms | swap_cost_some | 整机 some（峰） | full | 行系数快照 |
+| --- | --- | --- | --- | --- | --- | --- |
+| `(0.0, 0.0)` | 300 / 450 / 150 / 1 / 1 | 0.0 | 0.0 | 2.0（2.0） | 0.0 | `(0.0, 0.0)` |
+| `(0.0, 8.0)` | 同上 | 0.0 | 2.344 | **4.344**（4.344） | 0.0 | `(0.0, 8.0)` |
+| `(4.0, 0.0)` | 同上 | 1.172 | 0.0 | 2.0（2.0） | 0.0 | `(4.0, 0.0)` |
+| `(4.0, 8.0)` | 同上 | 1.172 | 2.344 | **4.344**（4.344） | 0.0 | `(4.0, 8.0)` |
+
+读表：**两条代价轴各管一段**——`compress_ms_per_mb` 只动 CPU 耗时账本（`compress_ms` 0.0 → 1.172），完全不改回收量、zram 峰值与整机 PSI；`swap_cost_some_per_mb` 经 `add_some` 真正改写整机 some 与峰值（2.0 → 4.344）。
+`report.axis_names == ("link.low_kb", "link.protect_low", "link.compress_ms_per_mb", "link.swap_cost_some_per_mb")`、`report.compress_ms_per_mb == (0.0, 4.0)`、`report.swap_cost_some_per_mb == (0.0, 8.0)`；`find(500, True, compress_ms_per_mb=4.0, swap_cost_some_per_mb=8.0)` 命中第 4 行，`find(500, True, compress_ms_per_mb=0.0, swap_cost_some_per_mb=8.0)` 命中第 2 行。
+
+**走查 BA：走查 AL 场景（zram 上限 100、2 步）+ 系数 4.0 / 6.0，两行都带 under_min 缺口（`test_cost_benefit_under_min_rows_on_al`）**
+
+`config=MemcgConfig(zram_limit_kb=100, compress_ratio=2.0)`、`free_kb=400`、`link=GlobalLinkConfig(min_kb=300, low_kb=500, compress_ms_per_mb=4.0, swap_cost_some_per_mb=6.0)`、`low_kb=(400, 500)`、`protect_low=(True,)`；两步 charge 101 anon 300 / 空：
+
+| 行（`low_kb∈{400, 500}` 逐字段相同） | 值 |
+| --- | --- |
+| 步 1（free 100 → 100 < min 300 → direct；gap 300 / 400 都 > zram 可换出 200 → 只换 200、cost 100 → free 200） | some `15.0 + 1.172 = 16.172`，full 0.0 |
+| 步 2（free 200 < 300 → direct 连续第 2 步；zram 满换出 0、代价 0） | some `16.172 + 15.0 = 31.172`，full 12.0 |
+| 行字段 | `free_floor_kb=200`、`under_min_steps=2`、`under_min_peak_kb=100`、`protected_steps_total=0`、`reclaimed_file_kb=0`、`swapped_kb=200`、`total_reclaimed_kb=200`、`compress_ms=0.781`、`swap_cost_some=1.172`、`zram_peak_kb=100`、`donor_steps_total=1`、`some 31.172 / full 12.0`、峰值 `31.172 / 12.0`、系数快照 `(4.0, 6.0)` |
+| 网格派生 | `grid.values("under_min_steps") == [2, 2]`、`values("under_min_peak_kb") == [100, 100]`、`values("first_under_min_step") == [1, 1]` |
+
+读表：zram 满导致两步都没补满 min（每步缺口 100），换出代价 200 kB → `round(200×4/1024, 3) = 0.781` ms、`round(200×6/1024, 3) = 1.172` 点只叠加在步 1（步 2 换出 0 → 代价 0、不调 `add_some`）；两行默认帕累托向量完全相同（`(100, 0.781, 1.172, 100)`）→ `report.pareto()` 只留先出现的 low 400。
+
+**走查 BB：`pareto` / `score` 与 `maximize` 方向（`test_cost_benefit_pareto_and_score`，用走查 AY 的 4 行）**
+
+| 调用 | 结果 |
+| --- | --- |
+| `pareto()`（默认 `under_min_peak_kb / compress_ms / swap_cost_some / zram_peak_kb`） | 只留 `(400, True)`：向量 `(0, 0.777, 1.555, 99)` 支配其余三点；`(400, False)` 向量相同只留先出现的 |
+| `pareto(("compress_ms", "free_floor_kb"), maximize=("free_floor_kb",))` | `[(400, True), (500, True), (500, False)]`（压缩耗时越小 vs 空闲越高是真权衡；`(400, True)` 压 `(400, False)`，`(500, True)` 压 `(500, False)`） |
+| `pareto(("compress_ms", "free_floor_kb"))`（不标 maximize） | `[(400, True)]`（空闲被当成越小越好 → 反了） |
+| `score({"zram_peak_kb": 1.0, "protected_steps_total": 0.5})` | `[(400, False, 0.0), (400, True, 0.5), (500, False, 1.0), (500, True, 1.01)]`（zram span 100：99→0 / 150→0.51 / 199→1.0；protected span 1：1→1 / 0→0） |
+| `score({"under_min_peak_kb": 1.0})` | 四行全 `0.0`（span 0 → 归一化 0，按网格顺序稳定排序） |
+
+报错：`pareto(["nope"])` / `score({"nope": 1.0})` → `未知的 MemcgGlobalCostBenefitRow 指标`；`pareto(("compress_ms",), maximize=("free_floor_kb",))` → `maximize 含有不在 metrics 中的指标: 'free_floor_kb'`。
+
+**走查 BC：`find` 缺轴 / 无匹配报错（`test_cost_benefit_find_partial_and_missing`，用走查 AZ 的 4 行）**
+
+| 调用 | 结果 / 报错 |
+| --- | --- |
+| `find(500, True)` | `ValueError`：`参数 {low_kb=500, protect_low=True} 匹配到 4 行，请补全其余轴: compress_ms_per_mb, swap_cost_some_per_mb` |
+| `find(500, True, compress_ms_per_mb=4.0)` | `ValueError`：`匹配到 2 行，请补全其余轴: swap_cost_some_per_mb` |
+| `find(500, True, swap_cost_some_per_mb=8.0)` | `ValueError`：`匹配到 2 行，请补全其余轴: compress_ms_per_mb` |
+| `find(500, True, compress_ms_per_mb=99.0)` | `KeyError`：`没有 low_kb=500, protect_low=True, compress_ms_per_mb=99.0 对应的行` |
+| `find(400, True)`（low 只有 500） | `KeyError`：`没有 low_kb=400, protect_low=True 对应的行` |
+| `grid.rows(["global_compress_ms", "free_kb", "sys_psi_some_avg10"])` | 第 1 行 `{link.low_kb: 500, link.protect_low: True, link.compress_ms_per_mb: 0.0, link.swap_cost_some_per_mb: 0.0, global_compress_ms: 0.0, free_kb: 450, sys_psi_some_avg10: 2.0}`；第 4 行同轴但 `global_compress_ms: 1.172`、`sys_psi_some_avg10: 4.344` |
+| `grid.marginal("link.compress_ms_per_mb", "global_compress_ms")` | `{0.0: 0.0, 4.0: 1.172}`（两档各 2 点） |
+| `grid.marginal("link.swap_cost_some_per_mb", "sys_psi_some_avg10")` | `{0.0: 2.0, 8.0: 4.344}` |
+
+**校验、确定性与默认 base link（`test_cost_benefit_validation_errors` / `test_cost_benefit_determinism_and_default_base_link` / `test_constants_and_axis_names`）**
+
+- 空轴：`low_kb=()` / `protect_low=()` / `compress_ms_per_mb=()` / `swap_cost_some_per_mb=()` → 各自 `<名> 不能为空`；
+- 非法组合：`compress_ms_per_mb=(-1.0,)` → `参数组合 {link.low_kb=500, link.protect_low=True, link.compress_ms_per_mb=-1.0} 非法: compress_ms_per_mb 不能为负`（`__cause__` 是 `ValueError`）；`swap_cost_some_per_mb=(-0.5,)` 同理；`protect_low=(1,)` → `参数组合 {link.low_kb=400, link.protect_low=1} 非法: protect_low 必须是 bool`；base link `min_kb=200` + `low_kb=(100, 500)` → 首个点即 `参数组合 {link.low_kb=100, link.protect_low=True} 非法: low_kb 不能小于 min_kb`；`low_kb=(400, 500) × protect_low=(True, False)` + `max_points=2` → `参数网格共 4 个点，超过 max_points=2`；
+- 确定性：同一调用两次 `report` 逐字段相等；默认 `link=None`（`GlobalLinkConfig()`，min 0 / low 0 / 两系数 0.0）时每行 `compress_ms / swap_cost_some / compress_ms_per_mb / swap_cost_some_per_mb` 恒 0.0，且与 4.9 同参数 `run_memcg_global_grid`（`{"link.low_kb": [400, 500], "link.protect_low": [True, False]}`）逐点逐指标对齐（`free_floor_kb / under_min_steps / under_min_peak_kb / protected_steps_total / global_reclaimed_file_kb / global_swapped_kb / global_compress_ms / global_swap_cost_some / zram_peak_kb / global_donor_steps_total / sys_psi_*` 四项），`swapped_kb == [199, 199, 300, 399]`、`sys_psi_some_avg10 == [2.0, 2.0, 2.0, 2.0]`；
+- 常量：`DEFAULT_LOW_KB == (400, 500, 600)`、`DEFAULT_PROTECT_LOW == (True, False)`、`LOW_KB_AXIS == "link.low_kb"`、`PROTECT_LOW_AXIS == "link.protect_low"`、`COMPRESS_MS_AXIS == "link.compress_ms_per_mb"`、`SWAP_COST_SOME_AXIS == "link.swap_cost_some_per_mb"`、`OPTIONAL_AXES == ("compress_ms_per_mb", "swap_cost_some_per_mb")`、`PARETO_METRICS == ("under_min_peak_kb", "compress_ms", "swap_cost_some", "zram_peak_kb")`；
+- 教学简化 / 边界：换出代价只记整机账（`global_*`），组内 `groups.*` 的口径仍不含它；`compress_ms` 是线性折算、不反推整机 PSI（想接非线性压缩 CPU some 反馈需另加系数，见 `zram_compress.py` 7.19）；`compress_ms_per_mb` 与 `swap_cost_some_per_mb` 默认 0.0 → 与 4.9 逐字段等价（向后兼容）；`pareto / score` 仍是 O(N²) / O(N) 教学实现；
+- 测试与基准：`tests/test_memcg_global.py` 加 3 例（配置校验 + 走查 AW / AX，共 17 例）、`tests/test_memcg_global_whatif.py` 同步精确断言（14 例）、新建 `tests/test_memcg_global_cost_benefit.py` 8 例（常量 + 走查 AY / AZ / BA / BB / BC + 校验 + 确定性）；新建 `benchmarks/bench_memcg_global_cost_benefit.py` 两项（各 200 轮、预算 3 000 ms）：
+  `memcg_global_cost_scan`（走查 AH + 系数 4.0 / 8.0，默认 6 点 `link.low_kb [400, 500, 600] × link.protect_low [True, False]`：swapped `[199, 199, 300, 399, 300, 599]`、free_floor `[400, 400, 450, 500, 450, 600]`、compress_ms `[0.777, 0.777, 1.172, 1.559, 1.172, 2.34]`、swap_cost_some `[1.555, 1.555, 2.344, 3.117, 2.344, 4.68]`、some `[3.555, 3.555, 4.344, 5.117, 4.344, 6.68]`、protected `[1, 0, 1, 0, 1, 0]`、donor `[1, 1, 1, 2, 1, 2]`、zram_peak `[99, 99, 150, 199, 150, 299]`，默认 `pareto()` 唯一前沿 `(400, True)`，每轮合计 swapped 1 996 / free 2 800 / compress 7.797 ms / swap_cost_some 15.595 / some 27.595）；
+  `memcg_global_cost_psi_steps`（走查 AJ 5 步 + 系数 4.0 / 8.0：逐步 compress `[2.34, 3.121, 3.121, 0.402, 0.0]`、swap_cost_some `[4.68, 6.242, 6.242, 0.805, 0.0]`、some `[6.68, 27.922, 49.164, 51.969, 53.969]`、full `[0.0, 0.0, 12.0, 6.0, 3.0]`，summary 累计 `swapped 2 300 / compress 8.984 / swap_cost_some 17.969 / some 53.969 / full 3.0 / 峰值 53.969 · 12.0`），由 GitHub Actions 运行。
+
 ## 5. 实操
 
 ```bash
@@ -1018,6 +1140,8 @@ adb shell cat /proc/cgroups                       # 查看各控制器启用情�
 
 15. 整机联动层做 what-if 扫描时，「整机保护开关 / 整机 low 水位 / 某组 low」三类轴各怎么读？为什么 `free_kb` 在整机联动里不能默认按「越小越好」？（答：见 knowledge/04 4.9 走查 AO ~ AV：`link.protect_low` 单轴读出保护开 300 / 450、保护关 399 / 500 与 `protected_steps_total` 1 vs 0；`group.bg.low_kb` 0 / 600 与 `protect_low` 关 / 开逐字段等价；`link.low_kb` 400 / 500 / 600 → 换出 199 / 300 / 300、free 400 / 450 / 450（被 fg_cached 300 上限卡住）；走查 AS 中 gamma low 0 → 400 换出量与 free 都不变、只有 `global_donor_steps.gamma` 1 → 0 与 `group.*.usage_kb` 变了；走查 AU 中 min 200 vs 300 → `under_min_steps` 0 vs 2、`first_under_min_step` None vs 1、some 17.0 vs 30.0 / full 0.0 vs 12.0；走查 AV 中 `free_kb` 默认越小越好会让保护开点 `(300, 450)` 支配保护关 `(399, 500)`，标 `maximize=["free_kb"]` 后两点都在前沿——整机联动要把 free_kb 标 maximize 或改用 `under_min_* / sys_psi_*` 压力指标）
 
+16. 整机回收时「换出多少页」除了让宿主 free 回升，还带来哪两类代价？整机换出代价为什么只记整机账、不进组内账？做整机调参的代价-收益评估时，`compress_ms_per_mb` 与 `swap_cost_some_per_mb` 两条轴各能改什么？（答：见 knowledge/04 4.10：代价一是 CPU 压缩耗时 `compress_ms(swapped_kb) = round(swapped_kb × compress_ms_per_mb / 1024, 3)`，代价二是换出压力代价 `swap_cost_some(swapped_kb)` 经 `sys_psi.add_some` 叠加到**整机** some（`observe(action)` 之后），并刷新整机 `sys_psi_peak_some_avg10`。回收是整机水位（kswapd / direct）触发的跨组行为、供体是被动被拿页的组——它没收到 charge、也没被自己的 high / max 节流，所以代价记在整机 `global_compress_ms / global_swap_cost_some` 与 `sys_psi_*`，组内 `groups.<组>.compress_ms / psi_*` 保持 0.0（走查 AW：walkthrough AH 保护开 300 kB → 1.172 ms / 2.344 点 → 整机 some 2.0 → 4.344，保护关 399 kB → 1.559 / 3.117 → 5.117）。在 `memcg_global_cost_benefit` 的预设扫描里两条可选轴分工不同（走查 AZ）：`link.compress_ms_per_mb` 只改 CPU 耗时账本（`compress_ms` 0.0 → 1.172），回收量、zram 峰值与 PSI 全不动；`link.swap_cost_some_per_mb` 经 `add_some` 真正改写整机 some 与峰值（2.0 → 4.344）；默认 `pareto()` 用 `under_min_peak_kb / compress_ms / swap_cost_some / zram_peak_kb` 四指标把「缺口小、压缩省、压力代价低、zram 占得少」放在一起，`free_floor_kb` 这类收益指标要显式标 `maximize`（走查 BB）；走查 BA 则说明 `under_min_*` 行（zram 满、两步都没补满 min）为什么会被默认前沿只留先出现的 low 400（两行向量相同））
+
 ## 7. 自查清单
 
 - [ ] 能用 `/proc/<pid>/cgroup` 判断一个 App 进程落在哪个组
@@ -1043,3 +1167,5 @@ adb shell cat /proc/cgroups                       # 查看各控制器启用情�
 - [ ] 知道 `x_need = ceil(gap × r / (r − 1))` 为什么只是连续近似、为什么要回退到满足 `x − int(x / r) >= gap` 的最小整数，以及 `_reclaim = _reclaim_files + _swap_out` 两个原语为什么拆出来（整机回收两段阶梯直接复用，且旧行为逐字段不变）
 - [ ] 能用 `memcg_global_whatif.run_memcg_global_grid`（`code/python/sysperf/memcg_global_whatif.py`）扫整机联动层：说出 4 类轴写法（`link.min_kb / link.low_kb / link.protect_low` 与 `group.<组名>.low_kb`，组内 high / max / oom_group 归 `memcg_whatif`）、派生指标 `free_floor_kb / under_min_peak_kb / protected_steps_total / first_under_min_step`、`global_donor_steps.<组名>` / `global_donor_steps_total` 与 `*_total`（仍是组内口径）的区别，以及非法组合报 `参数组合 {...} 非法: ...` 带 `__cause__`
 - [ ] 能复述走查 AO ~ AV：AO（`protect_low` True → 300 / 450 / 150 / protected 1，False → 399 / 500 / 199 / 0）、AP（`group.bg.low_kb` 0 / 600 与 `protect_low` 关 / 开逐字段等价）、AQ（`link.low_kb` 400 / 500 / 600 → 换出 199 / 300 / 300、free 400 / 450 / 450、`group.fg.usage_kb` 701 / 600 / 600）、AR（`marginal("link.protect_low", "global_swapped_kb") = {True: 249.5, False: 299.0}`；low 400 时保护开 / 关 swapped 都是 199、只有 `protected_steps_total` 区分）、AS（gamma low 0 → 400：换出 199 / free 600 / 文件页 200 全相同，但供体从 gamma 换成 beta，`global_donor_steps.gamma` 1 → 0）、AU（走查 AL 上 min 200 vs 300：`under_min_steps` 0 vs 2、`under_min_peak_kb` 0 vs 100、`first_under_min_step` None vs 1、some 17.0 vs 30.0 / full 0.0 vs 12.0）、AV（`free_kb` 必须标 `maximize=["free_kb"]`，否则 `pareto(["global_swapped_kb", "free_kb"])` 只剩 `group.bg.low_kb=600`）
+- [ ] 能说清整机换出代价的折算口径（`GlobalLinkConfig.compress_ms_per_mb / swap_cost_some_per_mb` 默认 0.0，`round(swapped_kb × 系数 / 1024, 3)`；`observe(action)` 之后 `add_some(swap_cost_some)`，`compress_ms` 只记账不反推 PSI；只记整机 `global_compress_ms / global_swap_cost_some`，组内 `groups.*.compress_ms / psi_*` 保持 0.0），并复述走查 AW（保护开 300 kB → 1.172 ms / 2.344 → some 4.344；保护关 399 kB → 1.559 / 3.117 → some 5.117；系数 0 回 2.0）与走查 AX（走查 AJ 5 步累计 compress 8.984 ms / swap_cost_some 17.969 → some 53.969 / full 3.0、峰值 53.969 / 12.0）
+- [ ] 能用 `memcg_global_cost_benefit.run_memcg_global_cost_benefit_scan`（`code/python/sysperf/memcg_global_cost_benefit.py`）做整机联动的代价-收益预设扫描：固定 `link.low_kb × link.protect_low` + 可选 `link.compress_ms_per_mb / link.swap_cost_some_per_mb` 两轴、`MemcgGlobalCostBenefitReport` 的 `find`（可选轴须给齐）/ `pareto`（默认 `under_min_peak_kb / compress_ms / swap_cost_some / zram_peak_kb`，可 `maximize`）/ `score` / `grid`，并复述走查 AY（4 行 swapped `[199, 199, 300, 399]`、compress `[0.777, 0.777, 1.172, 1.559]`、some `[3.555, 3.555, 4.344, 5.117]`）、AZ（compress 轴只动 `compress_ms [0.0, 0.0, 1.172, 1.172]`、swap_cost_some 轴改整机 some `[2.0, 4.344, 2.0, 4.344]`）、BA（走查 AL 场景两行同为 free_floor 200 / under_min 2 步峰值 100 / compress 0.781 / some 31.172 / full 12.0，默认 `pareto()` 只留 low 400）、BB（默认前沿 `[(400, True)]`、带 `maximize=("free_floor_kb",)` 3 行前沿、`score({"zram_peak_kb": 1.0, "protected_steps_total": 0.5})` = `[0.0, 0.5, 1.0, 1.01]`）与 BC（`find` 缺轴报 `匹配到 n 行，请补全其余轴: …`、无匹配 `KeyError`）

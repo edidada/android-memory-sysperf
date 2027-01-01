@@ -1,7 +1,9 @@
 """整机水位 × cgroup 限额联动层的 what-if 扫描（`memcg_global_whatif.py`）测试（knowledge/04 第 4.9 节）。
 
-覆盖：轴解析与规范名（`link.min_kb / link.low_kb / link.protect_low / group.<组名>.low_kb`）与非法轴名报错、
-`apply_global_axes` 替换与校验（不改原对象）、`flatten_global_link_summary` 的整机键 / 供体计数 / 组内合计口径、
+覆盖：轴解析与规范名（`link.min_kb / link.low_kb / link.protect_low / link.compress_ms_per_mb /
+link.swap_cost_some_per_mb / group.<组名>.low_kb`）与非法轴名报错、
+`apply_global_axes` 替换与校验（不改原对象）、`flatten_global_link_summary` 的整机键（17 键，含整机换出代价 4 键）/
+供体计数 / 组内合计口径、
 走查 AO（`link.protect_low` 轴 = 走查 AH 保护开 / 关两版）、走查 AP（`group.bg.low_kb` 轴 0 / 600 等价保护开关）、
 走查 AQ（`link.low_kb` 轴 400 / 500 / 600）、走查 AR（两轴 4 点 + marginal + pivot + pivot_n）、走查 AS
 （走查 AI 场景上 `group.gamma.low_kb` 改供体顺序与换出对象）、走查 AT（非法组合报错带 `参数组合 {...} 非法:` 与
@@ -113,10 +115,19 @@ def test_parse_global_axis_and_canonical_names():
     assert parse_global_axis("link.min_kb") == ("link", "", "min_kb")
     assert parse_global_axis("link.low_kb") == ("link", "", "low_kb")
     assert parse_global_axis("link.protect_low") == ("link", "", "protect_low")
+    assert parse_global_axis("link.compress_ms_per_mb") == ("link", "", "compress_ms_per_mb")
+    assert parse_global_axis("link.swap_cost_some_per_mb") == ("link", "", "swap_cost_some_per_mb")
     assert parse_global_axis("group.bg.low_kb") == ("group", "bg", "low_kb")
     assert canonical_global_axis_name("link.low_kb") == "link.low_kb"
+    assert canonical_global_axis_name("link.compress_ms_per_mb") == "link.compress_ms_per_mb"
     assert canonical_global_axis_name("group.bg.low_kb") == "group.bg.low_kb"
-    assert LINK_AXIS_FIELDS == {"min_kb", "low_kb", "protect_low"}
+    assert LINK_AXIS_FIELDS == {
+        "min_kb",
+        "low_kb",
+        "protect_low",
+        "compress_ms_per_mb",
+        "swap_cost_some_per_mb",
+    }
     assert GLOBAL_GROUP_FIELDS == {"low_kb"}
     assert DERIVED_METRICS == ("first_under_min_step",)
     assert set(GLOBAL_SUMMARY_KEYS) == {
@@ -133,6 +144,10 @@ def test_parse_global_axis_and_canonical_names():
         "sys_psi_full_avg10",
         "sys_psi_peak_some_avg10",
         "sys_psi_peak_full_avg10",
+        "global_compress_ms",
+        "global_swap_cost_some",
+        "global_compress_ms_per_mb",
+        "global_swap_cost_some_per_mb",
     }
 
     with pytest.raises(ValueError, match="轴名必须是非空字符串"):
@@ -162,6 +177,15 @@ def test_apply_global_axes_and_validation():
     assert (l3.protect_low, l3.min_kb, l3.low_kb) == (False, 200, 500)
     assert [g.low_kb for g in g3] == [600, 0]
 
+    # 整机换出代价系数也是轴：frozen replace 新对象，原 link 不变
+    g4, l4 = apply_global_axes(
+        groups, link, {"link.compress_ms_per_mb": 4.0, "link.swap_cost_some_per_mb": 8.0}
+    )
+    assert (l4.compress_ms_per_mb, l4.swap_cost_some_per_mb) == (4.0, 8.0)
+    assert (l4.min_kb, l4.low_kb, l4.protect_low) == (200, 500, True)
+    assert (link.compress_ms_per_mb, link.swap_cost_some_per_mb) == (0.0, 0.0)
+    assert [g.low_kb for g in g4] == [600, 0]
+
     with pytest.raises(ValueError, match="未知的组"):
         apply_global_axes(groups, link, {"group.nope.low_kb": 0})
     with pytest.raises(ValueError, match="low_kb 不能小于 min_kb"):
@@ -170,6 +194,10 @@ def test_apply_global_axes_and_validation():
         apply_global_axes(groups, link, {"group.bg.low_kb": -1})
     with pytest.raises(ValueError, match="protect_low 必须是 bool"):
         apply_global_axes(groups, link, {"link.protect_low": 1})
+    with pytest.raises(ValueError, match="compress_ms_per_mb 不能为负"):
+        apply_global_axes(groups, link, {"link.compress_ms_per_mb": -1.0})
+    with pytest.raises(ValueError, match="swap_cost_some_per_mb 不能为负"):
+        apply_global_axes(groups, link, {"link.swap_cost_some_per_mb": -1.0})
 
 
 def test_flatten_global_link_summary_on_ah_protect_on():
@@ -193,6 +221,9 @@ def test_flatten_global_link_summary_on_ah_protect_on():
     assert (flat["global_min_kb"], flat["global_low_kb"], flat["protect_low"]) == (200, 500, True)
     assert (flat["sys_psi_some_avg10"], flat["sys_psi_full_avg10"]) == (2.0, 0.0)
     assert (flat["sys_psi_peak_some_avg10"], flat["sys_psi_peak_full_avg10"]) == (2.0, 0.0)
+    # 整机换出代价 4 键（默认系数 0.0 = 不计代价）
+    assert (flat["global_compress_ms"], flat["global_swap_cost_some"]) == (0.0, 0.0)
+    assert (flat["global_compress_ms_per_mb"], flat["global_swap_cost_some_per_mb"]) == (0.0, 0.0)
     assert (flat["global_donor_steps.bg"], flat["global_donor_steps.fg"]) == (0, 1)
     assert flat["global_donor_steps_total"] == 1
 
@@ -589,6 +620,8 @@ def test_grid_determinism_and_default_link_passthrough():
     ) == (1, 0, 0)
     assert pt.summary["under_min_steps"] == 0
     assert (pt.summary["sys_psi_some_avg10"], pt.summary["sys_psi_full_avg10"]) == (0.0, 0.0)
+    assert (pt.summary["global_compress_ms"], pt.summary["global_swap_cost_some"]) == (0.0, 0.0)
+    assert (pt.summary["global_compress_ms_per_mb"], pt.summary["global_swap_cost_some_per_mb"]) == (0.0, 0.0)
     assert (pt.summary["global_donor_steps.bg"], pt.summary["global_donor_steps.fg"]) == (0, 0)
     assert pt.summary["global_donor_steps_total"] == 0
     assert pt.summary["protected_steps_total"] == 0

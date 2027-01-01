@@ -1,6 +1,6 @@
 """整机水位与 cgroup 限额（memcg）的联动层：`memory.low` 保护 + 跨组共享 zram 回收 + 整机 PSI（教学模型）。
 
-对应知识点：`knowledge/04-cgroup-v1-v2.md` 第 4.8 节；`knowledge/12-end-to-end-reclaim-simulation.md` 第 8 节。
+对应知识点：`knowledge/04-cgroup-v1-v2.md` 第 4.8 节（模型的整机汇总口径）；`knowledge/12-end-to-end-reclaim-simulation.md` 第 8 节。
 
 `memcg.py` 的 `MemcgSimulator` 只管**组内**：本步收到 charge（或换入）的组超过 `memory.high` / `memory.max`
 就在**该组内**回收 / OOM，宿主空闲 `free_kb` 只做台账；`reclaim_sim.py` 的 `MemorySimulator` 只管**整机**：
@@ -13,7 +13,11 @@ kswapd 触发**全局回收**，跨所有 cgroup 扫描——但 `memory.low` �
 - `GlobalLinkConfig`：整机水位 `min_kb` / `low_kb`（要求 `low_kb >= min_kb >= 0`，默认 0 / 0 = 不启用整机
   联动：整机判定恒为 ok、不做全局回收）、`protect_low`（默认 True：全局回收遵守各组 `memory.low`；False =
   忽略各组 low_kb、按组配置顺序扫供体）、整机 PSI 动态配置 `psi`（`/proc/pressure/memory` 口径，独立于各组
-  `memory.pressure` 的 `PsiDynamics`）；
+  `memory.pressure` 的 `PsiDynamics`）；整机换出代价系数 `compress_ms_per_mb` / `swap_cost_some_per_mb`（默认
+  0.0 = 不计代价，与 `MemcgConfig` 同口径）：全局回收每换出 `s` kB 原始匿名页折成
+  `compress_ms = round(s × 系数 / 1024, 3)`（纯记账，进 `GlobalLinkStep` 与 `summary()`）与
+  `swap_cost_some = round(s × 系数 / 1024, 3)`（`sys_psi.observe(action)` 之后经 `sys_psi.add_some` 叠加到
+  整机 some avg10，不改 full 与连续 direct 计数）；
 - `MemcgGlobalLink.step(charges, ts_ms)` 每步三段：
   1. **组内结算**：直接调用 `MemcgSimulator.step(charges, ts_ms)`——charge、组内换入、各组 high / max
      限额回收、组内 OOM（含 `oom_group` 整组杀）、组 PSI 全部照旧（`link.sim` 可继续做
@@ -33,10 +37,11 @@ kswapd 触发**全局回收**，跨所有 cgroup 扫描——但 `memory.low` �
      - 共享 zram：组内回收与整机回收共用同一个 `sim.zram_used_kb / zram_limit_kb / compress_ratio` 台账
        （整机回收也受 zram 上限约束，zram 满时换不出去，缺口留下）；
   4. **整机 PSI**：`sys_psi.observe(action)`（ok 衰减 / kswapd `+some_gain_kswapd` / direct
-     `+some_gain_direct`，连续 `full_after_consecutive_direct` 步 direct 才累 full），进 `GlobalLinkStep` 的
-     `sys_psi_some_avg10 / sys_psi_full_avg10` 与 `summary()` 的 `sys_psi_*` 键。组 PSI（`memory.pressure`）
+     `+some_gain_direct`，连续 `full_after_consecutive_direct` 步 direct 才累 full），随后把本步整机换出代价
+     `swap_cost_some(swapped)` 经 `sys_psi.add_some` 叠加到整机 some（系数 0.0 时跳过、不发峰），进 `GlobalLinkStep`
+     的 `sys_psi_some_avg10 / sys_psi_full_avg10` 与 `summary()` 的 `sys_psi_*` 键；组 PSI（`memory.pressure`）
      与整机 PSI（`/proc/pressure/memory`）是两份独立的账：组内 high / max 回收推高组 PSI，整机水位回收推高
-     整机 PSI，互不折算；
+     整机 PSI，互不折算；整机换出代价也只进整机账（不进组 `compress_ms` / 组 PSI）；
   5. `under_min_kb = max(0, min_kb − sim.free_kb)`：全局回收后仍低于整机 min 水位的缺口（保护组不能动 /
      没有可回收页 / zram 满都可能导致补不满）。真实系统此时由 LMKD 兜底杀进程——那是 `reclaim_sim` 的职责，
      本模块只记录缺口，不做整机杀进程。
@@ -44,7 +49,7 @@ kswapd 触发**全局回收**，跨所有 cgroup 扫描——但 `memory.low` �
 `GlobalLinkStep.groups` 是 `MemcgSimulator.step()` 产出的各组快照（**组内结算后、整机回收前**的时点）；整机
 回收只改成员账本与宿主空闲 / zram，不回写组快照——整机回收后的状态用 `link.sim.usage_kb(...)` /
 `link.summary()` 读。`summary()` 在 `MemcgSimulator.summary()` 基础上追加 `global_* / under_min_steps /
-sys_psi_*` 键。
+sys_psi_*` 键（含整机换出代价 `global_compress_ms / global_swap_cost_some` 与两个系数快照）。
 
 教学简化（与真实内核的差距，见 knowledge/04 4.8 节）：
 - 整机回收只做一轮扫描（每段阶梯每供体组各一次），不做 kswapd 的循环 / 优先级衰减 / 多轮 aging；
@@ -52,6 +57,8 @@ sys_psi_*` 键。
   子组）与访问热度加权的保护权重；
 - 全局回收的供体顺序是 `(−excess, 组配置顺序)`（组层），组内成员选择仍是 memcg 的 `(−oom_score_adj, pid)`；
 - 整机回收不推进组 PSI、不产生 `memory.events` 计数（events 仍只按组内 high / max 触发计数）；
+- 整机换出代价只记整机账（`global_compress_ms / global_swap_cost_some`，some 代价经 `add_some` 叠加整机 some），
+  不计整机换入代价，也不与组内换出代价合并折算；
 - `psi` 的 some / full 仍是 `PsiDynamics` 教学模型，不代表真机 10s / 60s / 300s 窗口；
 - 所有默认值（水位、zram 上限、压缩比、PSI 增益）都是教学取值，不是真机标定。
 """
@@ -84,17 +91,42 @@ class GlobalLinkConfig:
       组最多被回收 `usage − low_kb`）；False 时忽略各组 low_kb（视作 0），供体仍按 `(−excess, 组顺序)` 排；
       必须传 bool；
     - `psi`：整机 PSI（`/proc/pressure/memory`，`psi_dynamics.PsiDynamicsConfig`），由整机回收动作驱动
-      （`observe(action)`），与各组 `memory.pressure` 的 `PsiDynamics` 相互独立。
+      （`observe(action)`），与各组 `memory.pressure` 的 `PsiDynamics` 相互独立；
+    - `compress_ms_per_mb`：整机换出代价系数（默认 0.0 = 不计代价）——全局回收每换出 1 MB（1024 kB）原始匿名页
+      折算成多少毫秒 zram 压缩 CPU 耗时，累计到 `GlobalLinkStep.compress_ms` 与 `summary()["global_compress_ms"]`；
+    - `swap_cost_some_per_mb`：整机换出代价系数（默认 0.0 = 不计代价）——全局回收每换出 1 MB 原始匿名页额外把
+      整机 some avg10 推高多少个百分点（`observe(action)` 之后经 `add_some` 叠加并封顶），累计到
+      `summary()["global_swap_cost_some"]`。两个系数都要求 `>= 0` 且不是 NaN（`不能为负`）。
     """
 
     min_kb: int = 0
     low_kb: int = 0
     protect_low: bool = True
     psi: PsiDynamicsConfig = field(default_factory=PsiDynamicsConfig)
+    compress_ms_per_mb: float = 0.0
+    swap_cost_some_per_mb: float = 0.0
 
     def __post_init__(self) -> None:
         # 与 MemcgGroupConfig / MemcgConfig 同口径：非法配置在构造时就报错（validate_global_link_config 也可单独调用）
         validate_global_link_config(self)
+
+    def compress_ms(self, swapped_kb: int) -> float:
+        """整机换出 `swapped_kb` kB 原始匿名页的 zram 压缩 CPU 耗时（ms）：`round(kb × 系数 / 1024, 3)`。
+
+        `swapped_kb <= 0` 或系数为 0 时返回 0.0。
+        """
+        if swapped_kb <= 0 or self.compress_ms_per_mb <= 0.0:
+            return 0.0
+        return round(swapped_kb * self.compress_ms_per_mb / 1024.0, 3)
+
+    def swap_cost_some(self, swapped_kb: int) -> float:
+        """整机换出 `swapped_kb` kB 原始匿名页叠加到整机 some avg10 的增量（百分点）：`round(kb × 系数 / 1024, 3)`。
+
+        `swapped_kb <= 0` 或系数为 0 时返回 0.0。
+        """
+        if swapped_kb <= 0 or self.swap_cost_some_per_mb <= 0.0:
+            return 0.0
+        return round(swapped_kb * self.swap_cost_some_per_mb / 1024.0, 3)
 
 
 def validate_global_link_config(config: GlobalLinkConfig) -> None:
@@ -106,6 +138,11 @@ def validate_global_link_config(config: GlobalLinkConfig) -> None:
         raise ValueError("low_kb 不能小于 min_kb")
     if not isinstance(config.protect_low, bool):
         raise ValueError("protect_low 必须是 bool")
+    # 用 `not (x >= 0.0)` 同时拦住负数与 NaN（与 PsiBackpressureConfig 同口径）
+    if not (config.compress_ms_per_mb >= 0.0):
+        raise ValueError("compress_ms_per_mb 不能为负")
+    if not (config.swap_cost_some_per_mb >= 0.0):
+        raise ValueError("swap_cost_some_per_mb 不能为负")
 
 
 @dataclass(frozen=True)
@@ -121,7 +158,10 @@ class GlobalLinkStep:
     - `protected_groups`：本步因 `usage <= memory.low` 被整机回收跳过的组（按组配置顺序；`protect_low=False`
       或 `action == ok` 时为空）；
     - `under_min_kb`：整机回收后仍低于整机 min 水位的缺口 kB（0 = 已补到 min 以上）；
-    - `sys_psi_some_avg10 / sys_psi_full_avg10`：本步结束的整机 PSI（`/proc/pressure/memory` 口径）。
+    - `sys_psi_some_avg10 / sys_psi_full_avg10`：本步结束的整机 PSI（`/proc/pressure/memory` 口径，含
+      `observe(action)` 与本步换出代价 `add_some`）；
+    - `compress_ms`：本步**整机回收**换出的 zram 压缩 CPU 耗时（ms，系数 0.0 时恒 0.0）；
+    - `swap_cost_some`：本步**整机回收**换出叠加到整机 some avg10 的增量（百分点，系数 0.0 时恒 0.0）。
     """
 
     ts_ms: int
@@ -136,6 +176,8 @@ class GlobalLinkStep:
     under_min_kb: int = 0
     sys_psi_some_avg10: float = 0.0
     sys_psi_full_avg10: float = 0.0
+    compress_ms: float = 0.0
+    swap_cost_some: float = 0.0
 
 
 class MemcgGlobalLink:
@@ -160,6 +202,8 @@ class MemcgGlobalLink:
         self.sys_psi = PsiDynamics(self.link.psi)
         self._global_reclaimed_file_kb = 0
         self._global_swapped_kb = 0
+        self._global_compress_ms = 0.0
+        self._global_swap_cost_some = 0.0
         self._global_ok_steps = 0
         self._global_kswapd_steps = 0
         self._global_direct_steps = 0
@@ -255,9 +299,18 @@ class MemcgGlobalLink:
                 self.link.low_kb
             )
         some, full = self.sys_psi.observe(action)
+        compress_ms = self.link.compress_ms(swapped)
+        swap_cost_some = self.link.swap_cost_some(swapped)
+        if swap_cost_some > 0.0:
+            # 整机换出代价：observe 之后叠加到整机 some（不改 full 与连续 direct 计数，系数 0.0 时不调用）
+            some = self.sys_psi.add_some(swap_cost_some)
         under_min = max(0, self.link.min_kb - self.sim.free_kb)
         self._global_reclaimed_file_kb += reclaimed_file
         self._global_swapped_kb += swapped
+        self._global_compress_ms = round(self._global_compress_ms + compress_ms, 3)
+        self._global_swap_cost_some = round(
+            self._global_swap_cost_some + swap_cost_some, 3
+        )
         if action == OK:
             self._global_ok_steps += 1
         elif action == KSWAPD:
@@ -281,6 +334,8 @@ class MemcgGlobalLink:
             under_min_kb=under_min,
             sys_psi_some_avg10=some,
             sys_psi_full_avg10=full,
+            compress_ms=compress_ms,
+            swap_cost_some=swap_cost_some,
         )
         self.history.append(result)
         return result
@@ -295,7 +350,8 @@ class MemcgGlobalLink:
         """`MemcgSimulator.summary()` + 整机联动累计：`global_reclaimed_file_kb / global_swapped_kb /
         global_ok_steps / global_kswapd_steps / global_direct_steps / global_donor_steps（每组被整机回收动过的步数）/
         under_min_steps / global_min_kb / global_low_kb / protect_low / sys_psi_some_avg10 / sys_psi_full_avg10 /
-        sys_psi_peak_some_avg10 / sys_psi_peak_full_avg10`。"""
+        sys_psi_peak_some_avg10 / sys_psi_peak_full_avg10 / global_compress_ms / global_swap_cost_some /
+        global_compress_ms_per_mb / global_swap_cost_some_per_mb`。"""
         out = self.sim.summary()
         out.update(
             {
@@ -313,6 +369,10 @@ class MemcgGlobalLink:
                 "sys_psi_full_avg10": self.sys_psi.full_avg10,
                 "sys_psi_peak_some_avg10": self.sys_psi.peak_some_avg10,
                 "sys_psi_peak_full_avg10": self.sys_psi.peak_full_avg10,
+                "global_compress_ms": self._global_compress_ms,
+                "global_swap_cost_some": self._global_swap_cost_some,
+                "global_compress_ms_per_mb": self.link.compress_ms_per_mb,
+                "global_swap_cost_some_per_mb": self.link.swap_cost_some_per_mb,
             }
         )
         return out
