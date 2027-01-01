@@ -18,7 +18,7 @@
   步 1 `oom_group_kill=True` 且 `oom_killed.freed_kb=1 200 / group_killed_pids=(402,)`、
   `psi_peak_some_avg10=15.0 / psi_some_avg10=1.5`、`free_kb=4 000`，台账守恒 `== 4 800`
 - memcg_swap_in_cycle：200 轮 × 走查 V（组内换入：预算 400/步、3 个 cached 成员在 zram + 1 个 active，4 步），
-  断言每轮步级 `swap_in_kb=[400, 400, 300, 0]`、`swap_in_ms=5.5 / swap_in_cost_some=2.75`、
+  断言每轮步级 `swap_in_kb=[400, 400, 300, 0]`（合计 1 100）、`swap_in_ms=5.5 / swap_in_cost_some=2.75`、
   `psi_some_avg10=0.75 / psi_peak_some_avg10=1.5`、`free_kb=3 450 / zram_peak_kb=550`，台账守恒 `== 5 350`
 - memcg_swap_in_thrash_cycle：200 轮 × 走查 U（组内换入 100 → 又超 high → 又被换出，3 步），
   断言每轮 `high_events=3 / swapped_kb=300 / swap_in_kb=200`、`psi_some_avg10=45.0 / psi_full_avg10=24.0`、
@@ -384,7 +384,7 @@ def bench_memcg_swap_in_cycle() -> None:
         assert app["usage_kb"] == 1_900 and app["peak_usage_kb"] == 1_900
         assert app["high_events"] == 0 and app["max_events"] == 0 and app["oom_kills"] == 0
         assert app["swapped_kb"] == 0
-        assert app["swap_in_kb"] == 1_000
+        assert app["swap_in_kb"] == 1_100
         assert app["swap_in_ms"] == 5.5 and app["swap_in_cost_some"] == 2.75
         assert app["psi_some_avg10"] == 0.75 and app["psi_peak_some_avg10"] == 1.5
         assert app["psi_full_avg10"] == 0.0 and app["psi_peak_full_avg10"] == 0.0
@@ -396,13 +396,13 @@ def bench_memcg_swap_in_cycle() -> None:
         total_some += app["swap_in_cost_some"]
     elapsed = (time.perf_counter() - start) * 1000.0
 
-    assert total_swap_in == 1_000 * iterations
+    assert total_swap_in == 1_100 * iterations
     assert total_ms == 5.5 * iterations
     assert abs(total_some - 2.75 * iterations) < 1e-9
     detail = (
         f"{iterations} iterations × walkthrough V ({len(steps)} steps, 4 members), "
         f"avg {elapsed / iterations * 1000.0:.1f} us/round; "
-        f"swap_in_kb=1000 swap_in_ms=5.5 swap_in_cost_some=2.75 "
+        f"swap_in_kb=1100 swap_in_ms=5.5 swap_in_cost_some=2.75 "
         f"psi=0.75 peak=1.5 free=3450 zram_peak=550"
     )
     check_budget("memcg_swap_in_cycle", elapsed, MEMCG_SWAP_IN_BUDGET_MS, detail)

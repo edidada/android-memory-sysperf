@@ -272,7 +272,7 @@ def test_walkthrough_v_swap_in_budget_order_and_cost():
                 "swapped_kb": 0,
                 "compress_ms": 0.0,
                 "swap_cost_some": 0.0,
-                "swap_in_kb": 1_000,
+                "swap_in_kb": 1_100,
                 "swap_in_ms": 5.5,
                 "swap_in_cost_some": 2.75,
                 "psi_some_avg10": 0.75,
@@ -506,8 +506,8 @@ def test_whatif_swap_in_cost_axes():
         free_kb=4_000,
     )
     assert len(result) == 4
-    assert result.values("group.app.swap_in_kb") == [1_000, 1_000, 1_000, 1_000]
-    assert result.values("swap_in_kb_total") == [1_000, 1_000, 1_000, 1_000]
+    assert result.values("group.app.swap_in_kb") == [1_100, 1_100, 1_100, 1_100]
+    assert result.values("swap_in_kb_total") == [1_100, 1_100, 1_100, 1_100]
     # 解压耗时轴只动 swap_in_ms_total；some 代价轴只动 swap_in_cost_some_total / PSI
     assert result.values("swap_in_ms_total") == [0.0, 0.0, 5.5, 5.5]
     assert result.values("swap_in_cost_some_total") == [0.0, 2.75, 0.0, 2.75]
