@@ -5,6 +5,7 @@
 - psi.py            解析 /proc/pressure/memory（PSI 内存压力）
 - lmkd.py           LMKD 压力等级判定 + victim 选择（教学模型）
 - cgroup.py         解析 /proc/<pid>/cgroup 与 memory.events
+- memcg.py          cgroup v2 per-group 内存控制教学模型：memory.high 节流（组内回收文件页 → 换出到共享 zram，回收后仍超 high 记节流）、memory.max 组内 OOM kill（adj >= kill_adj 按 select_victim 选，一次 charge 最多杀一个）、每组一份 PsiDynamics（触发回收记 direct、kill 后 relieve、未触发记 ok）、memory.events 计数与 memory.pressure / memory.events 文本渲染（可与 cgroup.parse_memory_events / psi.parse_psi 对账，见 knowledge/04 4.2）
 - zram.py           解析 zram mm_stat 并估算压缩收益
 - freezer_model.py  缓存进程 -> 冻结 的状态机模型
 - keepalive_policy.py 前台服务/绑定/运行中作业保活下的冻结资格 + JobScheduler 配额与冻结唤醒约束模型

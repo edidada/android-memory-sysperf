@@ -1211,6 +1211,8 @@ direct_reclaim_steps=1`（第 1 步 direct 换出 500、zram 250；第 2/3 步�
    `scope="backpressure"` 等价旧口径）建模，但仍是线性系数；**zram 换入**已由第 7.13 节（`SimConfig.swap_in` +
    `swapin.py`：账本回退、解压耗时 `swap_in_ms`、pswpin 页数、some 反馈成环）建模，并在第 7.14 节接入 what-if 轴
    （`swap_in.*` 4 字段）与代价-收益行（`CostBenefitRow.swap_in_*` 5 字段），zram 写回仍不计；
+   per-cgroup（每个 App 的 `memory.high` / `memory.max` / `memory.pressure`）已由独立模块 `memcg.py` 建模
+   （knowledge/04 第 4.2 节：组内回收 + 组内 OOM + 按组 PSI，走查 M / N），但尚未与整机 `reclaim_sim` 联动；
    文件页被回收后的**工作集回读**（`workingset_refault`）已由第 7.6 节（`SimConfig.refault` + `refault.py`）建模，
    并在第 7.7 节通过 `lmkd_thrashing_source="refault"` 回接成 `LmkdStrategy` 的 thrashing 门槛（默认仍是 `pgscan` 口径）；
 4. **文件页回收不挑进程**：内核回收 page cache 是全局 LRU，不按进程 adj 排序，
@@ -1227,14 +1229,14 @@ direct_reclaim_steps=1`（第 1 步 direct 换出 500、zram 250；第 2/3 步�
    仿真运行时输入里建模；`workingset_refault` 已在 `refault.py`（knowledge/02 4.6 节）与第 7.6 节的
    `SimConfig.refault` 里按 lmkd 窗口口径建模（`pgscan/pgsteal` 口径仍保留在 `LmkdStrategy` 内，默认 `thrashing_source="pgscan"`；第 7.7 节可切到 `"refault"` 作为策略门槛）。
 7. **PSI 反压回收也是简化**：模型只在 some/full 达固定阈值时按"low + 固定 margin"提前回收 cached/frozen 页，
-   不算压缩 CPU 耗时与 per-cgroup PSI（`memory.pressure`）和 memcg 级回收；内核的 `watermark_boost` 是
+   不算压缩 CPU 耗时与 per-cgroup PSI（`memory.pressure`）和 memcg 级回收（per-cgroup PSI 与 memcg 级回收已在独立模块 `memcg.py` 里建模，见 knowledge/04 第 4.2 节，但还没接进 `reclaim_sim` 的整机回放）；内核的 `watermark_boost` 是
    动态抬升水位，模型用固定 `target_margin_kb` 近似；反压多换出的缓存进程匿名页与被回读的文件页
    （第 7.6 节）之间的交叉影响也尚未做联合 what-if。多参数联合 what-if 已由第 7.8 节的 `lmkd_whatif.run_grid`
    覆盖（`lmkd.*` / `ro.lmk.*` × `backpressure.*` 的笛卡尔积 + `marginal` / `pivot`），但仍只是教学模型上的方向性结论；
    反压换出的压缩 CPU 耗时与 some 抬升已由第 7.9 节的可选代价系数（`compress_ms_per_mb` / `swap_cost_some_per_mb`，
    默认 0.0）建模，且第 7.10 节通过 `SimConfig.swap_cost`（`SwapCostConfig`，`scope="all"` / `"backpressure"`）把代价推广到全部换出，
    并给出 `some_threshold × swap_cost_some_per_mb` 的代价-收益联合扫描预设（`cost_benefit.run_cost_benefit_scan` + 帕累托前沿），
-   但代价仍只是线性近似、per-cgroup PSI 仍未建模，`swap_cost.scope` 也只改计费不改回收节奏；
+   但代价仍只是线性近似、`swap_cost.scope` 也只改计费不改回收节奏；
    `SimConfig` 自身的标量数值字段（`compress_ratio` / `zram_limit_kb` / `low_watermark_kb` 等 11 个）已由第 7.11 节的 `sim.*` 轴纳入联合扫描（`pivot3` 三轴交叉表 + `score` 多指标 min–max 加权评分）；第 7.12 节进一步把 `backpressure.target_margin_kb` / `sim.zram_limit_kb` / `sim.compress_ratio` 三个轴接进代价-收益预设网格（5 轴），`CostBenefitRow` 补 `zram_peak_kb / zram_used_kb` 并新增 `CostBenefitReport.score`；第 7.13 节补上 zram **换入**（`SimConfig.swap_in` / `swapin.py`：换入 200 又把同批页换出 200、解压耗时与 some 反馈把压力推满触发 `psi_critical`），换出-换入反馈成环的数值已可回放，但换入缺页率仍是固定预算（`fault_kb_per_step`）而非按访问概率生成；第 7.14 节把 `swap_in.*` 4 个字段接成 what-if 第六种轴（走查 K：8 点网格 `fault × decompress × cost_some`，fault=0 四点退回旧基线 15.0、fault=200 四点 `swapped_kb=900 / swap_in_kb=400 / swap_in_ms=2.0`、`decompress` 只进耗时不入 some）并为 `CostBenefitRow` 补 `swap_in_kb / swap_in_pages / swap_in_ms / swap_in_cost_some / swap_in_steps`（`COST_METRICS` 追加 `swap_in_ms / swap_in_cost_some`；走查 L：换入 200 把第 2 步从 kswapd 打成 direct，`peak_some` 25.93 → 33.418、`swapped_kb` 1 200 → 1 400、`swap_in_ms=1.0`）。
 
 ## 9. 面试问答

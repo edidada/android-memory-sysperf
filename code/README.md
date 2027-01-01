@@ -9,6 +9,7 @@
 | `python/sysperf/psi.py` | Python | 解析 `/proc/pressure/memory`（PSI some/full） | `knowledge/02-lmkd-psi.md` |
 | `python/sysperf/lmkd.py` | Python | LMKD 压力等级判定 + victim 选择（教学模型） | `knowledge/02-lmkd-psi.md` |
 | `python/sysperf/cgroup.py` | Python | 解析 `/proc/<pid>/cgroup` 与 `memory.events` | `knowledge/04-cgroup-v1-v2.md` |
+| `python/sysperf/memcg.py` | Python | cgroup v2 per-group 内存控制教学模型：`MemcgGroupConfig`（`memory.high` / `memory.max`）、`MemcgMember`（组内进程账本）、`MemcgConfig`（共享 `zram_limit_kb` / `compress_ratio` / per-cgroup `PsiDynamicsConfig` / `kill_adj` / `kill_heaviest`）、`MemcgCharge`、`MemcgSimulator`（`step / run`：只对本步收到非零 charge 的组做限额检查；`memory.high` 触发组内回收——cached/frozen 文件页优先、再匿名页换出到共享 zram，回收后仍超 high 记节流；`memory.max` 回收后仍超顶 → 组内 OOM，按 `kill_adj` + `lmkd.select_victim` 选 victim 杀一个，无可杀候选只记 `oom`；每组每步一次 PSI：触发回收记 direct、kill 后 `relieve()`、未触发记 ok）；输出 `events()` / `memory_events_text()`（↔ `cgroup.parse_memory_events`）、`group_psi()` / `memory_pressure_text()`（↔ `psi.parse_psi`）、`summary()`（每组 usage / peak_usage / high·max·oom·oom_kill 事件 / throttled_steps / reclaimed_file_kb / swapped_kb / PSI 峰值 / killed_pids，宿主 free / zram；走查 M/N 见 knowledge/04 4.2） | `knowledge/04-cgroup-v1-v2.md`（4.2） |
 | `python/sysperf/zram.py` | Python | 解析 zram `mm_stat`，估算压缩比与节省内存（前 6 项 bytes、后 3 项 pages） | `knowledge/03-kernel-mm-zram-swap.md` |
 | `python/sysperf/freezer_model.py` | Python | 缓存进程 → 冻结 的状态机 | `knowledge/05-freezer-cached-keepalive.md` |
 | `python/sysperf/keepalive_policy.py` | Python | 前台服务/绑定/运行中作业保活下的冻结资格（解冻计数、保活解除后缓冲）、JobScheduler 配额窗口与冻结进程唤醒约束（Doze/配额延后不解冻） | `knowledge/05-freezer-cached-keepalive.md`、`knowledge/07-android-14-16-memory-changes.md` |
@@ -34,7 +35,7 @@
 ## CI 怎么跑
 
 - Python：`cd code/python && python -m pytest -q tests`
-- Python 微基准（性能预算断言）：`cd code/python && python benchmarks/bench_watermark.py && python benchmarks/bench_parsers.py && python benchmarks/bench_policy.py && python benchmarks/bench_config.py && python benchmarks/bench_ftrace.py && python benchmarks/bench_keepalive.py && python benchmarks/bench_sim.py && python benchmarks/bench_psi.py && python benchmarks/bench_lmkd_policy.py && python benchmarks/bench_lmkd_props.py && python benchmarks/bench_state.py && python benchmarks/bench_whatif.py && python benchmarks/bench_cost_benefit.py`（输出 `BENCH ...` 行，超预算即失败）
+- Python 微基准（性能预算断言）：`cd code/python && python benchmarks/bench_watermark.py && python benchmarks/bench_parsers.py && python benchmarks/bench_policy.py && python benchmarks/bench_config.py && python benchmarks/bench_ftrace.py && python benchmarks/bench_keepalive.py && python benchmarks/bench_sim.py && python benchmarks/bench_psi.py && python benchmarks/bench_lmkd_policy.py && python benchmarks/bench_lmkd_props.py && python benchmarks/bench_state.py && python benchmarks/bench_whatif.py && python benchmarks/bench_cost_benefit.py && python benchmarks/bench_memcg.py`（输出 `BENCH ...` 行，超预算即失败）
 - C：`gcc -std=c11 -Wall -Wextra -Werror` 编译 `test_psi_parse.c` 与 `psi_monitor.c` 并运行
 - Java：`javac` 编译 `OomAdjSimulator.java`，`java OomAdjSimulator` 运行自测
 - 采集脚本：`bash -n scripts/mem_snapshot.sh` + `python -m py_compile scripts/*.py` + 用 fixture 跑 `scripts/meminfo_diff.py`、`scripts/parse_lmkd.py`；`scripts/mem_snapshot.sh` 额外采集 `zram mm_stat`、`/proc/vmstat`、`/proc/cgroups`、`cached_apps_freezer`、`logcat -s lmkd`，支撑 lab01~lab04 数据闭环

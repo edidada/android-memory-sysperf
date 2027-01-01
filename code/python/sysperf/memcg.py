@@ -1,0 +1,540 @@
+"""cgroup v2 内存控制（memcg）的教学模型：`memory.high` 节流、`memory.max` 组内 OOM 与按组 PSI。
+
+对应知识点：`knowledge/04-cgroup-v1-v2.md` 第 4.2 节；`knowledge/12-end-to-end-reclaim-simulation.md` 第 8 节（差距项）。
+
+`reclaim_sim.py` 建模的是**整机**视角（一个全局 `free_kb` + 所有进程 + zram + LMKD）；
+真机上还有另一层——**每个 cgroup 自己的内存限额**（Android 上每个 App 通常落在独立的
+`uid_xxx` / `pid_xxx` 内存组里，见 knowledge/04）：
+
+- `memory.high`（软上限）：组的 `memory.current` 超过 high 时，内核在**该组内**回收（先回收该组的
+  文件页，再把匿名页换出到 zram），回收带来的 stall 记到**该组自己的 `memory.pressure`**
+  （per-cgroup PSI）；回收后仍超过 high 的部分被节流（throttle，分配内存的任务被放慢）；
+- `memory.max`（硬上限）：组内回收后仍超过 max，就在**该组内**触发 OOM killer
+  （`memory.events` 的 `oom` / `oom_kill`），只杀本组进程、不影响其他组；
+- `memory.events`：每组一份计数（`low / high / max / oom / oom_kill / oom_group_kill`），真机上
+  `cat .../memory.events` 就能读。本模型输出同名字典，并提供两种文本渲染：
+  `memory_events_text()` ↔ `cgroup.parse_memory_events`、`memory_pressure_text()` ↔ `psi.parse_psi`，
+  便于把仿真结果与真机采集文本按同一套解析器对账。
+
+本模块**不复刻内核**的 memcg 回收实现，只保留调优 / 面试最关心的性质，并显式写清教学简化：
+
+1. 只有**本步收到非零 charge 的组**才做限额检查（内核也是在 charge 路径上触发 high / max 回收）；
+   本步没有 charge 的组只让 per-cgroup PSI 按 ok 步衰减；
+2. 组内回收的候选与整机回收同口径：只回收 cached / frozen 成员的页，按 `oom_score_adj` 降序、pid 升序；
+   先文件页（直接释放），不够再把匿名页换出到**全机共享**的 zram（上限 `zram_limit_kb`、压缩比
+   `compress_ratio`，净释放 `x − int(x / ratio)`，压缩块占 `int(x / ratio)`）；
+3. 每次 charge 触发**最多一次**组内 OOM kill（与 reclaim_sim 一步最多杀一个同口径）：候选为组内存活且
+   `oom_score_adj >= kill_adj` 的成员，按 `lmkd.select_victim` 规则选（`oom_score_adj` 最大，同分
+   `kill_heaviest=True` 取 rss 最大、再取 pid 最大）；被杀释放 `anon_kb + file_kb + zram_kb`；
+4. `memory.events` 计数口径（**本模型按"步"计数**，不是内核内部事件次数）：
+   - `high`：本步该组入口 usage 超过 `high_kb` 的次数（触发 memory.high 组内回收）；
+   - `max`：本步该组 max 检查时 usage 超过 `max_kb` 的次数；
+   - `oom`：本步 max 回收后 usage 仍超过 `max_kb` 的次数（OOM 条件成立，无论是否真的杀到进程）；
+   - `oom_kill`：本步确实杀掉一个组内进程的次数；
+   - `low` / `oom_group_kill`：本模型不产生（恒 0）；
+5. per-cgroup PSI 直接复用 `psi_dynamics.PsiDynamics`（每组一个实例）：本步触发过 high 或 max 回收 →
+   记一次 direct reclaim（some +`some_gain_direct`，连续 `full_after_consecutive_direct` 步起 full
+   开始累加）；本步发生了组内 OOM kill → 在 direct 之后再 `relieve()` 折扣；本步未触发任何限额 →
+   记一次 ok 步（指数衰减）。每组每步恰好 observe 一次；
+6. 宿主空闲 `free_kb` 只做台账（charge 扣减并触底钳制为 0；组内回收释放 `file + (x − int(x / ratio))`；
+   kill 释放常驻页与 zram 压缩块），**不建模整机水位 / 全局 kswapd / LMKD**——全局回收仍是
+   `reclaim_sim` 的职责；`memory.low` 的「父组 / 全局回收时对兄弟组的相对保护」也不在本模块范围内。
+   台账不变量：`free_kb + Σ存活成员(anon_kb + file_kb) + zram_used_kb` 全程守恒（charge 只是把空闲
+   搬进成员，回收 / 换出 / kill 只是搬回去）。
+
+所有默认值都是教学取值，不是真机标定。
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+
+from .freezer_model import CACHED, FROZEN, VALID_STATES
+from .lmkd import select_victim
+from .psi_dynamics import PsiDynamics, PsiDynamicsConfig
+from .watermark import DIRECT_RECLAIM, OK
+
+# 组内回收只动 cached / frozen 成员（与 reclaim_sim.RECLAIMABLE_STATES 同口径）
+RECLAIMABLE_STATES: Tuple[str, ...] = (CACHED, FROZEN)
+
+# memory.events 的键（与 cgroup.parse_memory_events 的返回键一致，顺序固定）
+MEMCG_EVENT_KEYS: Tuple[str, ...] = (
+    "low",
+    "high",
+    "max",
+    "oom",
+    "oom_kill",
+    "oom_group_kill",
+)
+
+
+@dataclass(frozen=True)
+class MemcgGroupConfig:
+    """一个 memory cgroup 的限额配置（0 表示该限额未设置）。
+
+    - name：组名（如 `uid_10123` / `top-app`）；
+    - high_kb：`memory.high` 软上限（超过 → 组内回收 + 节流，不直接杀）；
+    - max_kb：`memory.max` 硬上限（回收后仍超过 → 组内 OOM kill）。
+    """
+
+    name: str
+    high_kb: int = 0
+    max_kb: int = 0
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.name, str) or not self.name:
+            raise ValueError("组名不能为空")
+        if self.high_kb < 0:
+            raise ValueError("high_kb 不能为负")
+        if self.max_kb < 0:
+            raise ValueError("max_kb 不能为负")
+
+
+@dataclass
+class MemcgMember:
+    """组内一个进程的内存账本（轻量版 SimProcess：多一个 group 字段）。"""
+
+    name: str
+    pid: int
+    group: str
+    oom_score_adj: int
+    anon_kb: int
+    file_kb: int = 0
+    state: str = CACHED
+    killed: bool = False
+    swapped_kb: int = 0  # 当前仍在 zram 中的原始匿名页 kB
+    zram_kb: int = 0  # 当前在 zram 中占用的压缩后 kB
+
+
+@dataclass(frozen=True)
+class MemcgConfig:
+    """memcg 仿真配置（教学默认值：无 zram、压缩比 2.0、只杀 adj >= 900 的成员）。
+
+    - zram_limit_kb：全机共享 zram 上限（0 = 不可换出匿名页，组内回收只能回收文件页）；
+    - compress_ratio：压缩比（原始页 kB / 压缩后 kB，必须 > 1）；
+    - psi：per-cgroup PSI 动态模型配置（每个组各持有一份 `PsiDynamics` 实例）；
+    - kill_adj：组内 OOM 只杀 `oom_score_adj >= kill_adj` 的成员（默认 900，同 LMKD 缓存类阈值口径）；
+    - kill_heaviest：同 adj 时是否优先杀 rss 最大的（透传给 `lmkd.select_victim`）。
+    """
+
+    zram_limit_kb: int = 0
+    compress_ratio: float = 2.0
+    psi: PsiDynamicsConfig = field(default_factory=PsiDynamicsConfig)
+    kill_adj: int = 900
+    kill_heaviest: bool = True
+
+    def __post_init__(self) -> None:
+        if self.zram_limit_kb < 0:
+            raise ValueError("zram_limit_kb 不能为负")
+        # 用 `not (x > 1.0)` 同时拦住 <= 1 与 NaN
+        if not (self.compress_ratio > 1.0):
+            raise ValueError("compress_ratio 必须 > 1")
+        if not (0 <= self.kill_adj <= 1000):
+            raise ValueError("kill_adj 必须在 [0, 1000] 之间")
+
+
+@dataclass(frozen=True)
+class MemcgCharge:
+    """一次内存分配（charge）：把 `anon_kb + file_kb` 记到 `pid` 所在组。
+
+    - `anon_kb` / `file_kb` 不能为负；
+    - 两者都为 0 的 charge 视为空操作（不算"本步收到 charge"，不触发限额检查）。
+    """
+
+    pid: int
+    anon_kb: int = 0
+    file_kb: int = 0
+
+    def __post_init__(self) -> None:
+        if self.anon_kb < 0:
+            raise ValueError("charge.anon_kb 不能为负")
+        if self.file_kb < 0:
+            raise ValueError("charge.file_kb 不能为负")
+
+
+@dataclass(frozen=True)
+class MemcgOomKill:
+    """一次组内 OOM kill 的记录。"""
+
+    ts_ms: int
+    group: str
+    pid: int
+    name: str
+    oom_score_adj: int
+    freed_kb: int  # 释放的常驻 anon + file + zram 压缩块（同 reclaim_sim._kill 口径）
+
+
+@dataclass(frozen=True)
+class MemcgGroupStep:
+    """某一步结束时单个组的快照。"""
+
+    group: str
+    usage_kb: int  # 本步结束时组 usage（Σ存活成员 anon_kb + file_kb）
+    high_hit: bool  # 本步入口 usage > high_kb，触发 memory.high 组内回收
+    high_throttled: bool  # high 回收后 usage 仍 > high_kb（被节流）
+    max_hit: bool  # max 检查时 usage > max_kb（触发 memory.max 组内回收）
+    reclaimed_file_kb: int  # 本步该组回收的文件页 kB（high + max 两段合计）
+    swapped_kb: int  # 本步该组换出的原始匿名页 kB（high + max 两段合计）
+    oom_killed: Optional[MemcgOomKill]
+    psi_some_avg10: float  # 本步结束该组 memory.pressure some avg10
+    psi_full_avg10: float  # 本步结束该组 memory.pressure full avg10
+
+
+@dataclass(frozen=True)
+class MemcgStepResult:
+    """一次 `step()` 的结果：各组快照 + 宿主空闲 / zram 台账。"""
+
+    ts_ms: int
+    groups: Tuple[MemcgGroupStep, ...]
+    free_kb: int
+    zram_used_kb: int
+
+
+class MemcgSimulator:
+    """per-cgroup 内存控制仿真器：按步 charge → 各组 memory.high / memory.max 限额检查。"""
+
+    def __init__(
+        self,
+        groups: Sequence[MemcgGroupConfig],
+        members: Iterable[MemcgMember],
+        *,
+        config: Optional[MemcgConfig] = None,
+        free_kb: int = 0,
+    ) -> None:
+        self.config = config or MemcgConfig()
+        if not groups:
+            raise ValueError("groups 不能为空")
+        if free_kb < 0:
+            raise ValueError("free_kb 不能为负")
+        self._groups: Dict[str, MemcgGroupConfig] = {}
+        for g in groups:
+            if g.name in self._groups:
+                raise ValueError(f"重复的组名: {g.name!r}")
+            self._groups[g.name] = g
+        self.members: List[MemcgMember] = []
+        seen_pids: set[int] = set()
+        for m in members:
+            if m.group not in self._groups:
+                raise ValueError(
+                    f"成员 {m.name!r} 的组 {m.group!r} 未在 groups 中定义"
+                )
+            if m.pid in seen_pids:
+                raise ValueError(f"重复的 pid: {m.pid}")
+            if m.anon_kb < 0 or m.file_kb < 0 or m.swapped_kb < 0 or m.zram_kb < 0:
+                raise ValueError(f"成员 {m.pid} 的内存账本不能为负")
+            if m.state not in VALID_STATES:
+                raise ValueError(f"未知的进程状态: {m.state!r}")
+            seen_pids.add(m.pid)
+            self.members.append(m)
+        self.free_kb = free_kb
+        self.zram_used_kb = sum(m.zram_kb for m in self.members if not m.killed)
+        self.zram_peak_kb = self.zram_used_kb
+        self._psi: Dict[str, PsiDynamics] = {
+            name: PsiDynamics(self.config.psi) for name in self._groups
+        }
+        self._events: Dict[str, Dict[str, int]] = {
+            name: {key: 0 for key in MEMCG_EVENT_KEYS} for name in self._groups
+        }
+        self._reclaimed_file_kb: Dict[str, int] = {name: 0 for name in self._groups}
+        self._swapped_kb: Dict[str, int] = {name: 0 for name in self._groups}
+        self._throttled_steps: Dict[str, int] = {name: 0 for name in self._groups}
+        self._peak_usage_kb: Dict[str, int] = {
+            name: self.usage_kb(name) for name in self._groups
+        }
+        self._killed_pids: Dict[str, List[int]] = {name: [] for name in self._groups}
+        self.history: List[MemcgStepResult] = []
+
+    # ---------- 查询 ----------
+    def _require_group(self, group: str) -> MemcgGroupConfig:
+        if group not in self._groups:
+            raise KeyError(f"未知的组: {group!r}")
+        return self._groups[group]
+
+    def usage_kb(self, group: str) -> int:
+        """组当前 usage（memory.current 口径）：Σ 存活成员 anon_kb + file_kb（不含已换出页）。"""
+        self._require_group(group)
+        return sum(
+            m.anon_kb + m.file_kb
+            for m in self.members
+            if not m.killed and m.group == group
+        )
+
+    def events(self, group: str) -> Dict[str, int]:
+        """该组 memory.events 计数（全键，按 MEMCG_EVENT_KEYS 顺序）。"""
+        self._require_group(group)
+        return dict(self._events[group])
+
+    def memory_events_text(self, group: str) -> str:
+        """把 `events()` 渲染成 `memory.events` 文本（`cgroup.parse_memory_events` 可解析）。"""
+        ev = self.events(group)
+        return "".join(f"{key} {ev[key]}\n" for key in MEMCG_EVENT_KEYS)
+
+    def group_psi(self, group: str) -> Tuple[float, float]:
+        """该组当前的 `(some avg10, full avg10)`（per-cgroup memory.pressure 口径）。"""
+        self._require_group(group)
+        psi = self._psi[group]
+        return psi.some_avg10, psi.full_avg10
+
+    def memory_pressure_text(self, group: str) -> str:
+        """把该组 PSI 渲染成 `memory.pressure` 文本（`psi.parse_psi` 可解析）。"""
+        some, full = self.group_psi(group)
+        return (
+            f"some avg10={some:.2f} avg60=0.00 avg300=0.00 total=0\n"
+            f"full avg10={full:.2f} avg60=0.00 avg300=0.00 total=0\n"
+        )
+
+    # ---------- 组内回收 / OOM ----------
+    def _members_of(self, group: str) -> List[MemcgMember]:
+        return [m for m in self.members if m.group == group and not m.killed]
+
+    def _reclaim(self, group: str, need_kb: int) -> Tuple[int, int]:
+        """在组内回收最多 need_kb kB（文件页优先，再匿名页换出到共享 zram）。
+
+        返回 `(回收的文件页 kB, 换出的原始匿名页 kB)`；回收 / 换出直接从组内成员的账本扣减。
+        """
+        if need_kb <= 0:
+            return 0, 0
+        ratio = self.config.compress_ratio
+        need = need_kb
+        reclaimed_file = 0
+        file_donors = [
+            m
+            for m in self._members_of(group)
+            if m.state in RECLAIMABLE_STATES and m.file_kb > 0
+        ]
+        file_donors.sort(key=lambda m: (-m.oom_score_adj, m.pid))
+        for m in file_donors:
+            if need <= 0:
+                break
+            take = min(m.file_kb, need)
+            m.file_kb -= take
+            self.free_kb += take
+            reclaimed_file += take
+            need -= take
+        swapped = 0
+        if need > 0:
+            anon_donors = [
+                m
+                for m in self._members_of(group)
+                if m.state in RECLAIMABLE_STATES and m.anon_kb > 0
+            ]
+            anon_donors.sort(key=lambda m: (-m.oom_score_adj, m.pid))
+            for m in anon_donors:
+                if need <= 0:
+                    break
+                zram_free = self.config.zram_limit_kb - self.zram_used_kb
+                if zram_free <= 0:
+                    break
+                orig_capacity = int(zram_free * ratio)
+                x = min(m.anon_kb, need, orig_capacity)
+                if x <= 0:
+                    break
+                cost = int(x / ratio)
+                if cost > zram_free:  # 防御性钳制：按 orig_capacity 推算不会触发
+                    cost = zram_free
+                m.anon_kb -= x
+                m.swapped_kb += x
+                m.zram_kb += cost
+                self.zram_used_kb += cost
+                if self.zram_used_kb > self.zram_peak_kb:
+                    self.zram_peak_kb = self.zram_used_kb
+                self.free_kb += x - cost
+                swapped += x
+                need -= x
+        return reclaimed_file, swapped
+
+    def _pick_victim(self, group: str) -> Optional[MemcgMember]:
+        """组内 OOM victim：本组存活且 `oom_score_adj >= kill_adj` 的成员按 select_victim 规则选。"""
+        table = {
+            m.pid: m
+            for m in self._members_of(group)
+            if m.oom_score_adj >= self.config.kill_adj
+        }
+        if not table:
+            return None
+        candidates = [
+            {
+                "pid": m.pid,
+                "name": m.name,
+                "oom_score_adj": m.oom_score_adj,
+                "rss_kb": m.anon_kb + m.file_kb,
+            }
+            for m in table.values()
+        ]
+        chosen = select_victim(candidates, kill_heaviest=self.config.kill_heaviest)
+        if chosen is None:
+            return None
+        return table[chosen["pid"]]
+
+    def _kill(self, victim: MemcgMember) -> int:
+        """组内 OOM 杀掉 victim：释放常驻 anon + file + 它占用的 zram 压缩块，返回释放量。"""
+        freed = victim.anon_kb + victim.file_kb + victim.zram_kb
+        self.free_kb += freed
+        self.zram_used_kb -= victim.zram_kb
+        victim.anon_kb = 0
+        victim.file_kb = 0
+        victim.zram_kb = 0
+        victim.swapped_kb = 0
+        victim.killed = True
+        return freed
+
+    # ---------- 主流程 ----------
+    def _enforce(self, group: str, ts_ms: int) -> MemcgGroupStep:
+        """对本步收到 charge 的组做 memory.high / memory.max 限额检查并推进该组 PSI。"""
+        cfg = self._groups[group]
+        usage = self.usage_kb(group)
+        if usage > self._peak_usage_kb[group]:
+            self._peak_usage_kb[group] = usage
+        reclaimed_file = 0
+        swapped = 0
+        high_hit = False
+        high_throttled = False
+        max_hit = False
+        killed: Optional[MemcgOomKill] = None
+        ev = self._events[group]
+        # 1) memory.high：软上限 → 组内回收 + 节流
+        if cfg.high_kb > 0 and usage > cfg.high_kb:
+            high_hit = True
+            ev["high"] += 1
+            f, s = self._reclaim(group, usage - cfg.high_kb)
+            reclaimed_file += f
+            swapped += s
+            usage = self.usage_kb(group)
+            if usage > cfg.high_kb:
+                high_throttled = True
+                self._throttled_steps[group] += 1
+        # 2) memory.max：硬上限 → 组内回收，仍不够 → 组内 OOM
+        if cfg.max_kb > 0 and usage > cfg.max_kb:
+            max_hit = True
+            ev["max"] += 1
+            f, s = self._reclaim(group, usage - cfg.max_kb)
+            reclaimed_file += f
+            swapped += s
+            usage = self.usage_kb(group)
+            if usage > cfg.max_kb:
+                ev["oom"] += 1
+                victim = self._pick_victim(group)
+                if victim is not None:
+                    freed = self._kill(victim)
+                    ev["oom_kill"] += 1
+                    self._killed_pids[group].append(victim.pid)
+                    killed = MemcgOomKill(
+                        ts_ms=ts_ms,
+                        group=group,
+                        pid=victim.pid,
+                        name=victim.name,
+                        oom_score_adj=victim.oom_score_adj,
+                        freed_kb=freed,
+                    )
+                    usage = self.usage_kb(group)
+        self._reclaimed_file_kb[group] += reclaimed_file
+        self._swapped_kb[group] += swapped
+        psi = self._psi[group]
+        if high_hit or max_hit:
+            psi.observe(DIRECT_RECLAIM)
+        else:
+            psi.observe(OK)
+        if killed is not None:
+            psi.relieve()
+        return MemcgGroupStep(
+            group=group,
+            usage_kb=usage,
+            high_hit=high_hit,
+            high_throttled=high_throttled,
+            max_hit=max_hit,
+            reclaimed_file_kb=reclaimed_file,
+            swapped_kb=swapped,
+            oom_killed=killed,
+            psi_some_avg10=psi.some_avg10,
+            psi_full_avg10=psi.full_avg10,
+        )
+
+    def step(self, charges: Iterable[MemcgCharge], ts_ms: int) -> MemcgStepResult:
+        """施加本步的 charge 列表并推进一次限额检查；返回本步结果并记入 history。"""
+        charged: List[str] = []
+        for c in charges:
+            member: Optional[MemcgMember] = None
+            for m in self.members:
+                if m.pid == c.pid:
+                    member = m
+                    break
+            if member is None:
+                raise ValueError(f"charge 的 pid {c.pid} 不存在")
+            if member.killed:
+                raise ValueError(f"进程 {c.pid} 已被杀，不能再 charge")
+            kb = c.anon_kb + c.file_kb
+            if kb <= 0:
+                continue
+            member.anon_kb += c.anon_kb
+            member.file_kb += c.file_kb
+            self.free_kb = max(0, self.free_kb - kb)
+            if member.group not in charged:
+                charged.append(member.group)
+        steps: List[MemcgGroupStep] = []
+        for name in self._groups:  # 按组配置顺序输出
+            if name in charged:
+                steps.append(self._enforce(name, ts_ms))
+            else:
+                psi = self._psi[name]
+                psi.observe(OK)
+                steps.append(
+                    MemcgGroupStep(
+                        group=name,
+                        usage_kb=self.usage_kb(name),
+                        high_hit=False,
+                        high_throttled=False,
+                        max_hit=False,
+                        reclaimed_file_kb=0,
+                        swapped_kb=0,
+                        oom_killed=None,
+                        psi_some_avg10=psi.some_avg10,
+                        psi_full_avg10=psi.full_avg10,
+                    )
+                )
+        result = MemcgStepResult(
+            ts_ms=ts_ms,
+            groups=tuple(steps),
+            free_kb=self.free_kb,
+            zram_used_kb=self.zram_used_kb,
+        )
+        self.history.append(result)
+        return result
+
+    def run(
+        self, steps: Iterable[Tuple[int, Sequence[MemcgCharge]]]
+    ) -> List[MemcgStepResult]:
+        """按 `(ts_ms, charges)` 序列逐步回放，返回每步结果列表。"""
+        results: List[MemcgStepResult] = []
+        for ts_ms, charges in steps:
+            results.append(self.step(charges, ts_ms))
+        return results
+
+    def summary(self) -> Dict[str, object]:
+        """汇总：步数、宿主 free / zram 与每组累计（事件、回收量、PSI 峰值、被杀 pid）。"""
+        groups: Dict[str, Dict[str, object]] = {}
+        for name in self._groups:
+            ev = self._events[name]
+            psi = self._psi[name]
+            groups[name] = {
+                "usage_kb": self.usage_kb(name),
+                "peak_usage_kb": self._peak_usage_kb[name],
+                "high_events": ev["high"],
+                "max_events": ev["max"],
+                "oom_events": ev["oom"],
+                "oom_kills": ev["oom_kill"],
+                "throttled_steps": self._throttled_steps[name],
+                "reclaimed_file_kb": self._reclaimed_file_kb[name],
+                "swapped_kb": self._swapped_kb[name],
+                "psi_some_avg10": psi.some_avg10,
+                "psi_full_avg10": psi.full_avg10,
+                "psi_peak_some_avg10": psi.peak_some_avg10,
+                "psi_peak_full_avg10": psi.peak_full_avg10,
+                "killed_pids": list(self._killed_pids[name]),
+            }
+        return {
+            "steps": len(self.history),
+            "free_kb": self.free_kb,
+            "zram_used_kb": self.zram_used_kb,
+            "zram_peak_kb": self.zram_peak_kb,
+            "groups": groups,
+        }
