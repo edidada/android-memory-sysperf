@@ -12,12 +12,18 @@
   `swap_cost_some_per_mb=(2.5,)` × `sim.zram_limit_kb=(300, 2000)` × `sim.compress_ratio=(2.0, 4.0)`，
   `compress_ms_per_mb=5.0`、`scope="all"`），含 zram 行字段（`zram_peak_kb / zram_used_kb`）展开、
   默认帕累托前沿、加入 `zram_peak_kb` 的帕累托前沿与 `CostBenefitReport.score` 排名断言
+- cost_benefit_swap_in：1000 轮 × 走查 L 的单点代价-收益扫描（走查 I p3 底配置 + `SwapInConfig(
+  page_kb=4, fault_kb_per_step=200, decompress_ms_per_mb=5.12, cost_some_per_mb=0.0)`），断言
+  `CostBenefitRow` 的 swap-in 指标（`swap_in_kb=200 / swap_in_pages=50 / swap_in_ms=1.0 /
+  swap_in_cost_some=0.0 / swap_in_steps=1`）与换入引发的账本变化（`peak_some=33.418`、
+  `swapped_kb=1 400`、`compress_ms=6.836`、`backpressure_compress_ms=3.906`、`zram_peak_kb=600`）
 
 用法（在 code/python 目录下）:
     python benchmarks/bench_cost_benefit.py
 """
 from __future__ import annotations
 
+from dataclasses import replace
 import os
 import sys
 import time
@@ -29,11 +35,13 @@ from sysperf.freezer_model import CACHED  # noqa: E402
 from sysperf.psi_dynamics import PsiBackpressureConfig, PsiDynamicsConfig  # noqa: E402
 from sysperf.reclaim_sim import MemorySimulator, SimConfig, SimProcess  # noqa: E402
 from sysperf.swap_cost import SCOPE_ALL, SCOPE_BACKPRESSURE, SwapCostConfig  # noqa: E402
+from sysperf.swapin import SwapInConfig  # noqa: E402
 
 # 预算故意宽松，只用于拦住数量级退化（CI runner 性能有波动）
 SWAP_COST_ALL_BUDGET_MS = 1500.0  # 1000 轮 × 2 组 × 2 步（含 scope=all / backpressure 两组 MemorySimulator）
 COST_BENEFIT_GRID_BUDGET_MS = 2000.0  # 500 轮 × 2×2 网格（4 点 × 2 步 + pareto）
 COST_BENEFIT_ZRAM_GRID_BUDGET_MS = 2500.0  # 200 轮 × 4 轴 4 点网格（4 点 × 2 步 + 2 个 pareto + score）
+COST_BENEFIT_SWAP_IN_BUDGET_MS = 1500.0  # 1000 轮 × 单点扫描（1 点 × 2 步 + pareto）
 
 E_STEPS = [(0, 350), (1_000, 350)]
 
@@ -273,10 +281,76 @@ def bench_cost_benefit_zram_grid() -> None:
     check_budget("cost_benefit_zram_grid", elapsed, COST_BENEFIT_ZRAM_GRID_BUDGET_MS, detail)
 
 
+def _l_cfg() -> SimConfig:
+    """走查 L 底配置：走查 I p3 底配置 + 走查 J 口径的 swap_in（fault 200 / 解压 5.12 / some 代价 0）。"""
+    return replace(
+        _zram_cfg(),
+        swap_in=SwapInConfig(
+            page_kb=4,
+            fault_kb_per_step=200,
+            decompress_ms_per_mb=5.12,
+            cost_some_per_mb=0.0,
+        ),
+    )
+
+
+def bench_cost_benefit_swap_in() -> None:
+    """1000 轮 × 走查 L 的单点代价-收益扫描：CostBenefitRow 的 swap-in 指标展开。"""
+    base = _l_cfg()
+    iterations = 1_000
+    start = time.perf_counter()
+    report = None
+    front = None
+    total_q = 0  # peak_some 千分位整数累加（避免浮点累加误差）
+    for _ in range(iterations):
+        report = run_cost_benefit_scan(
+            base,
+            lambda: [_e_process()],
+            E_STEPS,
+            some_thresholds=(6.0,),
+            swap_cost_some_per_mb=(2.5,),
+            free_kb=600,
+        )
+        front = report.pareto(("peak_some", "swap_in_ms", "kills"))
+        total_q += round(report.rows[0].peak_some * 1000)
+    elapsed = (time.perf_counter() - start) * 1000.0
+
+    assert report is not None and front is not None
+    assert len(report.rows) == 1
+    row = report.rows[0]
+    assert (row.some_threshold, row.swap_cost_some_per_mb) == (6.0, 2.5)
+    # 步 1：direct → 常规换出 100 + 反压 400（计费 500 → 2.441 / 1.953 / 1.221）some 16.221；
+    # 步 2：alloc 350 后 free 350 → 换入 200（释放压缩块 100）→ free 250 < min 300 → direct；
+    #   常规换出 500 + 反压 400（计费 900 → 4.395 / 1.953 / 2.197）some 31.221 + 2.197 = 33.418
+    assert row.peak_some == 33.418
+    assert row.swapped_kb == 1_400 and row.backpressure_swapped_kb == 800
+    assert row.reclaimed_file_kb == 200
+    assert row.compress_ms == 6.836 and row.backpressure_compress_ms == 3.906
+    assert row.kills == 0 and row.backpressure_steps == 2
+    assert row.zram_peak_kb == 600 and row.zram_used_kb == 600
+    assert row.total_reclaimed_kb == 1_600
+    assert row.swap_in_kb == 200 and row.swap_in_pages == 50
+    assert row.swap_in_ms == 1.0 and row.swap_in_cost_some == 0.0
+    assert row.swap_in_steps == 1
+    assert front == [row]
+    assert total_q == 33418 * iterations
+    detail = (
+        f"{iterations} iterations × single-point scan (1 point × {len(E_STEPS)} steps + pareto), "
+        f"avg {elapsed / iterations * 1000.0:.2f} us/scan; "
+        f"peak_some={row.peak_some} swapped_kb={row.swapped_kb} "
+        f"compress_ms={row.compress_ms} bp_compress_ms={row.backpressure_compress_ms} "
+        f"swap_in_kb={row.swap_in_kb} swap_in_pages={row.swap_in_pages} "
+        f"swap_in_ms={row.swap_in_ms} swap_in_cost_some={row.swap_in_cost_some} "
+        f"zram_peak_kb={row.zram_peak_kb}"
+    )
+    check_budget("cost_benefit_swap_in", elapsed, COST_BENEFIT_SWAP_IN_BUDGET_MS, detail)
+
+
 def main() -> int:
     bench_swap_cost_all_rounds()
     bench_cost_benefit_grid()
     bench_cost_benefit_zram_grid()
+    bench_cost_benefit_swap_in()
     if failures:
         print("BENCH COST_BENEFIT FAILED: " + "; ".join(failures))
         return 1

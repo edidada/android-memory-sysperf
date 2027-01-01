@@ -1,6 +1,6 @@
 """代价-收益联合扫描预设：`some_threshold × swap_cost_some_per_mb`（可加 zram / 反压余量轴）的帕累托网格。
 
-对应知识点：`knowledge/12-end-to-end-reclaim-simulation.md` 第 7.10、7.12 节。
+对应知识点：`knowledge/12-end-to-end-reclaim-simulation.md` 第 7.10、7.12、7.14 节。
 
 第 7.8 节的 `lmkd_whatif.run_grid` 是通用笛卡尔积扫描；调 PSI 反压时最常问的一个具体问题是：
 **「把 some_threshold 调低换来更低的 some 峰值，要付出多少换出压缩代价？把换出代价系数算进来之后，这个收益还剩多少？」**
@@ -14,6 +14,8 @@
   收益侧 `peak_some`（some 峰值，越低越好）、`swapped_kb` / `backpressure_swapped_kb` / `reclaimed_file_kb`；
   代价侧 `compress_ms`（`swap_compress_ms` 全部换出压缩耗时）、`backpressure_compress_ms`（反压部分）、`kills`；
   zram 侧 `zram_limit_kb` / `compress_ratio`（本点轴取值，未扫该轴时取 `base` 值）、`zram_peak_kb` / `zram_used_kb`；
+  swap-in 侧（第 7.14 节，`base.swap_in` 启用且发生换入时非零）`swap_in_kb` / `swap_in_pages` / `swap_in_ms` /
+  `swap_in_cost_some` / `swap_in_steps`（来自 `summary()` 同名键，未启用时恒为 0）；
 - `CostBenefitReport.pareto(metrics)` 求多指标帕累托前沿（所有指标统一按「越小越好」，不被任何其他点支配）；
 - `CostBenefitReport.score(weights, *, maximize=())` 对行做 min–max 归一化加权评分排名（规则同
   `lmkd_whatif.WhatIfResult.score`）；
@@ -53,6 +55,8 @@ COST_METRICS: Tuple[str, ...] = (
     "peak_some",
     "compress_ms",
     "backpressure_compress_ms",
+    "swap_in_ms",
+    "swap_in_cost_some",
     "kills",
 )
 
@@ -82,6 +86,11 @@ class CostBenefitRow:
     compress_ratio: float = 2.0  # 本点压缩比（未扫该轴时 = base.compress_ratio）
     zram_peak_kb: int = 0  # 回放过程中 zram 占用峰值（summary()["zram_peak_kb"]）
     zram_used_kb: int = 0  # 回放结束时 zram 占用（summary()["zram_used_kb"]）
+    swap_in_kb: int = 0  # 换入的原始匿名页合计 kB（summary()["swap_in_kb"]，未启用 swap_in 恒 0）
+    swap_in_pages: int = 0  # 累计换入页数（pswpin 口径，summary()["swap_in_pages"]）
+    swap_in_ms: float = 0.0  # 换入解压耗时合计 ms（summary()["swap_in_ms"]）
+    swap_in_cost_some: float = 0.0  # 换入代价叠加到 some 的增量合计（summary()["swap_in_cost_some"]）
+    swap_in_steps: int = 0  # 发生换入的步数（summary()["swap_in_steps"]）
 
     @property
     def total_reclaimed_kb(self) -> int:
@@ -277,6 +286,11 @@ def _row_from_point(point: WhatIfPoint, base: SimConfig) -> CostBenefitRow:
         compress_ratio=params.get(COMPRESS_RATIO_AXIS, base.compress_ratio),
         zram_peak_kb=summary["zram_peak_kb"],
         zram_used_kb=summary["zram_used_kb"],
+        swap_in_kb=summary["swap_in_kb"],
+        swap_in_pages=summary["swap_in_pages"],
+        swap_in_ms=summary["swap_in_ms"],
+        swap_in_cost_some=summary["swap_in_cost_some"],
+        swap_in_steps=summary["swap_in_steps"],
     )
 
 

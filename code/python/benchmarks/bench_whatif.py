@@ -10,6 +10,9 @@
 - whatif_sim_axis_grid：`sim.*` 轴（`sim.compress_ratio` × `sim.zram_limit_kb` × `sim.low_watermark_kb`）
   3 轴 8 点网格 × 200 轮，每轮 1 步回放（走查 H：swapped_kb [40,40,200,400,80,80,134,267]）
 - whatif_pivot3_score：同一 8 点网格上 5 000 轮 `pivot3()` + `score()`（三轴交叉表 + 多指标 min–max 加权评分）
+- whatif_swap_in_grid：`swap_in.*` 轴（`swap_in.fault_kb_per_step` × `swap_in.decompress_ms_per_mb`
+  × `swap_in.cost_some_per_mb`）3 轴 8 点网格 × 500 轮，每轮 3 步回放（走查 K：peak some [15,15,15,15,31,32,31,32]、
+  swap_in_kb [0,0,0,0,400,400,400,400]、swap_in_ms [0,0,0,0,0,0,2.0,2.0]）
 
 用法（在 code/python 目录下）:
     python benchmarks/bench_whatif.py
@@ -27,12 +30,14 @@ from sysperf.lmkd_policy import LmkdConfig  # noqa: E402
 from sysperf.lmkd_whatif import make_config, run_grid  # noqa: E402
 from sysperf.psi_dynamics import PsiBackpressureConfig, PsiDynamicsConfig  # noqa: E402
 from sysperf.reclaim_sim import SimConfig, SimProcess  # noqa: E402
+from sysperf.swapin import SwapInConfig  # noqa: E402
 
 # 预算故意宽松，只用于拦住数量级退化（CI runner 性能有波动）
 MAKE_CONFIG_BUDGET_MS = 1000.0  # 20 000 次 make_config
 JOINT_GRID_BUDGET_MS = 3000.0   # 8 点 × (100 进程 × 100 步) 回放 + summary 聚合
 SIM_AXIS_GRID_BUDGET_MS = 1500.0  # 200 轮 × 8 点 × 1 步（sim.* 三轴网格）
 PIVOT3_SCORE_BUDGET_MS = 1500.0   # 5 000 轮 pivot3 + score（8 点网格）
+SWAP_IN_AXIS_GRID_BUDGET_MS = 1500.0  # 500 轮 × 8 点 × 3 步（swap_in.* 三轴网格）
 
 failures: list[str] = []
 
@@ -253,11 +258,96 @@ def bench_pivot3_score() -> None:
     check_budget("whatif_pivot3_score", elapsed, PIVOT3_SCORE_BUDGET_MS, detail)
 
 
+def _swap_in_axis_config() -> SimConfig:
+    """走查 K 基准配置：走查 J（PSI + 反压参数齐全）底配置 + 默认 swap_in（全轴可扫）。"""
+    return SimConfig(
+        mem_total_kb=20_000,
+        low_watermark_kb=500,
+        min_watermark_kb=300,
+        zram_limit_kb=2_000,
+        compress_ratio=2.0,
+        kill_timeout_ms=1_000,
+        reclaim_adj_threshold=900,
+        psi=PsiDynamicsConfig(
+            some_gain_kswapd=8.0,
+            some_gain_direct=15.0,
+            full_gain_direct=0.0,
+            full_after_consecutive_direct=2,
+            decay_factor=0.5,
+            relief_factor=0.4,
+        ),
+        swap_total_kb=0,
+        swap_in=SwapInConfig(
+            page_kb=4,
+            fault_kb_per_step=200,
+            decompress_ms_per_mb=5.12,
+            cost_some_per_mb=2.56,
+        ),
+    )
+
+
+def _swap_in_axis_processes() -> list[SimProcess]:
+    return [SimProcess("com.example.cached", 100, 900, anon_kb=1_200, file_kb=0, state=CACHED)]
+
+
+SWAP_IN_AXES = {
+    "swap_in.fault_kb_per_step": (0, 200),
+    "swap_in.decompress_ms_per_mb": (0.0, 5.12),
+    "swap_in.cost_some_per_mb": (0.0, 2.56),
+}
+SWAP_IN_STEPS = [(0, 350), (1_000, 0), (2_000, 0)]
+SWAP_IN_EXPECTED_PEAK = [15.0, 15.0, 15.0, 15.0, 31.0, 32.0, 31.0, 32.0]
+SWAP_IN_EXPECTED_IN_KB = [0, 0, 0, 0, 400, 400, 400, 400]
+SWAP_IN_EXPECTED_MS = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0, 2.0]
+SWAP_IN_EXPECTED_SWAPPED = [500, 500, 500, 500, 900, 900, 900, 900]
+
+
+def bench_swap_in_axis_grid() -> None:
+    """`swap_in.*` 三轴 8 点网格 × 500 轮（走查 K：fault × decompress × cost_some）。"""
+    iterations = 500
+    start = time.perf_counter()
+    total_peak = 0.0
+    result = None
+    for _ in range(iterations):
+        result = run_grid(
+            _swap_in_axis_config(),
+            _swap_in_axis_processes,
+            SWAP_IN_STEPS,
+            SWAP_IN_AXES,
+            free_kb=600,
+        )
+        total_peak += sum(p.summary["psi_peak_some_avg10"] for p in result.points)
+    elapsed = (time.perf_counter() - start) * 1000.0
+
+    assert result is not None
+    assert result.axis_names == (
+        "swap_in.fault_kb_per_step",
+        "swap_in.decompress_ms_per_mb",
+        "swap_in.cost_some_per_mb",
+    )
+    assert len(result) == 8
+    assert [p.summary["psi_peak_some_avg10"] for p in result.points] == SWAP_IN_EXPECTED_PEAK
+    assert [p.summary["swap_in_kb"] for p in result.points] == SWAP_IN_EXPECTED_IN_KB
+    assert [p.summary["swap_in_ms"] for p in result.points] == SWAP_IN_EXPECTED_MS
+    assert [p.summary["swapped_kb"] for p in result.points] == SWAP_IN_EXPECTED_SWAPPED
+    assert [p.summary["kills"] for p in result.points] == [0] * 8
+    assert total_peak == sum(SWAP_IN_EXPECTED_PEAK) * iterations
+    detail = (
+        f"{iterations} rounds × 8 points × {len(SWAP_IN_STEPS)} steps "
+        f"(swap_in.fault_kb_per_step × swap_in.decompress_ms_per_mb × swap_in.cost_some_per_mb), "
+        f"avg {elapsed / (iterations * 8):.3f} ms/point, "
+        f"peak_some={SWAP_IN_EXPECTED_PEAK} swap_in_kb={SWAP_IN_EXPECTED_IN_KB} "
+        f"swap_in_ms={SWAP_IN_EXPECTED_MS} swapped_kb={SWAP_IN_EXPECTED_SWAPPED}"
+    )
+    check_budget("whatif_swap_in_grid", elapsed, SWAP_IN_AXIS_GRID_BUDGET_MS, detail)
+
+
 def main() -> int:
     bench_make_config()
     bench_joint_grid()
     bench_sim_axis_grid()
     bench_pivot3_score()
+    bench_swap_in_axis_grid()
     if failures:
         print("BENCH WHATIF FAILED: " + "; ".join(failures))
         return 1

@@ -6,12 +6,13 @@
 “两个参数一起改会怎样”：例如把 `ro.lmk.thrashing_limit` 调低、同时把 PSI 反压阈值也调低，谁先让策略杀进程？
 反压提前回收把 direct 步摊平以后，thrashing 门槛还有没有机会触发？本模块把这类问题做成可单测的笛卡尔积扫描：
 
-- 轴（axis）是「参数名 → 取值序列」，支持五种写法：
+- 轴（axis）是「参数名 → 取值序列」，支持六种写法：
   - `ro.lmk.<属性>`（`lmkd_props.PROPERTY_SPECS` 的 18 个属性名，经 `FIELD_TO_PROPERTY` 归一成 `lmkd.<字段>`）；
   - `lmkd.<LmkdConfig 字段>`（如 `lmkd.thrashing_limit`、`lmkd.lowmem_min_oom_score`）；
   - `backpressure.<PsiBackpressureConfig 字段>`：`some_threshold / full_threshold / target_margin_kb` 以及反压换出代价系数 `swap_cost_some_per_mb / compress_ms_per_mb`；
   - `swap_cost.<SwapCostConfig 字段>`：全部换出代价模型 `swap_cost_some_per_mb / compress_ms_per_mb / scope`（`scope ∈ {"all", "backpressure"}`，见 knowledge/12 7.10 节）；
-  - `sim.<SimConfig 标量数值字段>`：`zram_limit_kb / compress_ratio / low_watermark_kb / min_watermark_kb / mem_total_kb / swap_total_kb / kill_timeout_ms / reclaim_adj_threshold / psi_kill_level / direct_reclaim_step_ms / refault_kb_per_step`（见 knowledge/12 7.11 节；嵌套配置 `lmkd / psi / psi_backpressure / refault / swap_cost`、bool 与字符串字段不可作轴）。
+  - `sim.<SimConfig 标量数值字段>`：`zram_limit_kb / compress_ratio / low_watermark_kb / min_watermark_kb / mem_total_kb / swap_total_kb / kill_timeout_ms / reclaim_adj_threshold / psi_kill_level / direct_reclaim_step_ms / refault_kb_per_step`（见 knowledge/12 7.11 节；嵌套配置 `lmkd / psi / psi_backpressure / refault / swap_cost / swap_in`、bool 与字符串字段不可作轴）；
+  - `swap_in.<SwapInConfig 字段>`：zram 换入缺页模型 `page_kb / fault_kb_per_step / decompress_ms_per_mb / cost_some_per_mb`（见 knowledge/12 7.13、7.14 节）。
 - `run_grid(base, processes_factory, steps, axes, *, free_kb=None, max_points=256)` 对每个组合：
   `make_config` → 新建 `MemorySimulator`（进程由 `processes_factory()` 每次重新构造）→ `run(steps)` →
   收集 `summary()` 与出现 kill 的步序号；
@@ -23,6 +24,7 @@
 - 用 `lmkd.*` / `ro.lmk.*` 轴要求 `base.lmkd` 已设置（扫描只在策略模式下有意义）；
 - 用 `backpressure.*` 轴要求 `base.psi_backpressure` 已设置（且 `base.psi` 非 None，由 `MemorySimulator` 校验）；
 - 用 `swap_cost.*` 轴要求 `base.swap_cost` 已设置（`SwapCostConfig`，同样要求 `base.psi` 非 None）；
+- 用 `swap_in.*` 轴要求 `base.swap_in` 已设置（`SwapInConfig`；取值合法性与 `cost_some_per_mb > 0` 需要 `psi` 由 `MemorySimulator` 校验）；
 - `sim.*` 轴无前提条件（`SimConfig` 字段总有默认值），取值合法性由 `MemorySimulator` 构造时校验；
 - 某个组合本身非法（如 `lowmem_min_oom_score=150`、`some_threshold=150`）时，异常信息以
   `参数组合 {...} 非法:` 开头，保留原始 `ValueError` 说明作为 `__cause__`。
@@ -40,11 +42,13 @@ from .lmkd_props import PROPERTY_SPECS
 from .psi_dynamics import PsiBackpressureConfig
 from .reclaim_sim import MemorySimulator, SimConfig, SimProcess
 from .swap_cost import SwapCostConfig
+from .swapin import SwapInConfig
 
-# 可作为轴的三个配置类的字段名
+# 可作为轴的配置类的字段名
 LMKD_FIELDS = frozenset(f.name for f in fields(LmkdConfig))
 BACKPRESSURE_FIELDS = frozenset(f.name for f in fields(PsiBackpressureConfig))
 SWAP_COST_FIELDS = frozenset(f.name for f in fields(SwapCostConfig))
+SWAP_IN_FIELDS = frozenset(f.name for f in fields(SwapInConfig))
 # SimConfig 自身可作为轴的标量数值字段（排除 bool、str 与嵌套配置对象）
 SIM_FIELDS = frozenset(
     f.name
@@ -61,16 +65,18 @@ LMKD_AXIS_PREFIX = "lmkd."
 BACKPRESSURE_AXIS_PREFIX = "backpressure."
 SWAP_COST_AXIS_PREFIX = "swap_cost."
 SIM_AXIS_PREFIX = "sim."
+SWAP_IN_AXIS_PREFIX = "swap_in."
 
 
 def normalize_axis(name: str) -> Tuple[str, str]:
-    """把轴名归一成 `(kind, field)`，kind ∈ {"lmkd", "backpressure", "swap_cost", "sim"}。
+    """把轴名归一成 `(kind, field)`，kind ∈ {"lmkd", "backpressure", "swap_cost", "sim", "swap_in"}。
 
     - `ro.lmk.<属性>`（`PROPERTY_SPECS` 内）→ `("lmkd", <LmkdConfig 字段>)`；
     - `lmkd.<字段>` → `("lmkd", <字段>)`（字段必须在 `LmkdConfig` 里）；
     - `backpressure.<字段>` → `("backpressure", <字段>)`（`PsiBackpressureConfig` 字段：some/full 阈值、目标余量、换出代价系数）；
     - `swap_cost.<字段>` → `("swap_cost", <字段>)`（`SwapCostConfig` 字段：两代价系数与 scope）；
     - `sim.<字段>` → `("sim", <字段>)`（`SimConfig` 的标量数值字段，如 `zram_limit_kb` / `compress_ratio` / `low_watermark_kb`）；
+    - `swap_in.<字段>` → `("swap_in", <字段>)`（`SwapInConfig` 字段：`page_kb / fault_kb_per_step / decompress_ms_per_mb / cost_some_per_mb`）；
     - 其他写法 → `ValueError`。
     """
     if not isinstance(name, str) or not name:
@@ -93,18 +99,23 @@ def normalize_axis(name: str) -> Tuple[str, str]:
         if field not in SWAP_COST_FIELDS:
             raise ValueError(f"未知的 SwapCostConfig 字段: {name}")
         return "swap_cost", field
+    if name.startswith(SWAP_IN_AXIS_PREFIX):
+        field = name[len(SWAP_IN_AXIS_PREFIX):]
+        if field not in SWAP_IN_FIELDS:
+            raise ValueError(f"未知的 SwapInConfig 字段: {name}")
+        return "swap_in", field
     if name.startswith(SIM_AXIS_PREFIX):
         field = name[len(SIM_AXIS_PREFIX):]
         if field not in SIM_FIELDS:
             raise ValueError(f"未知的 SimConfig 轴字段: {name}")
         return "sim", field
     raise ValueError(
-        f"无法识别的轴名 {name!r}（支持 ro.lmk.* 属性、lmkd.<LmkdConfig 字段>、backpressure.<字段>、swap_cost.<字段>、sim.<字段>）"
+        f"无法识别的轴名 {name!r}（支持 ro.lmk.* 属性、lmkd.<LmkdConfig 字段>、backpressure.<字段>、swap_cost.<字段>、sim.<字段>、swap_in.<字段>）"
     )
 
 
 def canonical_axis_name(name: str) -> str:
-    """轴名的规范写法：`lmkd.<字段>` / `backpressure.<字段>` / `swap_cost.<字段>` / `sim.<字段>`（`ro.lmk.*` 会被映射成 `lmkd.<字段>`）。"""
+    """轴名的规范写法：`lmkd.<字段>` / `backpressure.<字段>` / `swap_cost.<字段>` / `sim.<字段>` / `swap_in.<字段>`（`ro.lmk.*` 会被映射成 `lmkd.<字段>`）。"""
     kind, field = normalize_axis(name)
     return f"{kind}.{field}"
 
@@ -113,15 +124,18 @@ def make_config(base: SimConfig, params: Dict[str, Any]) -> SimConfig:
     """按 `params`（轴名 → 值）替换 `base` 得到新配置，`base`（frozen）不被修改。
 
     `lmkd.*` / `ro.lmk.*` 轴要求 `base.lmkd` 非 None，`backpressure.*` 轴要求 `base.psi_backpressure`
-    非 None，`swap_cost.*` 轴要求 `base.swap_cost` 非 None，否则 `ValueError`；`sim.*` 轴直接替换
+    非 None，`swap_cost.*` 轴要求 `base.swap_cost` 非 None，`swap_in.*` 轴要求 `base.swap_in` 非 None，
+    否则 `ValueError`；`sim.*` 轴直接替换
     `SimConfig` 自身字段、无前提条件。`LmkdConfig` 的字段校验在 `replace` 时立即触发；
-    `PsiBackpressureConfig` / `SwapCostConfig` 与 `SimConfig` 的取值校验在构造
-    `MemorySimulator` 时触发（`_validate_config` / `validate_backpressure_config` / `validate_swap_cost_config`）。
+    `PsiBackpressureConfig` / `SwapCostConfig` / `SwapInConfig` 与 `SimConfig` 的取值校验在构造
+    `MemorySimulator` 时触发（`_validate_config` / `validate_backpressure_config` / `validate_swap_cost_config` /
+    `validate_swap_in_config`）。
     """
     sim_updates: Dict[str, Any] = {}
     lmkd_updates: Dict[str, Any] = {}
     bp_updates: Dict[str, Any] = {}
     swap_cost_updates: Dict[str, Any] = {}
+    swap_in_updates: Dict[str, Any] = {}
     for name, value in params.items():
         kind, field = normalize_axis(name)
         if kind == "lmkd":
@@ -130,6 +144,8 @@ def make_config(base: SimConfig, params: Dict[str, Any]) -> SimConfig:
             bp_updates[field] = value
         elif kind == "swap_cost":
             swap_cost_updates[field] = value
+        elif kind == "swap_in":
+            swap_in_updates[field] = value
         else:
             sim_updates[field] = value
     cfg = base
@@ -149,6 +165,10 @@ def make_config(base: SimConfig, params: Dict[str, Any]) -> SimConfig:
         if cfg.swap_cost is None:
             raise ValueError("swap_cost.* 轴需要 base 配置已设置 swap_cost（SwapCostConfig）")
         cfg = replace(cfg, swap_cost=replace(cfg.swap_cost, **swap_cost_updates))
+    if swap_in_updates:
+        if cfg.swap_in is None:
+            raise ValueError("swap_in.* 轴需要 base 配置已设置 swap_in（SwapInConfig）")
+        cfg = replace(cfg, swap_in=replace(cfg.swap_in, **swap_in_updates))
     return cfg
 
 
@@ -405,6 +425,8 @@ def run_grid(
         )
     if "swap_cost" in kinds and base.swap_cost is None:
         raise ValueError("swap_cost.* 轴需要 base 配置已设置 swap_cost（SwapCostConfig）")
+    if "swap_in" in kinds and base.swap_in is None:
+        raise ValueError("swap_in.* 轴需要 base 配置已设置 swap_in（SwapInConfig）")
     axis_names = tuple(canonical_axes)
     total = 1
     for vals in axis_values.values():
