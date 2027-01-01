@@ -1977,10 +1977,19 @@ decay_factor=0.5 / relief_factor=0.4`、反压 `some_threshold=100.0 / full_thre
 
 轴顺序 `backpressure.some_threshold → swap_cost.swap_cost_some_per_mb → zram_compress.order →
 zram_compress.compress_ms_per_mb → zram_compress.incompressible_ms_per_mb`（incompressible 最快）：
-`swapped_kb = [300×4, 150×4]`、`zram_used_kb = [200×4, 50×4]`、
-`zram_compress_ms = [0.0, 1.5, 0.75, 2.25, 0.0, 0.0, 0.75, 0.75]`（cost 块先换 cheap，c=1.0 全是可压缩页 → h 不起作用）；
-`pivot_n(["zram_compress.order", "zram_compress.incompressible_ms_per_mb"], "zram_compress_ms") =
-{("adj", 0.0): 0.375, ("adj", 10.24): 1.875, ("cost", 0.0): 0.375, ("cost", 10.24): 0.375}`。
+`swapped_kb = [300, 300, 300, 300, 300, 150, 150, 150]`、`zram_used_kb = [200, 200, 200, 200, 200, 50, 50, 50]`、
+`zram_compress_ms = [0.0, 1.5, 0.75, 2.25, 0.0, 0.0, 0.75, 0.75]`、`zram_decompress_ms = [0.0]×8`、
+`psi_peak_some_avg10 = [8.0]×8`。cost 块四点的差别正是「同价回退」的教学点：
+- `(cost, 5.12, 0.0)` / `(cost, 5.12, 10.24)`：cheap 每净释放 kB 代价 0.0075 < costly 0.015 / 0.0225 → 先换 cheap
+  （c=1.0 全是可压缩页 → h 不起作用，x=150、cost=50）→ swapped 150 / zram 50、compress = 150×5.12/1024 = 0.75；
+- `(cost, 0.0, 10.24)`：cheap 代价 0.0 < costly `(0.5×10.24)/(1024×0.5×(1−1/3)) = 0.03` → 先换 cheap → swapped 150、compress 0.0；
+- `(cost, 0.0, 0.0)`：**b = h = 0 → 两进程代价都是 0.0 → 同价回退 `(-adj, pid)` → 先换 costly（adj 950）** →
+  swapped 300 / zram 200、compress `(0.5×300×0 + 0.5×300×0)/1024 = 0.0`。也就是「系数全零时 cost 序退化成 adj 序」，
+  代价函数必须给出稳定的二级排序，否则网格里同一个 `order="cost"` 会在不同系数下换出不同进程。
+交叉表 `pivot_n(["zram_compress.order", "zram_compress.incompressible_ms_per_mb"], "zram_compress_ms") =
+{("adj", 0.0): 0.375, ("adj", 10.24): 1.875, ("cost", 0.0): 0.375, ("cost", 10.24): 0.375}`（每格是另两轴平均）；
+`pareto(("zram_compress_ms", "swapped_kb"))` 只剩 `rows[5]`（cost, b=0.0, h=10.24）——`(0.0, 150)` 同时支配其余 7 点
+（含 `(cost, 0.0, 0.0)` 的 `(0.0, 300)` 与 `(adj, …)` 的 `(…, 300)`）。
 
 **未扫 zram 轴的快照回退**
 
@@ -2414,5 +2423,5 @@ zram_compress.compress_ms_per_mb → zram_compress.incompressible_ms_per_mb`（i
 - [ ] 能手算走查 AE 的 `zram_decompress_ms = [0.0, 0.025, 0.25, 0.275]`（`(c·kb·d + (1−c)·kb·k)/1024`，kb=100、c=0.5），并说出 4 点账本与走查 AB 一致（swapped 402 / zram 202 / compress 3.015 / swap_in 100 / pages 25 / min_free 500 / kswapd_steps 2）（7.20 节）
 - [ ] 能说清 `cost_benefit` 的 7.20 增量：`OPTIONAL_AXES` 14 项（末尾 5 个 zram 轴）、`find` 14 个可选关键字、`COST_METRICS` 8 项（末尾 `zram_compress_ms / zram_decompress_ms`）、`CostBenefitRow` 补 2 个耗时指标 + 5 个轴快照（未扫取 `base.zram_compress`、None 取 `ZramCompressConfig()` 默认 `"adj"` / 0.0 × 4）、`CostBenefitReport` 补 5 个轴元组、`run_cost_benefit_scan` 补 5 个可选参数（空序列报 `<名> 不能为空`，接在 `swap_in_heat.fault_rate` 之后，order 最外、copy 最快）（7.20 节）
 - [ ] 能手算走查 AF 的 4 行：`zram_compress_ms [1.5, 2.25, 0.0, 0.75]`、`swapped_kb [300, 300, 150, 150]`、`zram_peak_kb [200, 200, 50, 50]`、`peak_some` 恒 8.0、`compress_ms` 恒 0.0（swap_cost 系数全 0）、`kills` 0；快照 `order [adj, adj, cost, cost]`、`b [0.0, 5.12, 0.0, 5.12]`、h 10.24 / d 5.12 / k 0.512；并解释 `score({"zram_compress_order": 1.0})` 为什么报 `不是数值`（7.20 节）
-- [ ] 能手算走查 AG 的 8 点顺序（`order × compress × incompressible`）与 `zram_compress_ms = [0.0, 1.5, 0.75, 2.25, 0.0, 0.0, 0.75, 0.75]`、`pivot_n` 四格 `0.375 / 1.875 / 0.375 / 0.375`；并说出未扫 zram 轴的两条回退断言（无 base：默认 `"adj"` / 0.0 × 4、耗时 0.0、swapped 150；base order=cost：快照取 base、`zram_compress_ms = 0.75`、`report` 轴元组为 `()`）（7.20 节）
+- [ ] 能手算走查 AG 的 8 点顺序（`order × compress × incompressible`）与 `zram_compress_ms = [0.0, 1.5, 0.75, 2.25, 0.0, 0.0, 0.75, 0.75]`、`swapped_kb = [300, 300, 300, 300, 300, 150, 150, 150]`、`pivot_n` 四格 `0.375 / 1.875 / 0.375 / 0.375`、`pareto(("zram_compress_ms", "swapped_kb")) == [rows[5]]`；能解释 `(cost, 0.0, 0.0)` 为什么 swapped 仍是 300（b=h=0 → 两进程代价同为 0 → 同价回退 `(-adj, pid)` 先换 costly；系数全零时 cost 序退化成 adj 序）；并说出未扫 zram 轴的两条回退断言（无 base：默认 `"adj"` / 0.0 × 4、耗时 0.0、swapped 150；base order=cost：快照取 base、`zram_compress_ms = 0.75`、`report` 轴元组为 `()`）（7.20 节）
 - [ ] 能说清新增性能基准 `bench_zram_compress_axes.py` 的 2 项：`zram_compress_axis_grid`（200 轮 × 走查 AD 4 点、每轮换出 900 kB / 压缩 4.5 ms、预算 3 000 ms）与 `zram_compress_cost_benefit`（100 轮 × 走查 AF 4 行、每轮 4.5 ms / 900 kB、预算 4 000 ms），ci.yml 微基准 19 → 20 个脚本（7.20 节）
