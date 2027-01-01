@@ -19,16 +19,18 @@
   - 代价侧：`compress_ms`（整机换出压缩 CPU 耗时 ms）/ `swap_cost_some`（整机换出叠加 some 的增量合计）/
     `zram_peak_kb`（共享 zram 峰值）/ `donor_steps_total`（各组被整机回收动过的步数合计）/ `sys_psi_*` 四项；
     `zram_compress_ms` / `zram_compress_cost_some`（7.26：非线性 zram 压缩耗时 ms 与对应 some 增量百分点；
-    只有 `link.zram_compress` 已配置时才非 0，本轮不把它做成扫描轴）；
+    只有 `link.zram_compress` 已配置时才非 0；7.27 起两键进默认 `PARETO_METRICS`，本模块仍不把它们做成扫描轴——
+    扫 `link.zram_compress.*` / `group.<组名>.compressibility` 请直接用 `memcg_global_whatif`）；
   - 轴快照：`compress_ms_per_mb` / `swap_cost_some_per_mb`（没扫该轴时取 `base link` 的值）；
 - `MemcgGlobalCostBenefitReport` 提供 `find(low_kb, protect_low, *, compress_ms_per_mb=None, swap_cost_some_per_mb=None)`、
   `pareto(metrics=PARETO_METRICS, maximize=())`、`score(weights, maximize=())` 与 `grid`（底层
   `MemcgGlobalWhatIfResult`，可继续做 `marginal / pivot / pivot_n`）；`pareto / score` 委托公共查询层
   `whatif_query.py`（与 `lmkd_whatif` / `memcg_whatif` / `memcg_cost_benefit` 同一份实现，报错文案一致）。
 
-注意 `PARETO_METRICS` 默认是 `under_min_peak_kb / compress_ms / swap_cost_some / zram_peak_kb`（全部越小越好）；
-`free_floor_kb` 与 `protected_steps_total` 是「越大越好」的收益指标，做 `pareto / score` 时要放进 `maximize=`。
-所有数值都是教学模型的确定性回放结果，不是真机标定。
+注意 `PARETO_METRICS` 默认是 `under_min_peak_kb / compress_ms / swap_cost_some / zram_peak_kb / zram_compress_ms /
+zram_compress_cost_some`（全部越小越好；7.27 把非线性两本账补进默认前沿——未配置 `link.zram_compress` 时它们恒 0.0、
+不改变任何已有前沿结果）；`free_floor_kb` 与 `protected_steps_total` 是「越大越好」的收益指标，做 `pareto / score`
+时要放进 `maximize=`。所有数值都是教学模型的确定性回放结果，不是真机标定。
 """
 from __future__ import annotations
 
@@ -56,12 +58,15 @@ PROTECT_LOW_AXIS = "link.protect_low"
 COMPRESS_MS_AXIS = "link.compress_ms_per_mb"
 SWAP_COST_SOME_AXIS = "link.swap_cost_some_per_mb"
 
-# 默认帕累托指标：整机缺口（体验）+ 换出 CPU 耗时 + 换出 some 代价 + zram 峰值，全部越小越好
+# 默认帕累托指标：整机缺口（体验）+ 线性换出 CPU 耗时 + 线性换出 some 代价 + zram 峰值 + 非线性 zram 压缩耗时与
+# some 代价（7.27 补入两本账并列的非线性两键），全部越小越好
 PARETO_METRICS: Tuple[str, ...] = (
     "under_min_peak_kb",
     "compress_ms",
     "swap_cost_some",
     "zram_peak_kb",
+    "zram_compress_ms",
+    "zram_compress_cost_some",
 )
 
 # report.find 里按固定顺序补全的「可选轴」

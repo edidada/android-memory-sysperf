@@ -127,6 +127,8 @@ def test_constants_and_axis_names():
         "compress_ms",
         "swap_cost_some",
         "zram_peak_kb",
+        "zram_compress_ms",
+        "zram_compress_cost_some",
     )
 
 
@@ -271,7 +273,8 @@ def test_cost_benefit_pareto_and_score():
     """走查 BB：走查 AY 的 4 行上 `pareto`（默认 PARETO_METRICS / 自选指标 + maximize）与 `score`。"""
     report = _ay_report()
 
-    # 默认 PARETO_METRICS = (under_min_peak_kb, compress_ms, swap_cost_some, zram_peak_kb) 全部越小越好：
+    # 默认 PARETO_METRICS = (under_min_peak_kb, compress_ms, swap_cost_some, zram_peak_kb, zram_compress_ms,
+    # zram_compress_cost_some)（7.27 补入非线性两键；本报告未配 link.zram_compress，两键恒 0.0 不影响前沿）全部越小越好：
     # (400, True) 的 (0, 0.777, 1.555, 99) 支配其余三点；(400, False) 向量与之相同只留先出现的
     front = report.pareto()
     assert [(r.low_kb, r.protect_low) for r in front] == [(400, True)]

@@ -1,7 +1,8 @@
 """整机水位 × cgroup 限额联动层的 what-if 扫描（`memcg_global_whatif.py`）测试（knowledge/04 第 4.9 节）。
 
 覆盖：轴解析与规范名（`link.min_kb / link.low_kb / link.protect_low / link.compress_ms_per_mb /
-link.swap_cost_some_per_mb / group.<组名>.low_kb`）与非法轴名报错、
+link.swap_cost_some_per_mb / group.<组名>.low_kb`，7.27 起另有 `link.zram_compress.<字段>` 与
+`group.<组名>.compressibility`，见 `test_memcg_global_zram_whatif.py`）与非法轴名报错、
 `apply_global_axes` 替换与校验（不改原对象）、`flatten_global_link_summary` 的整机键（19 键，含整机换出代价 4 键
 与 7.26 非线性 zram 压缩 2 键）/
 供体计数 / 组内合计口径、
@@ -129,7 +130,7 @@ def test_parse_global_axis_and_canonical_names():
         "compress_ms_per_mb",
         "swap_cost_some_per_mb",
     }
-    assert GLOBAL_GROUP_FIELDS == {"low_kb"}
+    assert GLOBAL_GROUP_FIELDS == {"low_kb", "compressibility"}
     assert DERIVED_METRICS == ("first_under_min_step",)
     assert set(GLOBAL_SUMMARY_KEYS) == {
         "global_reclaimed_file_kb",

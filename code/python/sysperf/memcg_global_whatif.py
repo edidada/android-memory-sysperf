@@ -1,4 +1,4 @@
-"""整机水位 × cgroup 限额联动层的 what-if 扫描（`link.min_kb / link.low_kb / link.protect_low / link.compress_ms_per_mb / link.swap_cost_some_per_mb / group.<组名>.low_kb` → 指标表 / 主效应 / 交互表 / 帕累托前沿 / 评分）。
+"""整机水位 × cgroup 限额联动层的 what-if 扫描（`link.min_kb / link.low_kb / link.protect_low / link.compress_ms_per_mb / link.swap_cost_some_per_mb / link.zram_compress.<字段> / group.<组名>.low_kb / group.<组名>.compressibility` → 指标表 / 主效应 / 交互表 / 帕累托前沿 / 评分）。
 
 对应知识点：`knowledge/04-cgroup-v1-v2.md` 第 4.9 节（4.8 的联调模型 + 4.3 的 what-if 方法）。
 
@@ -7,12 +7,21 @@
 `memory.low` 从 0 调到 600 能不能让整机回收转去找前台组？」本模块把这类问题做成可单测的笛卡尔积扫描
 （内核仍是 `MemcgGlobalLink`，`run_memcg_global_grid` 逐点新建成员账本后回放同一 `steps`）：
 
-- 轴（axis）是「参数名 → 取值序列」，支持两种写法：
+- 轴（axis）是「参数名 → 取值序列」，支持三种写法：
   - `link.<GlobalLinkConfig 字段>`：`min_kb`（整机 min 水位）、`low_kb`（整机 low 水位，要求 `low_kb >= min_kb`）、
     `protect_low`（bool 轴：`True` = 全局回收遵守各组 `memory.low`；`False` = 忽略各组 low_kb）、
     `compress_ms_per_mb` / `swap_cost_some_per_mb`（整机换出代价系数，非负；前者只改 CPU 耗时账本
     `global_compress_ms`，后者经 `sys_psi.add_some` 改写整机 some 与峰值）；
-  - `group.<组名>.low_kb`：某组的 `memory.low` 软保护线（默认 0）；组名必须出现在 `base_groups` 里，否则 `ValueError`。
+  - `link.zram_compress.<ZramCompressConfig 字段>`（7.27）：整机回收阶梯二的非线性 zram 压缩配置
+    `compress_ms_per_mb / incompressible_ms_per_mb / decompress_ms_per_mb / copy_ms_per_mb / order / some_per_compress_ms`
+    （`order ∈ {"adj", "cost"}`）；**要求基准 `link.zram_compress` 非 None**，否则 `ValueError`
+    （`link.zram_compress.* 轴需要 base link 已配置 zram_compress（ZramCompressConfig）`）。`compress_ms_per_mb` /
+    `incompressible_ms_per_mb` / `some_per_compress_ms` 只改非线性耗时 `global_zram_compress_ms` 与 some 反馈（回收行为
+    不变）；`decompress_ms_per_mb` / `copy_ms_per_mb` / `order` 在整机层不生效（整机回收没有换入模型、供体顺序仍是
+    `(−excess, 组配置顺序)`、组内成员仍是 `(−oom_score_adj, pid)`，见 knowledge/04 4.11 / 4.12 边界）；
+  - `group.<组名>.low_kb` / `group.<组名>.compressibility`：某组的 `memory.low` 软保护线（默认 0）或组级可压缩页比例
+    c（默认 1.0，7.27；c ∈ (0, 1]，只在基准 `link.zram_compress` 非 None 时影响整机回收的 `r_eff` 与非线性耗时，
+    `zram_compress=None` 时纯空转）；组名必须出现在 `base_groups` 里，否则 `ValueError`。
     组内限额 `high_kb / max_kb / oom_group` 不是本模块的轴（它们属于 `memcg_whatif.py`；组内回收对整机水位的影响
     已经体现在整机回收前的 `sim.free_kb` 里，要看它们请用 `memcg_whatif`）。
 - `run_memcg_global_grid(base_groups, members_factory, steps, axes, *, config=None, link=None, free_kb=0, max_points=256)`
@@ -28,7 +37,7 @@
   - 整机换出代价：`global_compress_ms`（换出压缩 CPU 耗时合计 ms）/ `global_swap_cost_some`（换出叠加到整机 some
     的增量合计百分点）/ `global_compress_ms_per_mb / global_swap_cost_some_per_mb`（本点两个系数快照）；
     `global_zram_compress_ms / global_zram_compress_cost_some`（7.26：非线性 zram 压缩耗时合计 ms 与对应
-    some 增量合计百分点；回放底座未配置 `link.zram_compress` 时恒 0.0，本轮也不提供 `link.zram_compress.*` 轴）；
+    some 增量合计百分点；回放底座未配置 `link.zram_compress` 时恒 0.0；7.27 起可用 `link.zram_compress.*` 轴扫这套配置）；
   - 整机 PSI：`sys_psi_some_avg10 / sys_psi_full_avg10 / sys_psi_peak_some_avg10 / sys_psi_peak_full_avg10`；
   - 供体计数：`global_donor_steps.<组名>`（该组被整机回收动过的步数）与 `global_donor_steps_total`（Σ 各组）；
   - 派生：`free_floor_kb / under_min_peak_kb / protected_steps_total`，以及 `first_under_min_step`（首次
@@ -40,8 +49,10 @@
 
 约束（都会抛 `ValueError`，信息里带出错的轴或组合）：
 - `axes` 不能为空；每个轴的取值不能为空；轴名归一后不能重复；总点数不能超过 `max_points`（默认 256）；
-- 轴名无法识别、`GlobalLinkConfig` 字段名不认识、组名不在 `base_groups` 里、组轴字段不是 `low_kb`；
-- 某个组合本身非法（如 `link.low_kb < link.min_kb`、`link.min_kb=-1`、`link.protect_low=1`、`group.bg.low_kb=-1`）时，
+- 轴名无法识别、`GlobalLinkConfig` 字段名不认识、`ZramCompressConfig` 字段名不认识、组名不在 `base_groups` 里、
+  组轴字段不是 `low_kb / compressibility`；
+- 某个组合本身非法（如 `link.low_kb < link.min_kb`、`link.min_kb=-1`、`link.protect_low=1`、`group.bg.low_kb=-1`、
+  `group.fg.compressibility=0`、`link.zram_compress.order="bad"`、扫 `link.zram_compress.*` 但基准 `link.zram_compress=None`）时，
   异常信息以 `参数组合 {...} 非法:` 开头，保留原始 `ValueError` 说明作为 `__cause__`。
 
 所有数值都是教学模型的确定性回放结果，不是真机标定。
@@ -49,12 +60,13 @@
 from __future__ import annotations
 
 import itertools
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from .memcg import MemcgCharge, MemcgConfig, MemcgGroupConfig, MemcgMember
 from .memcg_global import GlobalLinkConfig, MemcgGlobalLink
 from .memcg_whatif import flatten_memcg_summary
+from .zram_compress import ZramCompressConfig
 from .whatif_query import (
     best_point,
     find_point,
@@ -70,9 +82,11 @@ from .whatif_query import (
 )
 
 LINK_AXIS_PREFIX = "link."
+# 嵌套 zram 压缩配置的轴前缀（7.27：link.zram_compress.<ZramCompressConfig 字段>，要求基准 link.zram_compress 非 None）
+ZRAM_COMPRESS_AXIS_PREFIX = "link.zram_compress."
 GROUP_AXIS_PREFIX = "group."
 
-# GlobalLinkConfig 中可作为轴的字段（嵌套的 psi 配置不是轴）
+# GlobalLinkConfig 中可作为轴的字段（嵌套的 psi / zram_compress 配置不是直接轴：psi 不扫、zram_compress 走 link.zram_compress.<字段>）
 LINK_AXIS_FIELDS = frozenset(
     {
         "min_kb",
@@ -82,8 +96,10 @@ LINK_AXIS_FIELDS = frozenset(
         "swap_cost_some_per_mb",
     }
 )
-# 组轴只扫 memory.low：组内 high_kb / max_kb / oom_group 归 memcg_whatif 管
-GLOBAL_GROUP_FIELDS = frozenset({"low_kb"})
+# ZramCompressConfig 中可作为轴的字段（7.27，由 dataclass 字段自动推导：五系数 + order）
+ZRAM_COMPRESS_FIELDS = frozenset(f.name for f in fields(ZramCompressConfig))
+# 组轴：memory.low 与组级可压缩页比例 compressibility（7.27）；组内 high_kb / max_kb / oom_group 归 memcg_whatif 管
+GLOBAL_GROUP_FIELDS = frozenset({"low_kb", "compressibility"})
 
 # MemcgGlobalLink.summary() 里 sim.summary() 之外的整机联动键（原样搬进扁平化指标）
 GLOBAL_SUMMARY_KEYS = (
@@ -118,36 +134,50 @@ def parse_global_axis(name: str) -> Tuple[str, str, str]:
     """解析整机联动轴名，返回 `(kind, group, field)`。
 
     - `link.<字段>` → `("link", "", <min_kb|low_kb|protect_low|compress_ms_per_mb|swap_cost_some_per_mb>)`；
-    - `group.<组名>.low_kb` → `("group", <组名>, "low_kb")`；
+    - `link.zram_compress.<字段>` → `("zram_compress", "", <ZramCompressConfig 字段>)`（7.27：`compress_ms_per_mb /
+      incompressible_ms_per_mb / decompress_ms_per_mb / copy_ms_per_mb / order / some_per_compress_ms`）；
+    - `group.<组名>.low_kb` / `group.<组名>.compressibility` → `("group", <组名>, <low_kb|compressibility>)`；
     - 其他写法 → `ValueError`。
     """
     if not isinstance(name, str) or not name:
         raise ValueError(f"轴名必须是非空字符串，收到 {name!r}")
     if name.startswith(LINK_AXIS_PREFIX):
-        field = name[len(LINK_AXIS_PREFIX):]
-        if field not in LINK_AXIS_FIELDS:
+        rest = name[len(LINK_AXIS_PREFIX):]
+        if rest.startswith("zram_compress."):
+            field = rest[len("zram_compress."):]
+            if field not in ZRAM_COMPRESS_FIELDS:
+                raise ValueError(
+                    f"未知的 ZramCompressConfig 轴字段: {name}（支持 link.zram_compress.compress_ms_per_mb、"
+                    f"incompressible_ms_per_mb、decompress_ms_per_mb、copy_ms_per_mb、order 或 some_per_compress_ms）"
+                )
+            return "zram_compress", "", field
+        if rest not in LINK_AXIS_FIELDS:
             raise ValueError(
-                f"未知的 GlobalLinkConfig 轴字段: {name}（支持 link.min_kb、low_kb、protect_low、compress_ms_per_mb 或 swap_cost_some_per_mb）"
+                f"未知的 GlobalLinkConfig 轴字段: {name}（支持 link.min_kb、low_kb、protect_low、"
+                f"compress_ms_per_mb、swap_cost_some_per_mb，或嵌套的 link.zram_compress.<字段>）"
             )
-        return "link", "", field
+        return "link", "", rest
     if name.startswith(GROUP_AXIS_PREFIX):
         rest = name[len(GROUP_AXIS_PREFIX):]
         group, sep, field = rest.rpartition(".")
         if not sep or not group or field not in GLOBAL_GROUP_FIELDS:
             raise ValueError(
-                f"未知的组轴: {name}（本模块只扫 memory.low，写法 group.<组名>.low_kb）"
+                f"未知的组轴: {name}（本模块支持 group.<组名>.low_kb 与 group.<组名>.compressibility）"
             )
         return "group", group, field
     raise ValueError(
-        f"无法识别的轴名 {name!r}（支持 link.min_kb|low_kb|protect_low|compress_ms_per_mb|swap_cost_some_per_mb、group.<组名>.low_kb）"
+        f"无法识别的轴名 {name!r}（支持 link.min_kb|low_kb|protect_low|compress_ms_per_mb|swap_cost_some_per_mb、"
+        f"link.zram_compress.<字段>、group.<组名>.low_kb|compressibility）"
     )
 
 
 def canonical_global_axis_name(name: str) -> str:
-    """轴名的规范写法：`link.<字段>` 或 `group.<组名>.low_kb`。"""
+    """轴名的规范写法：`link.<字段>` / `link.zram_compress.<字段>` / `group.<组名>.<low_kb|compressibility>`。"""
     kind, group, field = parse_global_axis(name)
     if kind == "link":
         return f"{LINK_AXIS_PREFIX}{field}"
+    if kind == "zram_compress":
+        return f"{ZRAM_COMPRESS_AXIS_PREFIX}{field}"
     return f"{GROUP_AXIS_PREFIX}{group}.{field}"
 
 
@@ -156,24 +186,38 @@ def apply_global_axes(
     link: GlobalLinkConfig,
     params: Mapping[str, Any],
 ) -> Tuple[Tuple[MemcgGroupConfig, ...], GlobalLinkConfig]:
-    """按 `params`（轴名 → 值）替换整机联动配置与各组 `low_kb`，返回新的 `(groups, link)`，原对象不被修改。
+    """按 `params`（轴名 → 值）替换整机联动配置、嵌套的 zram 压缩配置与各组 `low_kb / compressibility`，
+    返回新的 `(groups, link)`，原对象不被修改。
 
     - `link.*` 轴写进 `GlobalLinkConfig`（`dataclasses.replace`，`__post_init__` 立即校验：`min_kb` / `low_kb` 为负、
       `low_kb < min_kb`、`protect_low` 非 bool、`compress_ms_per_mb` / `swap_cost_some_per_mb` 为负或 NaN 都会 `ValueError`）；
-    - `group.<组名>.low_kb` 只替换该组的 `low_kb`（为负 → `MemcgGroupConfig` 校验 `ValueError`）；组名不在
-      `groups` 里 → `ValueError`。
+    - `link.zram_compress.*` 轴（7.27）：要求 `link.zram_compress` 非 None（否则 `ValueError`
+      `link.zram_compress.* 轴需要 base link 已配置 zram_compress（ZramCompressConfig）`），对 `replace(link.zram_compress, ...)`
+      得到的 `ZramCompressConfig` 再走 `replace(link, zram_compress=...)` → `validate_zram_compress_config`（order 非法 /
+      系数为负或 NaN → `ValueError`）；
+    - `group.<组名>.low_kb` / `group.<组名>.compressibility` 只替换该组的对应字段（为负 / c 不在 (0, 1] →
+      `MemcgGroupConfig` 校验 `ValueError`）；组名不在 `groups` 里 → `ValueError`。
     """
     base_names = [g.name for g in groups]
     link_updates: Dict[str, Any] = {}
+    zram_updates: Dict[str, Any] = {}
     group_updates: Dict[str, Dict[str, Any]] = {}
     for name, value in params.items():
         kind, group, field = parse_global_axis(name)
         if kind == "link":
             link_updates[field] = value
+        elif kind == "zram_compress":
+            zram_updates[field] = value
         else:
             if group not in base_names:
                 raise ValueError(f"未知的组: {group!r}（可用的组: {', '.join(base_names)}）")
             group_updates.setdefault(group, {})[field] = value
+    if zram_updates:
+        if link.zram_compress is None:
+            raise ValueError(
+                "link.zram_compress.* 轴需要 base link 已配置 zram_compress（ZramCompressConfig）"
+            )
+        link_updates["zram_compress"] = replace(link.zram_compress, **zram_updates)
     lk = replace(link, **link_updates) if link_updates else link
     out: List[MemcgGroupConfig] = []
     for g in groups:
