@@ -10,9 +10,11 @@
   charge 到不可换出的 alpha_app），每轮断言 `(free 568, zram 332, swapped 600, donors ("alpha","beta"),
   some 18.0, zram_compress_ms 4.0, zram_compress_cost_some 16.0)`
 - memcg_global_zram_compress_cost_scan：走查 BS 底座上的 `link.low_kb [400, 500] × link.protect_low [True, False]`
-  代价-收益扫描 4 点，每轮断言 swapped `[298, 298, 300, 300]`、free_floor 全 400、zram_peak `[198, 198, 200, 200]`、
-  `zram_compress_ms [2.235, 2.235, 2.25, 2.25]`、`zram_compress_cost_some [8.94, 8.94, 9.0, 9.0]`、
-  some `[10.94, 10.94, 11.0, 11.0]`、protected `[1, 0, 1, 0]`
+  代价-收益扫描 4 点，每轮断言 swapped `[298, 298, 300, 449]`、free_floor `[400, 400, 400, 500]`、
+  zram_peak `[198, 198, 200, 249]`、`zram_compress_ms [2.235, 2.235, 2.25, 2.995]`、
+  `zram_compress_cost_some [8.94, 8.94, 9.0, 11.98]`、some（峰）`[10.94, 10.94, 11.0, 13.98]`、
+  protected `[1, 0, 1, 0]`、donor_steps `[1, 1, 1, 2]`（第 4 行 low 500 + 保护关：fg 只能换出 300、缺口递补给
+  bg（c=1.0）再按 r_eff 3.0 换 149 → 一步内混合两种压缩比：`2.25 + 0.745 = 2.995 ms` → `11.98` 点 → some 13.98）
 
 用法（在 code/python 目录下）:
     python benchmarks/bench_memcg_global_zram_compress.py
@@ -262,30 +264,43 @@ def bench_memcg_global_zram_compress_cost_scan() -> None:
         assert len(report) == 4
         assert report.axis_names == ("link.low_kb", "link.protect_low")
         swapped = [r.swapped_kb for r in report.rows]
-        assert swapped == [298, 298, 300, 300]
-        assert [r.free_floor_kb for r in report.rows] == [400, 400, 400, 400]
-        assert [r.zram_peak_kb for r in report.rows] == [198, 198, 200, 200]
-        assert [r.zram_compress_ms for r in report.rows] == [2.235, 2.235, 2.25, 2.25]
+        assert swapped == [298, 298, 300, 449]
+        assert [r.free_floor_kb for r in report.rows] == [400, 400, 400, 500]
+        assert [r.zram_peak_kb for r in report.rows] == [198, 198, 200, 249]
+        assert [r.zram_compress_ms for r in report.rows] == [
+            2.235,
+            2.235,
+            2.25,
+            2.995,
+        ]
         assert [r.zram_compress_cost_some for r in report.rows] == [
             8.94,
             8.94,
             9.0,
-            9.0,
+            11.98,
         ]
         assert [r.sys_psi_some_avg10 for r in report.rows] == [
             10.94,
             10.94,
             11.0,
-            11.0,
+            13.98,
         ]
         assert [r.sys_psi_peak_some_avg10 for r in report.rows] == [
             10.94,
             10.94,
             11.0,
-            11.0,
+            13.98,
         ]
         assert [r.protected_steps_total for r in report.rows] == [1, 0, 1, 0]
-        assert [r.donor_steps_total for r in report.rows] == [1, 1, 1, 1]
+        assert [r.donor_steps_total for r in report.rows] == [1, 1, 1, 2]
+        # 第 4 行（low 500 + 保护关）一步内混合两种压缩比：fg 300（2.25 ms）+ bg 149（0.745 ms）
+        row4 = report.find(500, False)
+        assert row4.swapped_kb == 449
+        assert row4.free_floor_kb == 500
+        assert row4.zram_peak_kb == 249
+        assert row4.zram_compress_ms == 2.995
+        assert row4.zram_compress_cost_some == 11.98
+        assert row4.sys_psi_some_avg10 == 13.98
         assert all(r.compress_ms == 0.0 and r.swap_cost_some == 0.0 for r in report.rows)
         assert all(r.under_min_steps == 0 and r.under_min_peak_kb == 0 for r in report.rows)
         assert all(r.sys_psi_full_avg10 == 0.0 for r in report.rows)
@@ -308,17 +323,19 @@ def bench_memcg_global_zram_compress_cost_scan() -> None:
         )
     elapsed = (time.perf_counter() - start) * 1000.0
 
-    assert swapped_total == 1196 * SCAN_ROUNDS
-    assert free_total == 1600 * SCAN_ROUNDS
-    assert zram_total == 796 * SCAN_ROUNDS
-    assert ms_total == round(8.97 * SCAN_ROUNDS, 3)
-    assert cost_some_total == round(35.88 * SCAN_ROUNDS, 3)
-    assert some_total == round(43.88 * SCAN_ROUNDS, 3)
+    assert swapped_total == 1345 * SCAN_ROUNDS
+    assert free_total == 1700 * SCAN_ROUNDS
+    assert zram_total == 845 * SCAN_ROUNDS
+    assert ms_total == round(9.715 * SCAN_ROUNDS, 3)
+    assert cost_some_total == round(38.86 * SCAN_ROUNDS, 3)
+    assert some_total == round(46.86 * SCAN_ROUNDS, 3)
     detail = (
         f"{SCAN_ROUNDS} iterations × 4-point cost-benefit scan on walkthrough BS base "
-        f"(low_kb [400,500] × protect_low [True,False], fg compressibility 0.5 + non-linear zram), "
+        f"(low_kb [400,500] × protect_low [True,False], fg compressibility 0.5 + non-linear zram; "
+        f"row 4 low 500 / protect off mixes fg 300 @1.5 + bg 149 @3.0), "
         f"avg {elapsed / SCAN_ROUNDS:.4f} ms/round; "
         f"swapped_kb per round={swapped_total // SCAN_ROUNDS} "
+        f"free_floor_kb per round={free_total // SCAN_ROUNDS} "
         f"zram_peak_kb per round={zram_total // SCAN_ROUNDS} "
         f"zram_compress_ms per round={ms_total / SCAN_ROUNDS:.3f} "
         f"zram_compress_cost_some per round={cost_some_total / SCAN_ROUNDS:.3f} "

@@ -6,6 +6,8 @@
 走查 BO（两组不同 c：alpha 1.0 / beta 0.5，含无 zram 对照）、走查 BP（线性代价 + 非线性 zram 代价叠加 + ok 步衰减）、
 走查 BQ（zram 上限饱和 → `under_min_kb` 缺口）、走查 BR（组内 high 回收不看 compressibility、不走非线性账本）、
 走查 BS（`memcg_global_cost_benefit` 行指标 + `flatten` / `run_memcg_global_grid` 两新键）、
+走查 BT（`low_kb=500` + `protect_low=False`：fg 只能换 300、缺口递补给 bg（c=1.0）再换 149，一步内混合两种压缩比
+2.25 + 0.745 = 2.995 ms，4 点扫描行顺序 [298, 298, 300, 449]）、
 `some_per_compress_ms=0` 不叠加不刷峰、`zram_compress=None` 时 `compressibility` 被忽略。
 
 数值全部由 `memcg.py` + `memcg_global.py` + `zram_compress.py` 的确定性规则手算，不依赖 pytest 以外任何库。
@@ -558,6 +560,74 @@ def test_walkthrough_bs_cost_benefit_rows_and_flatten():
     assert res.values("global_zram_compress_ms") == [2.25]
     assert res.values("global_zram_compress_cost_some") == [9.0]
     assert res.values("sys_psi_some_avg10") == [11.0]
+
+
+def test_walkthrough_bt_mixed_compressibility_donors_in_one_step():
+    """走查 BT：low 500 + `protect_low=False` → 供体 fg(900) → bg(600)：fg 只有 300 可按 r_eff 1.5 换出（cost 200，
+    free 400）仍差 100 → 缺口递补给 bg（c=1.0、r_eff 3.0、x_need 149、cost 49）→ free 500；一步内混合两种压缩比：
+    `zram_compress_ms = 2.25 + 0.745 = 2.995` → `11.98` 点 → some `2.0 + 11.98 = 13.98`。"""
+    link = MemcgGlobalLink(
+        _bn_groups(),
+        _bn_members(),
+        config=_bn_config(),
+        link=GlobalLinkConfig(
+            min_kb=200, low_kb=500, protect_low=False, zram_compress=_zc()
+        ),
+        free_kb=800,
+    )
+    step = link.step([MemcgCharge(302, anon_kb=500)], 0)
+    assert step.action == KSWAPD
+    assert (step.free_kb, step.zram_used_kb) == (500, 249)
+    assert (step.reclaimed_file_kb, step.swapped_kb) == (0, 449)
+    assert step.donor_groups == ("fg", "bg")
+    assert step.protected_groups == ()
+    assert step.under_min_kb == 0
+    assert (step.sys_psi_some_avg10, step.sys_psi_full_avg10) == (13.98, 0.0)
+    assert (step.compress_ms, step.swap_cost_some) == (0.0, 0.0)
+    assert (step.zram_compress_ms, step.zram_compress_cost_some) == (2.995, 11.98)
+    # 组快照仍是整机回收前时点：bg 600 / fg 900
+    assert (step.groups[0].usage_kb, step.groups[1].usage_kb) == (600, 900)
+
+    sm = link.summary()
+    assert sm["global_swapped_kb"] == 449
+    assert (sm["global_zram_compress_ms"], sm["global_zram_compress_cost_some"]) == (2.995, 11.98)
+    assert sm["sys_psi_some_avg10"] == 13.98
+    assert sm["sys_psi_peak_some_avg10"] == 13.98
+    assert sm["sys_psi_full_avg10"] == 0.0
+    assert sm["global_kswapd_steps"] == 1
+    assert sm["global_donor_steps"] == {"bg": 1, "fg": 1}
+    assert sm["zram_peak_kb"] == 249
+    # 整机回收后用量（summary 时点）：fg 900 − 300 = 600、bg 600 − 149 = 451；组内账仍不动
+    assert (sm["groups"]["bg"]["usage_kb"], sm["groups"]["fg"]["usage_kb"]) == (451, 600)
+    assert sm["groups"]["bg"]["swapped_kb"] == 0
+    assert sm["groups"]["fg"]["swapped_kb"] == 0
+    assert sm["groups"]["bg"]["compress_ms"] == 0.0
+    assert sm["groups"]["fg"]["psi_some_avg10"] == 0.0
+
+    # 4 点扫描（low_kb × protect_low）：第 4 行即本走查
+    report = run_memcg_global_cost_benefit_scan(
+        _bn_groups(),
+        _bn_members,
+        [(0, [MemcgCharge(302, anon_kb=500)])],
+        low_kb=(400, 500),
+        protect_low=(True, False),
+        config=_bn_config(),
+        link=GlobalLinkConfig(min_kb=200, low_kb=500, zram_compress=_zc()),
+        free_kb=800,
+    )
+    assert [r.swapped_kb for r in report.rows] == [298, 298, 300, 449]
+    assert [r.free_floor_kb for r in report.rows] == [400, 400, 400, 500]
+    assert [r.zram_peak_kb for r in report.rows] == [198, 198, 200, 249]
+    assert [r.zram_compress_ms for r in report.rows] == [2.235, 2.235, 2.25, 2.995]
+    assert [r.zram_compress_cost_some for r in report.rows] == [8.94, 8.94, 9.0, 11.98]
+    assert [r.sys_psi_some_avg10 for r in report.rows] == [10.94, 10.94, 11.0, 13.98]
+    assert [r.protected_steps_total for r in report.rows] == [1, 0, 1, 0]
+    assert [r.donor_steps_total for r in report.rows] == [1, 1, 1, 2]
+    row4 = report.find(500, False)
+    assert (row4.zram_compress_ms, row4.zram_compress_cost_some) == (2.995, 11.98)
+    assert report.pareto(("zram_compress_ms", "under_min_peak_kb")) == [
+        report.find(400, True)
+    ]
 
 
 def test_zram_some_zero_does_not_raise_peak():
