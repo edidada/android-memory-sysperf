@@ -727,8 +727,8 @@ def test_walkthrough_cg_zram_axis_validation_and_guards():
             max_points=2,
         )
 
-    # 旧可选轴与新轴混排时轴序仍固定：low → protect → compress_ms_per_mb → some_per_compress_ms →
-    # zram_compress.compress_ms_per_mb → group.fg.compressibility
+    # 旧可选轴与新轴混排时轴序仍固定：low → protect → compress_ms_per_mb →
+    # zram_compress.compress_ms_per_mb → zram_compress.some_per_compress_ms → group.fg.compressibility
     mixed = _scan(
         low_kb=(500,),
         protect_low=(True,),
@@ -742,8 +742,8 @@ def test_walkthrough_cg_zram_axis_validation_and_guards():
         "link.low_kb",
         "link.protect_low",
         "link.compress_ms_per_mb",
-        "link.zram_compress.some_per_compress_ms",
         "link.zram_compress.compress_ms_per_mb",
+        "link.zram_compress.some_per_compress_ms",
         "group.fg.compressibility",
     )
     # 线性 compress_ms = round(300 × 4 / 1024, 3) = 1.172（只记账、不改 PSI）；非线性仍 2.25 ms（b=5.12 不变）；
