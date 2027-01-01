@@ -131,6 +131,8 @@ def test_cost_benefit_swap_in_axes_validation():
         "zram_compress_incompressible_ms_per_mb",
         "zram_compress_decompress_ms_per_mb",
         "zram_compress_copy_ms_per_mb",
+        # 7.22：末尾追加 zram 压缩 CPU → some 反馈系数轴（可选轴 14 → 15）
+        "zram_compress_some_per_compress_ms",
     )
     base = _cfg()
     # 4 个换入轴的取值序列不能为空

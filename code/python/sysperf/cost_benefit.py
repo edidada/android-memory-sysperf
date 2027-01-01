@@ -1,6 +1,6 @@
-"""代价-收益联合扫描预设：`some_threshold × swap_cost_some_per_mb`（可加 zram / 反压余量 / `swap_in.*` / `swap_in_heat.*` / `zram_compress.*` 轴）的帕累托网格。
+"""代价-收益联合扫描预设：`some_threshold × swap_cost_some_per_mb`（可加 zram / 反压余量 / `swap_in.*` / `swap_in_heat.*` / `zram_compress.*` 轴，含 `zram_compress.some_per_compress_ms` 压缩 CPU → some 反馈轴）的帕累托网格。
 
-对应知识点：`knowledge/12-end-to-end-reclaim-simulation.md` 第 7.10、7.12、7.14、7.15、7.16、7.18、7.20 节。
+对应知识点：`knowledge/12-end-to-end-reclaim-simulation.md` 第 7.10、7.12、7.14、7.15、7.16、7.18、7.20、7.21、7.22 节。
 
 第 7.8 节的 `lmkd_whatif.run_grid` 是通用笛卡尔积扫描；调 PSI 反压时最常问的一个具体问题是：
 **「把 some_threshold 调低换来更低的 some 峰值，要付出多少换出压缩代价？把换出代价系数算进来之后，这个收益还剩多少？」**
@@ -20,10 +20,13 @@
   原始匿名页的比例）；任一热度轴传入时要求 `base.swap_in_heat` 非 None（`SwapInHeatConfig`），否则 `run_grid`
   抛 `swap_in_heat.* 轴需要 base 配置已设置 swap_in_heat（SwapInHeatConfig）`；热度模式是事件驱动的，
   `steps` 需用三元组 `(ts_ms, alloc_kb, accesses)`（7.18 节）带访问事件才能换入；
-- 再可选追加五个 zram 非线性压缩轴（7.20 节，接在 `swap_in_heat.fault_rate` 之后，按此顺序）：
-  `zram_compress.order`（换出排序 `"adj"` / `"cost"`）、`zram_compress.compress_ms_per_mb`、
-  `zram_compress.incompressible_ms_per_mb`、`zram_compress.decompress_ms_per_mb`、
-  `zram_compress.copy_ms_per_mb`；任一 zram 压缩轴传入时要求 `base.zram_compress` 非 None
+- 再可选追加六个 zram 非线性压缩轴（7.20 节五个 + 7.22 节 `some_per_compress_ms`，接在
+  `swap_in_heat.fault_rate` 之后，按此顺序）：`zram_compress.order`（换出排序 `"adj"` / `"cost"`）、
+  `zram_compress.compress_ms_per_mb`、`zram_compress.incompressible_ms_per_mb`、
+  `zram_compress.decompress_ms_per_mb`、`zram_compress.copy_ms_per_mb`、
+  `zram_compress.some_per_compress_ms`（7.22 节：压缩耗时反馈到 PSI some 的系数，扫出 > 0 的值时还要求
+  `base.psi` 非 None，否则该组合被 `run_grid` 包成 `参数组合 {...} 非法: zram_compress.some_per_compress_ms > 0
+  需要同时启用 psi（...）`）；任一 zram 压缩轴传入时要求 `base.zram_compress` 非 None
   （`ZramCompressConfig`），否则 `run_grid` 抛
   `zram_compress.* 轴需要 base 配置已设置 zram_compress（ZramCompressConfig）`；
 - `CostBenefitRow` 把每个点的 `summary()` 里代价 / 收益相关的字段展开成一行：
@@ -38,11 +41,13 @@
   `swap_in_heat_*` 轴快照（`swap_in_heat_decay / swap_in_heat_fault_rate`，未扫该轴时取 `base.swap_in_heat`
   的值，`base.swap_in_heat is None` 时取 `SwapInHeatConfig()` 默认值 0.5 / 0.5）；
   zram 非线性压缩侧（第 7.20 节）`zram_compress_ms`（`summary()["zram_compress_ms"]`，非线性压缩耗时合计）与
-  `zram_decompress_ms`（`summary()["zram_decompress_ms"]`，换入解压 + 拷贝耗时合计），未设 `base.zram_compress`
-  时两者恒 0.0；行末另存本点五个 zram 压缩轴快照（`zram_compress_order / zram_compress_compress_ms_per_mb /
-  zram_compress_incompressible_ms_per_mb / zram_compress_decompress_ms_per_mb / zram_compress_copy_ms_per_mb`，
+  `zram_decompress_ms`（`summary()["zram_decompress_ms"]`，换入解压 + 拷贝耗时合计）与
+  `zram_compress_cost_some`（7.22 节，`summary()["zram_compress_cost_some"]`，压缩耗时折成 some 的累计增量），
+  未设 `base.zram_compress` 时三者恒 0.0；行末另存本点六个 zram 压缩轴快照（`zram_compress_order /
+  zram_compress_compress_ms_per_mb / zram_compress_incompressible_ms_per_mb /
+  zram_compress_decompress_ms_per_mb / zram_compress_copy_ms_per_mb / zram_compress_some_per_compress_ms`，
   未扫该轴时取 `base.zram_compress` 的值，`base.zram_compress is None` 时取 `ZramCompressConfig()` 默认值
-  `"adj"` / 0.0 / 0.0 / 0.0 / 0.0）；
+  `"adj"` / 0.0 / 0.0 / 0.0 / 0.0 / 0.0）；
 - `CostBenefitReport.pareto(metrics, maximize=())` 求多指标帕累托前沿（默认所有指标按「越小越好」，
   `maximize` 里的指标「越大越好」；不被任何其他点支配）——直接委托公共查询层 `whatif_query.pareto`；
 - `CostBenefitReport.score(weights, *, maximize=())` 对行做 min–max 归一化加权评分排名——直接委托
@@ -96,6 +101,8 @@ COST_METRICS: Tuple[str, ...] = (
     "kills",
     "zram_compress_ms",
     "zram_decompress_ms",
+    # 7.22：压缩 CPU → some 反馈代价（summary()["zram_compress_cost_some"]）
+    "zram_compress_cost_some",
 )
 
 SOME_THRESHOLD_AXIS = "backpressure.some_threshold"
@@ -114,6 +121,8 @@ ZRAM_COMPRESS_COMPRESS_AXIS = "zram_compress.compress_ms_per_mb"
 ZRAM_COMPRESS_INCOMPRESSIBLE_AXIS = "zram_compress.incompressible_ms_per_mb"
 ZRAM_COMPRESS_DECOMPRESS_AXIS = "zram_compress.decompress_ms_per_mb"
 ZRAM_COMPRESS_COPY_AXIS = "zram_compress.copy_ms_per_mb"
+# 7.22：zram 压缩 CPU 代价反馈成 PSI some 的系数（第 15 个可选轴）
+ZRAM_COMPRESS_SOME_AXIS = "zram_compress.some_per_compress_ms"
 
 # report.find 里按固定顺序列出 / 补全的「可选轴」（行字段名 = 去掉前缀后的轴名）
 OPTIONAL_AXES: Tuple[str, ...] = (
@@ -131,6 +140,8 @@ OPTIONAL_AXES: Tuple[str, ...] = (
     "zram_compress_incompressible_ms_per_mb",
     "zram_compress_decompress_ms_per_mb",
     "zram_compress_copy_ms_per_mb",
+    # 7.22：zram 压缩 CPU → some 反馈系数轴（可选轴 14 → 15）
+    "zram_compress_some_per_compress_ms",
 )
 
 
@@ -173,6 +184,9 @@ class CostBenefitRow:
     zram_compress_incompressible_ms_per_mb: float = 0.0  # 本点不可压缩页尝试压缩系数（同上）
     zram_compress_decompress_ms_per_mb: float = 0.0  # 本点可压缩页解压系数（同上）
     zram_compress_copy_ms_per_mb: float = 0.0  # 本点不可压缩页拷贝系数（同上）
+    # 7.22：zram 压缩 CPU → some 反馈侧（来自 summary() 同名键；未设 base.zram_compress / 系数 0 恒 0.0）与第 6 个轴快照
+    zram_compress_cost_some: float = 0.0  # 压缩耗时折成 some 的累计增量（summary()["zram_compress_cost_some"]）
+    zram_compress_some_per_compress_ms: float = 0.0  # 本点压缩 CPU → some 反馈系数（未扫取 base.zram_compress / 默认 0.0）
 
     @property
     def total_reclaimed_kb(self) -> int:
@@ -219,6 +233,8 @@ class CostBenefitReport:
     zram_compress_incompressible_ms_per_mb: Tuple[float, ...] = ()
     zram_compress_decompress_ms_per_mb: Tuple[float, ...] = ()
     zram_compress_copy_ms_per_mb: Tuple[float, ...] = ()
+    # 7.22：压缩 CPU → some 反馈系数轴
+    zram_compress_some_per_compress_ms: Tuple[float, ...] = ()
 
     def __len__(self) -> int:
         return len(self.rows)
@@ -242,12 +258,13 @@ class CostBenefitReport:
         zram_compress_incompressible_ms_per_mb: Optional[float] = None,
         zram_compress_decompress_ms_per_mb: Optional[float] = None,
         zram_compress_copy_ms_per_mb: Optional[float] = None,
+        zram_compress_some_per_compress_ms: Optional[float] = None,
     ) -> CostBenefitRow:
-        """按 `(some_threshold, swap_cost_some_per_mb[, 14 个可选轴])` 查点。
+        """按 `(some_threshold, swap_cost_some_per_mb[, 15 个可选轴])` 查点。
 
         - 只给部分键时要求匹配唯一：无匹配抛 `KeyError`，匹配到多个点抛 `ValueError`
           （提示补全 `OPTIONAL_AXES` 里未给的轴，含 4 个 `swap_in_*` 轴、2 个 `swap_in_heat_*` 轴与
-          5 个 `zram_compress_*` 轴）。
+          6 个 `zram_compress_*` 轴，7.22 起含 `zram_compress_some_per_compress_ms`）。
         """
         wanted: Dict[str, Any] = {
             "some_threshold": some_threshold,
@@ -268,6 +285,7 @@ class CostBenefitReport:
             "zram_compress_incompressible_ms_per_mb": zram_compress_incompressible_ms_per_mb,
             "zram_compress_decompress_ms_per_mb": zram_compress_decompress_ms_per_mb,
             "zram_compress_copy_ms_per_mb": zram_compress_copy_ms_per_mb,
+            "zram_compress_some_per_compress_ms": zram_compress_some_per_compress_ms,
         }
         for name in OPTIONAL_AXES:
             value = optional_values[name]
@@ -428,6 +446,11 @@ def _row_from_point(point: WhatIfPoint, base: SimConfig) -> CostBenefitRow:
         zram_compress_copy_ms_per_mb=params.get(
             ZRAM_COMPRESS_COPY_AXIS, _zram_compress_base(base, "copy_ms_per_mb")
         ),
+        zram_compress_cost_some=summary["zram_compress_cost_some"],
+        zram_compress_some_per_compress_ms=params.get(
+            ZRAM_COMPRESS_SOME_AXIS,
+            _zram_compress_base(base, "some_per_compress_ms"),
+        ),
     )
 
 
@@ -454,10 +477,11 @@ def run_cost_benefit_scan(
     zram_compress_incompressible_ms_per_mb: Optional[Sequence[float]] = None,
     zram_compress_decompress_ms_per_mb: Optional[Sequence[float]] = None,
     zram_compress_copy_ms_per_mb: Optional[Sequence[float]] = None,
+    zram_compress_some_per_compress_ms: Optional[Sequence[float]] = None,
     free_kb: Optional[int] = None,
     max_points: int = 256,
 ) -> CostBenefitReport:
-    """代价-收益联合扫描预设：`backpressure.some_threshold` × `swap_cost.swap_cost_some_per_mb`（+ 可选十四轴）。
+    """代价-收益联合扫描预设：`backpressure.some_threshold` × `swap_cost.swap_cost_some_per_mb`（+ 可选十五轴）。
 
     - 要求 `base.psi_backpressure` 与 `base.swap_cost` 均已设置（反压阈值 + 换出代价模型），否则 `ValueError`；
     - 取值序列都不能为空（`ValueError("some_thresholds 不能为空" / "swap_cost_some_per_mb 不能为空" /
@@ -481,11 +505,17 @@ def run_cost_benefit_scan(
       `zram_compress_incompressible_ms_per_mb` / `zram_compress_decompress_ms_per_mb` /
       `zram_compress_copy_ms_per_mb`（7.20 节）默认 `None` = 不扫（行字段取 `base.zram_compress` 的值，
       `base.zram_compress is None` 时取 `ZramCompressConfig()` 默认值 `"adj"` / 0.0 / 0.0 / 0.0 / 0.0）；
-      传入后接在 `swap_in_heat.fault_rate` 之后按上述顺序追加为最内层轴（轴名 `zram_compress.order` /
+      传入后接在 `swap_in_heat.fault_rate` 之后按上述顺序追加为更内层轴（轴名 `zram_compress.order` /
       `zram_compress.compress_ms_per_mb` / `zram_compress.incompressible_ms_per_mb` /
       `zram_compress.decompress_ms_per_mb` / `zram_compress.copy_ms_per_mb`）；任一 zram 压缩轴传入时要求
       `base.zram_compress` 非 None，否则 `run_grid` 抛
       `zram_compress.* 轴需要 base 配置已设置 zram_compress（ZramCompressConfig）`；
+    - 第 6 个 zram 压缩轴 `zram_compress_some_per_compress_ms`（7.22 节：压缩耗时反馈到 PSI some 的系数）默认
+      `None` = 不扫（行字段快照取 `base.zram_compress.some_per_compress_ms`，`base.zram_compress is None` 时取
+      `ZramCompressConfig()` 默认值 0.0）；传入后接在 `zram_compress.copy_ms_per_mb` 之后作为最内层轴
+      （轴名 `zram_compress.some_per_compress_ms`）；要求 `base.zram_compress` 非 None（同上前提），
+      且扫出的取值 > 0 时还要求 `base.psi` 非 None，否则该组合被包成
+      `参数组合 {...} 非法: zram_compress.some_per_compress_ms > 0 需要同时启用 psi（...）`；
     - 其余校验（`max_points`、字段非法取值包装成 `参数组合 {...} 非法:`）复用 `lmkd_whatif.run_grid`。
     """
     if base.psi_backpressure is None:
@@ -570,6 +600,11 @@ def run_cost_benefit_scan(
         zc_copy = tuple(zram_compress_copy_ms_per_mb)
         if not zc_copy:
             raise ValueError("zram_compress_copy_ms_per_mb 不能为空")
+    zc_some: Tuple[float, ...] = ()
+    if zram_compress_some_per_compress_ms is not None:
+        zc_some = tuple(zram_compress_some_per_compress_ms)
+        if not zc_some:
+            raise ValueError("zram_compress_some_per_compress_ms 不能为空")
     axes: Dict[str, Sequence[Any]] = {
         SOME_THRESHOLD_AXIS: thresholds,
         SWAP_COST_AXIS: costs,
@@ -602,6 +637,8 @@ def run_cost_benefit_scan(
         axes[ZRAM_COMPRESS_DECOMPRESS_AXIS] = zc_decompress
     if zc_copy:
         axes[ZRAM_COMPRESS_COPY_AXIS] = zc_copy
+    if zc_some:
+        axes[ZRAM_COMPRESS_SOME_AXIS] = zc_some
     grid = run_grid(
         base,
         processes_factory,
@@ -630,4 +667,5 @@ def run_cost_benefit_scan(
         zram_compress_incompressible_ms_per_mb=zc_incompressible,
         zram_compress_decompress_ms_per_mb=zc_decompress,
         zram_compress_copy_ms_per_mb=zc_copy,
+        zram_compress_some_per_compress_ms=zc_some,
     )

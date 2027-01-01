@@ -17,8 +17,8 @@
 - 走查 AE（`decompress_ms_per_mb × copy_ms_per_mb`，走查 AB 单进程 c=0.5 + swap_in）：账本恒
   `swapped 402 / zram 202 / compress 3.015 / swap_in 100 / 25 页 / min_free 500`，`zram_decompress_ms =
   [0.0, 0.025, 0.25, 0.275]`；
-- `cost_benefit`：`OPTIONAL_AXES` 14 项（末尾 5 个 zram 轴）、`COST_METRICS` 8 项（末尾 `zram_compress_ms /
-  zram_decompress_ms`）、`CostBenefitRow` 新字段默认值；
+- `cost_benefit`：`OPTIONAL_AXES` 15 项（末尾 6 个 zram 轴，7.22 起加 `zram_compress_some_per_compress_ms`）、
+  `COST_METRICS` 9 项（末尾 `zram_compress_ms / zram_decompress_ms / zram_compress_cost_some`）、`CostBenefitRow` 新字段默认值；
 - 走查 AF（cost_benefit `zram_compress_order × zram_compress_compress_ms_per_mb`）：4 行 `swapped_kb =
   [300, 300, 150, 150]`、`zram_peak_kb = [200, 200, 50, 50]`、`zram_compress_ms = [1.5, 2.25, 0.0, 0.75]`、
   `peak_some` 恒 8.0、`compress_ms` 恒 0.0（swap_cost 系数全 0）、轴快照与 `find`（唯一定位 / 歧义提示 /
@@ -71,6 +71,8 @@ ZRAM_AXES_TAIL = (
     "zram_compress_incompressible_ms_per_mb",
     "zram_compress_decompress_ms_per_mb",
     "zram_compress_copy_ms_per_mb",
+    # 7.22：压缩 CPU → some 反馈系数轴接在 zram 块末尾
+    "zram_compress_some_per_compress_ms",
 )
 
 
@@ -415,7 +417,7 @@ def test_cost_benefit_constants_and_row_defaults():
         "swap_in_heat_decay",
         "swap_in_heat_fault_rate",
     ) + ZRAM_AXES_TAIL
-    assert len(OPTIONAL_AXES) == 14
+    assert len(OPTIONAL_AXES) == 15
     assert COST_METRICS == (
         "peak_some",
         "compress_ms",
@@ -425,10 +427,11 @@ def test_cost_benefit_constants_and_row_defaults():
         "kills",
         "zram_compress_ms",
         "zram_decompress_ms",
+        "zram_compress_cost_some",
     )
     row_fields = {f.name for f in fields(CostBenefitRow)}
     assert set(OPTIONAL_AXES) <= row_fields
-    assert {"zram_compress_ms", "zram_decompress_ms"} <= row_fields
+    assert {"zram_compress_ms", "zram_decompress_ms", "zram_compress_cost_some"} <= row_fields
 
     row = CostBenefitRow(
         some_threshold=100.0,
@@ -449,6 +452,9 @@ def test_cost_benefit_constants_and_row_defaults():
     assert row.zram_compress_incompressible_ms_per_mb == 0.0
     assert row.zram_compress_decompress_ms_per_mb == 0.0
     assert row.zram_compress_copy_ms_per_mb == 0.0
+    # 7.22：新增指标 / 轴快照默认值
+    assert row.zram_compress_cost_some == 0.0
+    assert row.zram_compress_some_per_compress_ms == 0.0
 
 
 def _cb_cfg(**overrides) -> SimConfig:

@@ -460,6 +460,8 @@ def test_cost_benefit_row_swap_in_metrics():
         # 7.20：末尾追加两个 zram 非线性压缩耗时指标
         "zram_compress_ms",
         "zram_decompress_ms",
+        # 7.22：末尾追加 zram 压缩 CPU → some 反馈代价指标
+        "zram_compress_cost_some",
     )
 
     # 走查 L：开启 swap_in（fault 200 / decompress 5.12 / cost_some 0.0）
