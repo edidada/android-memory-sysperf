@@ -195,7 +195,7 @@ def bench_whatif_query_pivot_n() -> None:
     assert abs(total - per_round * iterations) < 1e-6
     detail = (
         f"{iterations} iterations x (pivot_n 1/2/3/4 axes on 16-point grid), "
-        f"avg {elapsed / iterations:.1f} us/round; "
+        f"avg {elapsed / iterations * 1000.0:.1f} us/round; "
         f"cells=2/4/8/16 a0_mean=556.0 ab00=551.0 sum={per_round * iterations:.0f}"
     )
     check_budget(
@@ -232,7 +232,7 @@ def bench_whatif_query_pareto_score() -> None:
     assert total_y == 15 * iterations
     detail = (
         f"{iterations} iterations x (pareto 2 metrics + score 2 metrics on 16-point grid), "
-        f"avg {elapsed / iterations:.2f} us/round; "
+        f"avg {elapsed / iterations * 1000.0:.2f} us/round; "
         f"front_y=[1, 2, 12] front_sum=15 best_score=0.009901 worst_score=1.990099 "
         f"total_front_y={total_y}"
     )
@@ -298,7 +298,7 @@ def bench_whatif_query_shared_results() -> None:
     detail = (
         f"{iterations} iterations x (memcg walk O 6+8 points: pivot_n 2/1/3 axes + pareto + score; "
         f"lmkd walk H 8 points: pivot_n 2/1 axes + marginal + pareto + find), "
-        f"avg {elapsed / iterations:.1f} us/round; "
+        f"avg {elapsed / iterations * 1000.0:.1f} us/round; "
         f"memcg_cell=3350.0 memcg_marg=3125.0 lmkd_cell=333.5 lmkd_front=4 "
         f"sum={per_round * iterations:.0f}"
     )
