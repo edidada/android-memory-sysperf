@@ -1,6 +1,6 @@
-"""代价-收益联合扫描预设：`some_threshold × swap_cost_some_per_mb`（可加 zram / 反压余量轴）的帕累托网格。
+"""代价-收益联合扫描预设：`some_threshold × swap_cost_some_per_mb`（可加 zram / 反压余量 / `swap_in.*` 轴）的帕累托网格。
 
-对应知识点：`knowledge/12-end-to-end-reclaim-simulation.md` 第 7.10、7.12、7.14、7.15 节。
+对应知识点：`knowledge/12-end-to-end-reclaim-simulation.md` 第 7.10、7.12、7.14、7.15、7.16 节。
 
 第 7.8 节的 `lmkd_whatif.run_grid` 是通用笛卡尔积扫描；调 PSI 反压时最常问的一个具体问题是：
 **「把 some_threshold 调低换来更低的 some 峰值，要付出多少换出压缩代价？把换出代价系数算进来之后，这个收益还剩多少？」**
@@ -10,12 +10,19 @@
   配合 `base.swap_cost` 的 `compress_ms_per_mb` 与 `scope`），并可选追加三个轴（按此顺序，前两轴保持在外层）：
   `backpressure.target_margin_kb`（反压余量，7.12 节）、`sim.zram_limit_kb`（zram 上限）、
   `sim.compress_ratio`（压缩比）；
+- 再可选追加四个换入轴（7.16 节，接在 `sim.compress_ratio` 之后，按此顺序）：
+  `swap_in.page_kb`（页大小，只改 `swap_in_pages` 口径）、`swap_in.fault_kb_per_step`（每步换入预算）、
+  `swap_in.decompress_ms_per_mb`（解压耗时系数）、`swap_in.cost_some_per_mb`（换入 some 代价系数）；
+  任一换入轴传入时要求 `base.swap_in` 非 None（`SwapInConfig`），否则 `run_grid` 抛
+  `swap_in.* 轴需要 base 配置已设置 swap_in（SwapInConfig）`；
 - `CostBenefitRow` 把每个点的 `summary()` 里代价 / 收益相关的字段展开成一行：
   收益侧 `peak_some`（some 峰值，越低越好）、`swapped_kb` / `backpressure_swapped_kb` / `reclaimed_file_kb`；
   代价侧 `compress_ms`（`swap_compress_ms` 全部换出压缩耗时）、`backpressure_compress_ms`（反压部分）、`kills`；
   zram 侧 `zram_limit_kb` / `compress_ratio`（本点轴取值，未扫该轴时取 `base` 值）、`zram_peak_kb` / `zram_used_kb`；
   swap-in 侧（第 7.14 节，`base.swap_in` 启用且发生换入时非零）`swap_in_kb` / `swap_in_pages` / `swap_in_ms` /
-  `swap_in_cost_some` / `swap_in_steps`（来自 `summary()` 同名键，未启用时恒为 0）；
+  `swap_in_cost_some` / `swap_in_steps`（来自 `summary()` 同名键，未启用时恒为 0）；行末另存本点四个
+  `swap_in_*` 轴快照（`swap_in_page_kb / swap_in_fault_kb_per_step / swap_in_decompress_ms_per_mb /
+  swap_in_cost_some_per_mb`，未扫该轴时取 `base.swap_in` 的值，`base.swap_in is None` 时取 `SwapInConfig()` 默认值）；
 - `CostBenefitReport.pareto(metrics, maximize=())` 求多指标帕累托前沿（默认所有指标按「越小越好」，
   `maximize` 里的指标「越大越好」；不被任何其他点支配）——直接委托公共查询层 `whatif_query.pareto`；
 - `CostBenefitReport.score(weights, *, maximize=())` 对行做 min–max 归一化加权评分排名——直接委托
@@ -34,6 +41,7 @@ from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Seque
 
 from .lmkd_whatif import WhatIfPoint, WhatIfResult, run_grid
 from .reclaim_sim import SimConfig, SimProcess
+from .swapin import SwapInConfig
 from .whatif_query import (
     pareto as pareto_query,
     score as score_query,
@@ -71,6 +79,21 @@ SWAP_COST_AXIS = "swap_cost.swap_cost_some_per_mb"
 TARGET_MARGIN_AXIS = "backpressure.target_margin_kb"
 ZRAM_LIMIT_AXIS = "sim.zram_limit_kb"
 COMPRESS_RATIO_AXIS = "sim.compress_ratio"
+SWAP_IN_PAGE_AXIS = "swap_in.page_kb"
+SWAP_IN_FAULT_AXIS = "swap_in.fault_kb_per_step"
+SWAP_IN_DECOMPRESS_AXIS = "swap_in.decompress_ms_per_mb"
+SWAP_IN_COST_SOME_AXIS = "swap_in.cost_some_per_mb"
+
+# report.find 里按固定顺序列出 / 补全的「可选轴」（行字段名 = 去掉前缀后的轴名）
+OPTIONAL_AXES: Tuple[str, ...] = (
+    "target_margin_kb",
+    "zram_limit_kb",
+    "compress_ratio",
+    "swap_in_page_kb",
+    "swap_in_fault_kb_per_step",
+    "swap_in_decompress_ms_per_mb",
+    "swap_in_cost_some_per_mb",
+)
 
 
 @dataclass(frozen=True)
@@ -97,6 +120,10 @@ class CostBenefitRow:
     swap_in_ms: float = 0.0  # 换入解压耗时合计 ms（summary()["swap_in_ms"]）
     swap_in_cost_some: float = 0.0  # 换入代价叠加到 some 的增量合计（summary()["swap_in_cost_some"]）
     swap_in_steps: int = 0  # 发生换入的步数（summary()["swap_in_steps"]）
+    swap_in_page_kb: int = 4  # 本点换入页大小 kB（未扫 swap_in.page_kb 时取 base.swap_in / 默认 4）
+    swap_in_fault_kb_per_step: int = 0  # 本点每步换入预算 kB（未扫该轴时取 base.swap_in / 默认 0）
+    swap_in_decompress_ms_per_mb: float = 0.0  # 本点换入解压耗时系数（未扫该轴时取 base.swap_in / 默认 0.0）
+    swap_in_cost_some_per_mb: float = 0.0  # 本点换入 some 代价系数（未扫该轴时取 base.swap_in / 默认 0.0）
 
     @property
     def total_reclaimed_kb(self) -> int:
@@ -122,7 +149,7 @@ def _row_metric(row: CostBenefitRow, name: str) -> float:
 class CostBenefitReport:
     """`run_cost_benefit_scan` 的返回值：原始网格 + 展开后的代价-收益行。
 
-    新增三个可选轴只记录「本次扫描传入的取值序列」，未扫描的轴为 `()`（对应行字段取 `base` 的值）。
+    可选轴字段只记录「本次扫描传入的取值序列」，未扫描的轴为 `()`（对应行字段取 `base` 的值）。
     """
 
     grid: WhatIfResult
@@ -132,6 +159,10 @@ class CostBenefitReport:
     target_margin_kb: Tuple[int, ...] = ()
     zram_limit_kb: Tuple[int, ...] = ()
     compress_ratio: Tuple[float, ...] = ()
+    swap_in_page_kb: Tuple[int, ...] = ()
+    swap_in_fault_kb_per_step: Tuple[int, ...] = ()
+    swap_in_decompress_ms_per_mb: Tuple[float, ...] = ()
+    swap_in_cost_some_per_mb: Tuple[float, ...] = ()
 
     def __len__(self) -> int:
         return len(self.rows)
@@ -144,22 +175,33 @@ class CostBenefitReport:
         target_margin_kb: Optional[int] = None,
         zram_limit_kb: Optional[int] = None,
         compress_ratio: Optional[float] = None,
+        swap_in_page_kb: Optional[int] = None,
+        swap_in_fault_kb_per_step: Optional[int] = None,
+        swap_in_decompress_ms_per_mb: Optional[float] = None,
+        swap_in_cost_some_per_mb: Optional[float] = None,
     ) -> CostBenefitRow:
-        """按 `(some_threshold, swap_cost_some_per_mb[, target_margin_kb, zram_limit_kb, compress_ratio])` 查点。
+        """按 `(some_threshold, swap_cost_some_per_mb[, 7 个可选轴])` 查点。
 
         - 只给部分键时要求匹配唯一：无匹配抛 `KeyError`，匹配到多个点抛 `ValueError`
-          （提示补全 `target_margin_kb / zram_limit_kb / compress_ratio` 中未给的轴）。
+          （提示补全 `OPTIONAL_AXES` 里未给的轴，含 4 个 `swap_in_*` 轴）。
         """
         wanted: Dict[str, Any] = {
             "some_threshold": some_threshold,
             "swap_cost_some_per_mb": swap_cost_some_per_mb,
         }
-        if target_margin_kb is not None:
-            wanted["target_margin_kb"] = target_margin_kb
-        if zram_limit_kb is not None:
-            wanted["zram_limit_kb"] = zram_limit_kb
-        if compress_ratio is not None:
-            wanted["compress_ratio"] = compress_ratio
+        optional_values: Dict[str, Any] = {
+            "target_margin_kb": target_margin_kb,
+            "zram_limit_kb": zram_limit_kb,
+            "compress_ratio": compress_ratio,
+            "swap_in_page_kb": swap_in_page_kb,
+            "swap_in_fault_kb_per_step": swap_in_fault_kb_per_step,
+            "swap_in_decompress_ms_per_mb": swap_in_decompress_ms_per_mb,
+            "swap_in_cost_some_per_mb": swap_in_cost_some_per_mb,
+        }
+        for name in OPTIONAL_AXES:
+            value = optional_values[name]
+            if value is not None:
+                wanted[name] = value
         matched = [
             row
             for row in self.rows
@@ -169,11 +211,7 @@ class CostBenefitReport:
             given = ", ".join(f"{name}={value!r}" for name, value in wanted.items())
             raise KeyError(f"没有 {given} 的点")
         if len(matched) > 1:
-            rest = [
-                name
-                for name in ("target_margin_kb", "zram_limit_kb", "compress_ratio")
-                if name not in wanted
-            ]
+            rest = [name for name in OPTIONAL_AXES if name not in wanted]
             raise ValueError(
                 f"{wanted} 匹配到 {len(matched)} 个点，请补全其余轴: {', '.join(rest)}"
             )
@@ -233,6 +271,12 @@ class CostBenefitReport:
         )
 
 
+def _swap_in_base(base: SimConfig, field: str) -> Any:
+    """本点未扫的 `swap_in.*` 轴取值：取 `base.swap_in` 的字段值，`base.swap_in is None` 时取 `SwapInConfig()` 默认值。"""
+    cfg = base.swap_in if base.swap_in is not None else SwapInConfig()
+    return getattr(cfg, field)
+
+
 def _row_from_point(point: WhatIfPoint, base: SimConfig) -> CostBenefitRow:
     summary: Dict[str, Any] = point.summary
     params: Dict[str, Any] = point.params
@@ -263,6 +307,18 @@ def _row_from_point(point: WhatIfPoint, base: SimConfig) -> CostBenefitRow:
         swap_in_ms=summary["swap_in_ms"],
         swap_in_cost_some=summary["swap_in_cost_some"],
         swap_in_steps=summary["swap_in_steps"],
+        swap_in_page_kb=params.get(
+            SWAP_IN_PAGE_AXIS, _swap_in_base(base, "page_kb")
+        ),
+        swap_in_fault_kb_per_step=params.get(
+            SWAP_IN_FAULT_AXIS, _swap_in_base(base, "fault_kb_per_step")
+        ),
+        swap_in_decompress_ms_per_mb=params.get(
+            SWAP_IN_DECOMPRESS_AXIS, _swap_in_base(base, "decompress_ms_per_mb")
+        ),
+        swap_in_cost_some_per_mb=params.get(
+            SWAP_IN_COST_SOME_AXIS, _swap_in_base(base, "cost_some_per_mb")
+        ),
     )
 
 
@@ -276,18 +332,28 @@ def run_cost_benefit_scan(
     target_margin_kb: Optional[Sequence[int]] = None,
     zram_limit_kb: Optional[Sequence[int]] = None,
     compress_ratio: Optional[Sequence[float]] = None,
+    swap_in_page_kb: Optional[Sequence[int]] = None,
+    swap_in_fault_kb_per_step: Optional[Sequence[int]] = None,
+    swap_in_decompress_ms_per_mb: Optional[Sequence[float]] = None,
+    swap_in_cost_some_per_mb: Optional[Sequence[float]] = None,
     free_kb: Optional[int] = None,
     max_points: int = 256,
 ) -> CostBenefitReport:
-    """代价-收益联合扫描预设：`backpressure.some_threshold` × `swap_cost.swap_cost_some_per_mb`（+ 可选三轴）。
+    """代价-收益联合扫描预设：`backpressure.some_threshold` × `swap_cost.swap_cost_some_per_mb`（+ 可选七轴）。
 
     - 要求 `base.psi_backpressure` 与 `base.swap_cost` 均已设置（反压阈值 + 换出代价模型），否则 `ValueError`；
     - 取值序列都不能为空（`ValueError("some_thresholds 不能为空" / "swap_cost_some_per_mb 不能为空" /
-      "target_margin_kb 不能为空" / "zram_limit_kb 不能为空" / "compress_ratio 不能为空")`）；
+      "<可选轴参数名> 不能为空")`）；
     - `target_margin_kb` / `zram_limit_kb` / `compress_ratio` 默认 `None` = 不扫该轴（该轴取 `base` 的配置值，
       网格仍是原来两轴，行字段记录 `base` 值）；传入序列后按 `backpressure.target_margin_kb` →
       `sim.zram_limit_kb` → `sim.compress_ratio` 的顺序追加为内层轴（前两轴始终在外层）；
-    - 其余校验（`max_points`、非法组合 `参数组合 {...} 非法:`）复用 `lmkd_whatif.run_grid`。
+    - 4 个换入轴 `swap_in_page_kb` / `swap_in_fault_kb_per_step` / `swap_in_decompress_ms_per_mb` /
+      `swap_in_cost_some_per_mb` 同样默认 `None` = 不扫（行字段取 `base.swap_in` 的值，`base.swap_in is None`
+      时取 `SwapInConfig()` 默认值）；传入后接在 `sim.compress_ratio` 之后按上述顺序追加为更内层轴
+      （轴名 `swap_in.page_kb` / `swap_in.fault_kb_per_step` / `swap_in.decompress_ms_per_mb` /
+      `swap_in.cost_some_per_mb`）；任一换入轴传入时要求 `base.swap_in` 非 None，否则 `run_grid` 抛
+      `swap_in.* 轴需要 base 配置已设置 swap_in（SwapInConfig）`；
+    - 其余校验（`max_points`、字段非法取值包装成 `参数组合 {...} 非法:`）复用 `lmkd_whatif.run_grid`。
     """
     if base.psi_backpressure is None:
         raise ValueError(
@@ -316,6 +382,26 @@ def run_cost_benefit_scan(
         ratios = tuple(compress_ratio)
         if not ratios:
             raise ValueError("compress_ratio 不能为空")
+    in_pages: Tuple[int, ...] = ()
+    if swap_in_page_kb is not None:
+        in_pages = tuple(swap_in_page_kb)
+        if not in_pages:
+            raise ValueError("swap_in_page_kb 不能为空")
+    in_faults: Tuple[int, ...] = ()
+    if swap_in_fault_kb_per_step is not None:
+        in_faults = tuple(swap_in_fault_kb_per_step)
+        if not in_faults:
+            raise ValueError("swap_in_fault_kb_per_step 不能为空")
+    in_decompress: Tuple[float, ...] = ()
+    if swap_in_decompress_ms_per_mb is not None:
+        in_decompress = tuple(swap_in_decompress_ms_per_mb)
+        if not in_decompress:
+            raise ValueError("swap_in_decompress_ms_per_mb 不能为空")
+    in_cost_some: Tuple[float, ...] = ()
+    if swap_in_cost_some_per_mb is not None:
+        in_cost_some = tuple(swap_in_cost_some_per_mb)
+        if not in_cost_some:
+            raise ValueError("swap_in_cost_some_per_mb 不能为空")
     axes: Dict[str, Sequence[Any]] = {
         SOME_THRESHOLD_AXIS: thresholds,
         SWAP_COST_AXIS: costs,
@@ -326,6 +412,14 @@ def run_cost_benefit_scan(
         axes[ZRAM_LIMIT_AXIS] = zrams
     if ratios:
         axes[COMPRESS_RATIO_AXIS] = ratios
+    if in_pages:
+        axes[SWAP_IN_PAGE_AXIS] = in_pages
+    if in_faults:
+        axes[SWAP_IN_FAULT_AXIS] = in_faults
+    if in_decompress:
+        axes[SWAP_IN_DECOMPRESS_AXIS] = in_decompress
+    if in_cost_some:
+        axes[SWAP_IN_COST_SOME_AXIS] = in_cost_some
     grid = run_grid(
         base,
         processes_factory,
@@ -343,4 +437,8 @@ def run_cost_benefit_scan(
         target_margin_kb=margins,
         zram_limit_kb=zrams,
         compress_ratio=ratios,
+        swap_in_page_kb=in_pages,
+        swap_in_fault_kb_per_step=in_faults,
+        swap_in_decompress_ms_per_mb=in_decompress,
+        swap_in_cost_some_per_mb=in_cost_some,
     )

@@ -23,6 +23,10 @@
   500 轮 × 24 行合成权衡表（`peak_some = 20 + i` 递增、`compress_ms = 24 − i` 递减：两指标都 minimize 时
   24 行全在前沿，`maximize=("compress_ms",)` 时第 0 行支配其余只剩 1 行；`score = 2i/23` 首 0.0 / 中 0.956522 /
   末 2.0）
+- cost_benefit_swap_in_axes：300 轮 × 网格 A（整机 `cost_benefit` 内置 `swap_in.*` 可选轴：
+  `swap_in_fault_kb_per_step ∈ {0, 200}` × `swap_in_cost_some_per_mb ∈ {0.0, 2.56}`，底配置 = 走查 L；
+  含 4 点回放、默认 `pareto()`、`pareto(("peak_some", "swapped_kb"), maximize=("swapped_kb",))` 与
+  `score({"swapped_kb": 1.0, "compress_ms": 1.0})`；断言换入行快照 / 换入指标与累计换出总量）
 
 用法（在 code/python 目录下）:
     python benchmarks/bench_cost_benefit.py
@@ -53,6 +57,7 @@ COST_BENEFIT_GRID_BUDGET_MS = 2000.0  # 500 轮 × 2×2 网格（4 点 × 2 步 
 COST_BENEFIT_ZRAM_GRID_BUDGET_MS = 2500.0  # 200 轮 × 4 轴 4 点网格（4 点 × 2 步 + 2 个 pareto + score）
 COST_BENEFIT_SWAP_IN_BUDGET_MS = 1500.0  # 1000 轮 × 单点扫描（1 点 × 2 步 + pareto）
 COST_BENEFIT_QUERIES_BUDGET_MS = 2500.0  # 2 000 轮 × 走查 I 4 行查询 + 500 轮 × 24 行合成表查询
+COST_BENEFIT_SWAP_IN_AXES_BUDGET_MS = 2500.0  # 300 轮 × 网格 A 4 点（fault × cost_some，4 点 × 2 步 + 2 pareto + score）
 
 E_STEPS = [(0, 350), (1_000, 350)]
 
@@ -465,12 +470,98 @@ def bench_cost_benefit_queries() -> None:
     check_budget("cost_benefit_queries", elapsed, COST_BENEFIT_QUERIES_BUDGET_MS, detail)
 
 
+# ---------------------------------------------------------------------------
+# 整机 cost_benefit 内置 swap_in.* 可选轴（7.16）：网格 A（fault × cost_some 4 点）
+# ---------------------------------------------------------------------------
+
+
+def bench_cost_benefit_swap_in_axes() -> None:
+    """300 轮 × 网格 A：`swap_in_fault_kb_per_step × swap_in_cost_some_per_mb` 4 点（内置换入轴）。"""
+    base = _l_cfg()
+    iterations = 300
+    start = time.perf_counter()
+    report = None
+    front = None
+    front_swap = None
+    ranked = None
+    swapped_total = 0
+    for _ in range(iterations):
+        report = run_cost_benefit_scan(
+            base,
+            lambda: [_e_process()],
+            E_STEPS,
+            some_thresholds=(6.0,),
+            swap_cost_some_per_mb=(2.5,),
+            swap_in_fault_kb_per_step=(0, 200),
+            swap_in_cost_some_per_mb=(0.0, 2.56),
+            free_kb=600,
+        )
+        front = report.pareto()
+        front_swap = report.pareto(
+            ("peak_some", "swapped_kb"), maximize=("swapped_kb",)
+        )
+        ranked = report.score({"swapped_kb": 1.0, "compress_ms": 1.0})
+        swapped_total += sum(r.swapped_kb for r in report.rows)
+    elapsed = (time.perf_counter() - start) * 1000.0
+
+    assert report is not None
+    assert front is not None and front_swap is not None and ranked is not None
+    assert len(report.rows) == 4
+    assert report.swap_in_page_kb == ()
+    assert report.swap_in_fault_kb_per_step == (0, 200)
+    assert report.swap_in_decompress_ms_per_mb == ()
+    assert report.swap_in_cost_some_per_mb == (0.0, 2.56)
+    assert [
+        (r.swap_in_fault_kb_per_step, r.swap_in_cost_some_per_mb) for r in report.rows
+    ] == [(0, 0.0), (0, 2.56), (200, 0.0), (200, 2.56)]
+    assert [r.peak_some for r in report.rows] == [25.93, 25.93, 33.418, 33.918]
+    assert [r.swapped_kb for r in report.rows] == [1_200, 1_200, 1_400, 1_400]
+    assert [r.compress_ms for r in report.rows] == [5.859, 5.859, 6.836, 6.836]
+    assert [r.swap_in_kb for r in report.rows] == [0, 0, 200, 200]
+    assert [r.swap_in_pages for r in report.rows] == [0, 0, 50, 50]
+    assert [r.swap_in_ms for r in report.rows] == [0.0, 0.0, 1.0, 1.0]
+    assert [r.swap_in_cost_some for r in report.rows] == [0.0, 0.0, 0.0, 0.5]
+    assert [r.swap_in_steps for r in report.rows] == [0, 0, 1, 1]
+    # 未扫的 page_kb / decompress 轴快照取 base.swap_in（4 / 5.12）
+    assert all(r.swap_in_page_kb == 4 for r in report.rows)
+    assert all(r.swap_in_decompress_ms_per_mb == 5.12 for r in report.rows)
+    assert [r.swap_in_fault_kb_per_step for r in front] == [0]
+    assert [(r.swap_in_fault_kb_per_step, r.swap_in_cost_some_per_mb) for r in front_swap] == [
+        (0, 0.0),
+        (200, 0.0),
+    ]
+    assert [s for _, s in ranked] == [0.0, 0.0, 2.0, 2.0]
+    # 每轮换出总量 1 200 + 1 200 + 1 400 + 1 400 = 5 200
+    assert swapped_total == 5_200 * iterations
+    detail = (
+        f"{iterations} iterations × grid A 4 points (fault × cost_some, "
+        f"4 points × {len(E_STEPS)} steps + 2 pareto + score), "
+        f"avg {elapsed / (iterations * 4):.4f} ms/point; "
+        f"peak_some={[r.peak_some for r in report.rows]} "
+        f"swapped={[r.swapped_kb for r in report.rows]} "
+        f"swap_in_kb={[r.swap_in_kb for r in report.rows]} "
+        f"swap_in_pages={[r.swap_in_pages for r in report.rows]} "
+        f"swap_in_ms={[r.swap_in_ms for r in report.rows]} "
+        f"swap_in_cost_some={[r.swap_in_cost_some for r in report.rows]} "
+        f"front={[r.swap_in_fault_kb_per_step for r in front]} "
+        f"front_swap={[(r.swap_in_fault_kb_per_step, r.swap_in_cost_some_per_mb) for r in front_swap]} "
+        f"ranked={[s for _, s in ranked]}"
+    )
+    check_budget(
+        "cost_benefit_swap_in_axes",
+        elapsed,
+        COST_BENEFIT_SWAP_IN_AXES_BUDGET_MS,
+        detail,
+    )
+
+
 def main() -> int:
     bench_swap_cost_all_rounds()
     bench_cost_benefit_grid()
     bench_cost_benefit_zram_grid()
     bench_cost_benefit_swap_in()
     bench_cost_benefit_queries()
+    bench_cost_benefit_swap_in_axes()
     if failures:
         print("BENCH COST_BENEFIT FAILED: " + "; ".join(failures))
         return 1

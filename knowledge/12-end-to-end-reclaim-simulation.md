@@ -10,7 +10,7 @@
 > `code/python/sysperf/swap_cost.py`（换出代价模型 `SwapCostConfig` / `SwapCostModel`，第 7.10 节）、
 > `code/python/sysperf/lmkd_whatif.py`（参数联合 what-if 扫描 `run_grid` / `WhatIfResult`：`lmkd.*` / `backpressure.*` / `swap_cost.*` / `sim.*` 轴 + `pivot` / `pivot3` / `pivot_n` / `pareto` / `score`，第 7.8、7.11、7.15 节）、
 > `code/python/sysperf/whatif_query.py`（整机 `lmkd_whatif` / `memcg_whatif` 与两个代价-收益报告 `memcg_cost_benefit` / `cost_benefit` 共用的查询层公共实现：`find_point / values / best_point / marginal / pivot / pivot3 / pivot_n / pareto / score / rows`，第 7.15 节及补记）、
-> `code/python/sysperf/cost_benefit.py`（代价-收益联合扫描预设 `run_cost_benefit_scan` / `CostBenefitRow` / `pareto(maximize)` / `score`，第 7.10、7.15 节）。
+> `code/python/sysperf/cost_benefit.py`（代价-收益联合扫描预设 `run_cost_benefit_scan` / `CostBenefitRow` / `pareto(maximize)` / `score`，含 `swap_in.*` 可选轴，第 7.10、7.15、7.16 节）。
 > 微基准：`code/python/benchmarks/bench_sim.py`（含策略模式回放 `sim_lmkd_strategy_cycle`）、
 > `code/python/benchmarks/bench_psi.py`（`psi_observe / psi_sim_rounds /
 > psi_direct_full_rounds / psi_backpressure_rounds / psi_backpressure_cost_helpers /
@@ -20,7 +20,7 @@
 > `code/python/benchmarks/bench_whatif_query.py`（`whatif_query_pivot_n / whatif_query_pareto_score /
 > whatif_query_shared_results`）、
 > `code/python/benchmarks/bench_cost_benefit.py`（`swap_cost_all_rounds / cost_benefit_grid / cost_benefit_zram_grid /
-> cost_benefit_swap_in / cost_benefit_queries`），
+> cost_benefit_swap_in / cost_benefit_queries / cost_benefit_swap_in_axes`），
 > GitHub Actions 运行，输出性能数据）。
 
 ## 1. 为什么单点模型不够，要做端到端仿真
@@ -1120,7 +1120,7 @@ zram 写回（writeback）与 swap 文件仍未建模；所有数值仍是教学
 | `WhatIfResult` | 无需改代码：`swap_in_kb / swap_in_pages / swap_in_ms / swap_in_cost_some / swap_in_steps` 本来就在 `summary()` 里，可直接进 `values / best / marginal / pivot / pivot3 / score` |
 | `CostBenefitRow` | 末尾追加 5 个带默认值字段：`swap_in_kb=0`、`swap_in_pages=0`、`swap_in_ms=0.0`、`swap_in_cost_some=0.0`、`swap_in_steps=0`（来自 `summary()` 同名键；`base.swap_in` 未设时恒 0）；`total_reclaimed_kb` 口径不变（`reclaimed_file_kb + swapped_kb`，换入回退体现在 `swapped_kb` 不再增长） |
 | `COST_METRICS` | 追加 `"swap_in_ms"`、`"swap_in_cost_some"`（`(peak_some, compress_ms, backpressure_compress_ms, swap_in_ms, swap_in_cost_some, kills)`）；`PARETO_METRICS` 不变，`pareto(metrics)` / `score(weights)` 可直接传 `swap_in_ms` / `swap_in_cost_some` |
-| `run_cost_benefit_scan` | 不新增轴：swap-in 指标来自 `base.swap_in` 回放后的 `summary()`（要扫多组换入参数就外层替换 `base.swap_in` 或直接用 `run_grid` 的 `swap_in.*` 轴） |
+| `run_cost_benefit_scan` | 7.14 当轮不新增轴：swap-in 指标来自 `base.swap_in` 回放后的 `summary()`；4 个 `swap_in.*` 可选轴已在 7.16 补齐（`swap_in_page_kb` / `swap_in_fault_kb_per_step` / `swap_in_decompress_ms_per_mb` / `swap_in_cost_some_per_mb`，不再需要外层替换 `base.swap_in`） |
 
 **走查 K：`swap_in.*` 三轴 8 点 what-if 网格（`tests/test_swap_in_axes.py`）**
 
@@ -1200,8 +1200,8 @@ direct_reclaim_steps=1`（第 1 步 direct 换出 500、zram 250；第 2/3 步�
 
 **与真实内核的差距（针对本节）**：`swap_in.*` 轴只是把 7.13 节的 4 个线性系数暴露给 `run_grid`，换入缺页率仍是固定预算
 （非访问概率 / 工作集模型），扫轴时每个点的初始 zram 状态都是空的，只能靠步序列自己积累换出页；what-if 一次只扫
-`SwapInConfig` 字段，不同时改初始 `swapped_kb` 分布；`cost_benefit` 未把 `swap_in.*` 作为内置轴（多组换入参数需外层替换
-`base.swap_in`）；没有能耗 / 延迟真机数据，也没有 per-cgroup PSI 与 zram 写回；所有数值仍是教学模型确定性回放，不是真机标定。
+`SwapInConfig` 字段，不同时改初始 `swapped_kb` 分布；`cost_benefit` 当轮未把 `swap_in.*` 作为内置轴（已在 7.16 补齐：4 个
+`swap_in.*` 轴进 `run_cost_benefit_scan`，行里另存 4 个轴快照）；没有能耗 / 延迟真机数据，也没有 per-cgroup PSI 与 zram 写回；所有数值仍是教学模型确定性回放，不是真机标定。
 
 ### 7.15 查询层公共化：`whatif_query.py` 与通用 N 轴交叉表 `pivot_n`（合成 4 轴网格 + 走查 O / H 复用）
 
@@ -1365,6 +1365,127 @@ direct_reclaim_steps=1`（第 1 步 direct 换出 500、zram 250；第 2/3 步�
 
 **与真实内核的差距（针对本补记）**：纯查询层重构，不新增内核行为模型；`pareto` / `score` 的数值仍来自教学模型的确定性回放与合成表，不是真机标定。
 
+### 7.16 整机代价-收益预设内置 `swap_in.*` 可选轴（网格 A / B / C + `find` + `pareto / score`）
+
+7.14 节把 5 个 swap-in 指标接进 `CostBenefitRow`、把 `swap_in.*` 接成 `lmkd_whatif` 的轴，但整机
+`run_cost_benefit_scan` 本身没有换入轴：要扫多组换入参数只能外层替换 `base.swap_in` 重新建报告，或者退回
+`lmkd_whatif.run_grid`（拿不到 `CostBenefitRow` 的代价-收益账本）。本节把 4 个 `swap_in.*` 轴内置进预设
+（与 knowledge/04 第 4.7 节 `memcg_cost_benefit` 内置 3 条换入轴同构），并把 `find` 的可选轴清单抽成 `OPTIONAL_AXES`：
+
+| 对象 | 口径 |
+| --- | --- |
+| `run_cost_benefit_scan` 新关键字 | `swap_in_page_kb` / `swap_in_fault_kb_per_step` / `swap_in_decompress_ms_per_mb` / `swap_in_cost_some_per_mb`，均默认 `None` = 不扫（行快照取 `base.swap_in` 的值，`base.swap_in is None` 时取 `SwapInConfig()` 默认值 4 / 0 / 0.0 / 0.0）；空序列 `ValueError("<参数名> 不能为空")`；任一传入要求 `base.swap_in` 非 None，否则 `run_grid` 抛 `swap_in.* 轴需要 base 配置已设置 swap_in（SwapInConfig）`；字段非法值仍由 `MemorySimulator` 校验后被包成 `参数组合 {...} 非法: ...`（`page_kb 必须 > 0` / `fault_kb_per_step 不能为负` / `decompress_ms_per_mb 不能为负` / `cost_some_per_mb 不能为负`） |
+| 轴顺序 | `backpressure.some_threshold` → `swap_cost.swap_cost_some_per_mb` → [`backpressure.target_margin_kb`] → [`sim.zram_limit_kb`] → [`sim.compress_ratio`] → [`swap_in.page_kb`] → [`swap_in.fault_kb_per_step`] → [`swap_in.decompress_ms_per_mb`] → [`swap_in.cost_some_per_mb`]（括号内为可选，最后者最快；最多 9 轴，`max_points=256` 仍有效） |
+| `CostBenefitRow` 轴快照 | 末尾追加 4 个带默认值字段：`swap_in_page_kb=4`、`swap_in_fault_kb_per_step=0`、`swap_in_decompress_ms_per_mb=0.0`、`swap_in_cost_some_per_mb=0.0`（取值优先级：本点 `params` → `base.swap_in` → `SwapInConfig()` 默认值）；与 7.14 的 5 个**结果**字段 `swap_in_kb / swap_in_pages / swap_in_ms / swap_in_cost_some / swap_in_steps` 区分开 |
+| `CostBenefitReport` | 新增 4 个轴取值序列字段 `swap_in_page_kb / swap_in_fault_kb_per_step / swap_in_decompress_ms_per_mb / swap_in_cost_some_per_mb`（未扫为 `()`）；`find(some_threshold, swap_cost_some_per_mb, *, …)` 新增这 4 个关键字，歧义时 `rest` 按 `OPTIONAL_AXES` 列出未给轴 |
+| `OPTIONAL_AXES` | `(target_margin_kb, zram_limit_kb, compress_ratio, swap_in_page_kb, swap_in_fault_kb_per_step, swap_in_decompress_ms_per_mb, swap_in_cost_some_per_mb)`，`find` 用它生成「请补全其余轴」提示 |
+
+**网格 A：`swap_in.fault_kb_per_step × swap_in.cost_some_per_mb` 4 点（`tests/test_cost_benefit_swap_in_axes.py`）**
+
+底配置 = 走查 L（走查 I p3 底配置：`mem_total_kb=10_000`、`low=500`、`min=300`、`zram_limit_kb=2_000`、
+`compress_ratio=2.0`、`kill_timeout_ms=1_000`、`reclaim_adj_threshold=900`、`psi` 系数 `8.0 / 15.0 / 0.0 / 2 / 0.5 / 0.4`、
+`psi_backpressure=PsiBackpressureConfig(some_threshold=6.0, full_threshold=100.0, target_margin_kb=200)`、
+`swap_cost=SwapCostConfig(swap_cost_some_per_mb=2.5, compress_ms_per_mb=5.0, scope="all")`、`swap_total_kb=0`）
++ `swap_in=SwapInConfig(page_kb=4, fault_kb_per_step=200, decompress_ms_per_mb=5.12, cost_some_per_mb=0.0)`；
+进程 `com.example.cached`（pid 100、adj 900、anon 1 200、file 200）、`free_kb=600`、步 `(0, 350) (1 000, 350)`、
+`some_thresholds=(6.0,)`、`swap_cost_some_per_mb=(2.5,)`；轴按顺序
+`swap_in.fault_kb_per_step ∈ {0, 200}` × `swap_in.cost_some_per_mb ∈ {0.0, 2.56}`：
+
+| 点 | (fault, cost_some) | peak_some | swapped_kb / 反压 | compress_ms / 反压 | swap_in_kb / pages | swap_in_ms | swap_in_cost_some | swap_in_steps |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| p1 | (0, 0.0) | 25.93 | 1 200 / 800 | 5.859 / 3.906 | 0 / 0 | 0.0 | 0.0 | 0 |
+| p2 | (0, 2.56) | 25.93 | 1 200 / 800 | 5.859 / 3.906 | 0 / 0 | 0.0 | 0.0 | 0 |
+| p3 | (200, 0.0) | 33.418 | 1 400 / 800 | 6.836 / 3.906 | 200 / 50 | 1.0 | 0.0 | 1 |
+| p4 | (200, 2.56) | 33.918 | 1 400 / 800 | 6.836 / 3.906 | 200 / 50 | 1.0 | 0.5 | 1 |
+
+所有点 `kills=0`、`backpressure_steps=2`、`reclaimed_file_kb=200`、`zram_peak_kb = zram_used_kb = 600`、
+`target_margin_kb=200`、`zram_limit_kb=2 000`、`compress_ratio=2.0`；未扫描的换入轴快照取 `base.swap_in` 的值
+（`swap_in_page_kb=4`、`swap_in_decompress_ms_per_mb=5.12`）。解读：
+
+- **p1 / p2 退回走查 I p3 旧基线**：`fault=0` 不触发 `_swap_in`，`cost_some` 轴是无效因子（p1 / p2 除快照外的
+  所有指标逐字段相等：`peak_some=25.93`、`swapped_kb=1 200`、`compress_ms=5.859`、`swap_in_*` 全 0）；
+- **p3 = 走查 L**：换入 200 kB 净吃 100 kB 空闲把第 2 步从 kswapd 打成 direct（`direct_reclaim_steps=2`、
+  `kswapd_steps=0`），`peak_some` 33.418、`swapped_kb` 1 400、`compress_ms` 6.836、`swap_in_kb=200 / pages=50 /
+  ms=1.0 / steps=1`、`total_reclaimed_kb=1 600`；
+- **p4**：`cost_some=2.56` 使换入 200 kB 经 `add_some(0.5)` 叠加 → `swap_in_cost_some=0.5`、`peak_some=33.918`，
+  账本 / 耗时 / 页数不变；
+- 网格点的 `params` 只含实际扫描的 4 个轴（未扫轴的键不出现，由行快照补 `base` 值）。
+
+**网格 B：`swap_in.page_kb × swap_in.decompress_ms_per_mb` 4 点（fault 取 base 的 200、cost_some 取 base 的 0.0）**
+
+| 点 | (page_kb, decompress) | swap_in_pages | swap_in_ms | peak_some | swapped_kb | compress_ms | swap_in_kb | swap_in_cost_some | swap_in_steps |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| p1 | (4, 0.0) | 50 | 0.0 | 33.418 | 1 400 | 6.836 | 200 | 0.0 | 1 |
+| p2 | (4, 5.12) | 50 | 1.0 | 33.418 | 1 400 | 6.836 | 200 | 0.0 | 1 |
+| p3 | (16, 0.0) | 13 | 0.0 | 33.418 | 1 400 | 6.836 | 200 | 0.0 | 1 |
+| p4 | (16, 5.12) | 13 | 1.0 | 33.418 | 1 400 | 6.836 | 200 | 0.0 | 1 |
+
+- **`page_kb` 只改 pswpin 页数口径**：`kb_to_pages(200, 4) = 50`、`kb_to_pages(200, 16) = ceil(12.5) = 13`；
+  不改账本、峰值与耗时（页大小不进 `_swap_in` 的换入量 / 释放量计算）；
+- **`decompress_ms_per_mb` 只改 `swap_in_ms`**：200 × 5.12 / 1024 = 1.0，峰值恒 33.418（解压耗时是 CPU 成本、
+  some 是 stall 成本，本模型分开记账）。
+
+**网格 C：4 轴 2×2×2×2 = 16 点（轴顺序与逐点快照）**：`swap_in.page_kb ∈ {4, 16}` ×
+`swap_in.fault_kb_per_step ∈ {0, 200}` × `swap_in.decompress_ms_per_mb ∈ {0.0, 5.12}` ×
+`swap_in.cost_some_per_mb ∈ {0.0, 2.56}`，`grid.axis_names` 为六元组（前两轴 = 阈值 / 代价系数，后四轴按上述顺序），
+行序 `page×8 + fault×4 + decompress×2 + cost_some`（`cost_some` 最快）；逐点
+`(peak_some, swap_in_kb, swap_in_pages, swap_in_ms, swap_in_cost_some)`：
+
+- `fault=0` 的 8 点：`(25.93, 0, 0, 0.0, 0.0)`；
+- `fault=200` 的 8 点：`peak_some = 33.418`（`cost_some=0.0`）/ `33.918`（`2.56`），`swap_in_kb=200`，
+  `swap_in_pages = 50`（page 4）/ `13`（page 16），`swap_in_ms = 0.0`（decompress 0.0）/ `1.0`（5.12），
+  `swap_in_cost_some = 0.0`（0.0）/ `0.5`（2.56）。四个轴两两之间没有交叉项（`page_kb` 只动页数、解压只动耗时、
+  some 代价只动峰值、fault 决定是否换入），16 点正好把四个因子的主效应分开看。
+
+**`find` 与快照回退（网格 A / 走查 I 底配置）**：
+
+- `find(6.0, 2.5, swap_in_fault_kb_per_step=0, swap_in_cost_some_per_mb=0.0)` → p1；
+  `(…, 200, 2.56)` → p4；再补未扫描轴的 base 值（`swap_in_page_kb=4, swap_in_decompress_ms_per_mb=5.12`）对
+  `(200, 0.0)` 仍唯一定位 p3；未扫描轴取别的值（`swap_in_page_kb=16`）→ `KeyError`；
+- `find(6.0, 2.5, swap_in_fault_kb_per_step=200)` 匹配 p3 / p4 两行 → `ValueError(... 匹配到 2 个点 ...)`，
+  消息含「请补全其余轴」与未给轴名（含 `swap_in_cost_some_per_mb`）；只给两轴 → 匹配 4 个点；
+- **快照回退**：base 无 `swap_in`（走查 I 配置）且不扫换入轴 → 行快照 `4 / 0 / 0.0 / 0.0`、报告 4 个轴元组均 `()`，
+  指标仍是走查 I p3 旧口径（`peak_some=25.93`、`swapped_kb=1 200`、`swap_in_kb=0`）；base 带
+  `SwapInConfig(page_kb=8, fault_kb_per_step=120, decompress_ms_per_mb=2.56, cost_some_per_mb=1.28)` 且不扫换入轴 →
+  快照等于这 4 个 base 值，并且能当 `find` 的键（`find(6.0, 2.5, swap_in_page_kb=8, swap_in_fault_kb_per_step=120)`
+  命中；`swap_in_page_kb=4` 报 `KeyError`）——未扫描的轴不是「没有值」，而是「取 base 的值」。
+
+**网格 A 上的 `pareto / score`**（仍委托 `whatif_query.py`，指标名 = 行字段 / 属性）：
+
+- `pareto()`（默认 `(peak_some, backpressure_compress_ms, kills)`）→ `[p1]`（p2 与 p1 同向量去重；
+  p1 两项不差于且峰值严格优于 p3 / p4）；
+- `pareto(("peak_some", "swapped_kb"), maximize=("swapped_kb",))` → `[p1, p3]`（p1 峰值最低但换出 1 200 最少、
+  p3 换出 1 400 最多但峰值 33.418 更高；p4 被 p3 支配）；
+- `pareto(("swap_in_kb", "swap_in_pages", "swap_in_ms"), maximize=("swap_in_kb",))` → `[p1, p3]`（不换入的
+  `(0, 0, 0.0)` 与换入 200 kB 的 `(200, 50, 1.0)` 互不支配；p4 与 p3 同向量去重）；
+- `pareto(("swap_in_steps", "swap_in_ms"))` → `[p1]`；`pareto(("swapped_kb",), maximize=("swapped_kb",))` → `[p3]`；
+- `score({"swapped_kb": 1.0, "compress_ms": 1.0})` → `[p1 0.0, p2 0.0, p3 2.0, p4 2.0]`（换出 / 压缩耗时极差都是
+  0 → 1 的两档，p1 / p2 占优）；
+- `score({"swapped_kb": 1.0}, maximize=("swapped_kb",))` → `[p3 0.0, p4 0.0, p1 1.0, p2 1.0]`（收益方向反过来）；
+- `score({"swap_in_pages": 1.0, "kills": 5.0})` → `[0.0, 0.0, 1.0, 1.0]`（`kills` 全 0 → 归一 0.0 不贡献）；
+- `score({"swap_in_cost_some": 1.0})` → `[p1 0.0, p2 0.0, p3 0.0, p4 1.0]`（只有 p4 的 0.5 非零）；
+- `score({"peak_some": 1.0})` → `[0.0, 0.0, 0.937406, 1.0]`（极差 7.988：`(33.418 − 25.93) / 7.988 = 0.937406`）。
+
+**性能基准（`benchmarks/bench_cost_benefit.py` 第 6 项 `cost_benefit_swap_in_axes`，预算 2 500 ms）**：
+300 轮 × 网格 A 4 点（4 点 × 2 步 + `pareto()` + `pareto(("peak_some", "swapped_kb"), maximize=("swapped_kb",))` +
+`score({"swapped_kb": 1.0, "compress_ms": 1.0})`），逐轮断言行快照 / 换入指标与 `front=[p1]`、`front_swap=[p1, p3]`、
+`ranked=[0.0, 0.0, 2.0, 2.0]`，累计断言 `swapped_total == 5 200 × 300`（每轮 1 200 + 1 200 + 1 400 + 1 400）；
+实测耗时见当轮 `tests-reports/` 报告。
+
+**边界与教学简化（本节）**：
+
+- 4 个换入轴只能在 `base.swap_in` 非 None 时扫描；`swap_in.cost_some_per_mb > 0` 需要 `psi` 的组合校验在
+  `cost_benefit` 入口不可达（`run_cost_benefit_scan` 要求 `base.psi_backpressure` 与 `base.swap_cost` 非 None，
+  `SimConfig` 校验已要求这两者启用 `psi`），该组合由 `lmkd_whatif.run_grid` 的 `test_swap_in_axes.py` 覆盖；
+- `page_kb` 轴只改 pswpin 页数口径，不改账本 / 峰值 / 耗时；`fault=0` 时 `cost_some` / `decompress` / `page_kb`
+  都是无效因子（同 7.14 走查 K）；
+- 换入缺页率仍是固定预算（`fault_kb_per_step`）而非访问概率 / 工作集模型；每个点的初始 zram 为空，只能靠步序列
+  积累换出页；非线性压缩 / 解压耗时、按压缩代价选换出对象、zram 写回、per-cgroup PSI 与 `memcg.py` 整机联动均未建模；
+- 最多 9 个轴，网格规模按笛卡尔积增长，`max_points=256` 上限意味着不能全量扫大序列。
+
+**与真实内核的差距（针对本节）**：本节只是把 7.13 / 7.14 的线性换入模型接进整机代价-收益预设，不新增内核行为；
+所有数值仍是教学模型的确定性回放结果，不是真机标定。
+
 ## 8. 与真实内核 / LMKD 的差距
 
 1. **kswapd 是异步的**：模型里 kswapd 步把空闲补到 low 是"瞬时完成"，现实里回收速度跟不上
@@ -1376,7 +1497,9 @@ direct_reclaim_steps=1`（第 1 步 direct 换出 500、zram 250；第 2/3 步�
    与第 7.10 节的换出代价模型（`SimConfig.swap_cost`，`scope="all"` 把常规水位换出与反压换出一起计费，
    `scope="backpressure"` 等价旧口径）建模，但仍是线性系数；**zram 换入**已由第 7.13 节（`SimConfig.swap_in` +
    `swapin.py`：账本回退、解压耗时 `swap_in_ms`、pswpin 页数、some 反馈成环）建模，并在第 7.14 节接入 what-if 轴
-   （`swap_in.*` 4 字段）与代价-收益行（`CostBenefitRow.swap_in_*` 5 字段），zram 写回仍不计；
+   （`swap_in.*` 4 字段）与代价-收益行（`CostBenefitRow.swap_in_*` 5 字段）、第 7.16 节内置进整机
+   `run_cost_benefit_scan` 的 4 个可选轴（`swap_in_page_kb / swap_in_fault_kb_per_step /
+   swap_in_decompress_ms_per_mb / swap_in_cost_some_per_mb`），zram 写回仍不计；
    per-cgroup（每个 App 的 `memory.high` / `memory.max` / `memory.pressure`）已由独立模块 `memcg.py` 建模
    （knowledge/04 第 4.2 节：组内回收 + 组内 OOM + 按组 PSI，走查 M / N），但尚未与整机 `reclaim_sim` 联动；
    文件页被回收后的**工作集回读**（`workingset_refault`）已由第 7.6 节（`SimConfig.refault` + `refault.py`）建模，
@@ -1403,7 +1526,7 @@ direct_reclaim_steps=1`（第 1 步 direct 换出 500、zram 250；第 2/3 步�
    默认 0.0）建模，且第 7.10 节通过 `SimConfig.swap_cost`（`SwapCostConfig`，`scope="all"` / `"backpressure"`）把代价推广到全部换出，
    并给出 `some_threshold × swap_cost_some_per_mb` 的代价-收益联合扫描预设（`cost_benefit.run_cost_benefit_scan` + 帕累托前沿），
    但代价仍只是线性近似、`swap_cost.scope` 也只改计费不改回收节奏；
-   `SimConfig` 自身的标量数值字段（`compress_ratio` / `zram_limit_kb` / `low_watermark_kb` 等 11 个）已由第 7.11 节的 `sim.*` 轴纳入联合扫描（`pivot3` 三轴交叉表 + `score` 多指标 min–max 加权评分）；第 7.12 节进一步把 `backpressure.target_margin_kb` / `sim.zram_limit_kb` / `sim.compress_ratio` 三个轴接进代价-收益预设网格（5 轴），`CostBenefitRow` 补 `zram_peak_kb / zram_used_kb` 并新增 `CostBenefitReport.score`；第 7.13 节补上 zram **换入**（`SimConfig.swap_in` / `swapin.py`：换入 200 又把同批页换出 200、解压耗时与 some 反馈把压力推满触发 `psi_critical`），换出-换入反馈成环的数值已可回放，但换入缺页率仍是固定预算（`fault_kb_per_step`）而非按访问概率生成；第 7.14 节把 `swap_in.*` 4 个字段接成 what-if 第六种轴（走查 K：8 点网格 `fault × decompress × cost_some`，fault=0 四点退回旧基线 15.0、fault=200 四点 `swapped_kb=900 / swap_in_kb=400 / swap_in_ms=2.0`、`decompress` 只进耗时不入 some）并为 `CostBenefitRow` 补 `swap_in_kb / swap_in_pages / swap_in_ms / swap_in_cost_some / swap_in_steps`（`COST_METRICS` 追加 `swap_in_ms / swap_in_cost_some`；走查 L：换入 200 把第 2 步从 kswapd 打成 direct，`peak_some` 25.93 → 33.418、`swapped_kb` 1 200 → 1 400、`swap_in_ms=1.0`）；第 7.15 节把两个 what-if 结果
+   `SimConfig` 自身的标量数值字段（`compress_ratio` / `zram_limit_kb` / `low_watermark_kb` 等 11 个）已由第 7.11 节的 `sim.*` 轴纳入联合扫描（`pivot3` 三轴交叉表 + `score` 多指标 min–max 加权评分）；第 7.12 节进一步把 `backpressure.target_margin_kb` / `sim.zram_limit_kb` / `sim.compress_ratio` 三个轴接进代价-收益预设网格（5 轴），`CostBenefitRow` 补 `zram_peak_kb / zram_used_kb` 并新增 `CostBenefitReport.score`；第 7.13 节补上 zram **换入**（`SimConfig.swap_in` / `swapin.py`：换入 200 又把同批页换出 200、解压耗时与 some 反馈把压力推满触发 `psi_critical`），换出-换入反馈成环的数值已可回放，但换入缺页率仍是固定预算（`fault_kb_per_step`）而非按访问概率生成；第 7.14 节把 `swap_in.*` 4 个字段接成 what-if 第六种轴（走查 K：8 点网格 `fault × decompress × cost_some`，fault=0 四点退回旧基线 15.0、fault=200 四点 `swapped_kb=900 / swap_in_kb=400 / swap_in_ms=2.0`、`decompress` 只进耗时不入 some）并为 `CostBenefitRow` 补 `swap_in_kb / swap_in_pages / swap_in_ms / swap_in_cost_some / swap_in_steps`（`COST_METRICS` 追加 `swap_in_ms / swap_in_cost_some`；走查 L：换入 200 把第 2 步从 kswapd 打成 direct，`peak_some` 25.93 → 33.418、`swapped_kb` 1 200 → 1 400、`swap_in_ms=1.0`）；第 7.16 节把 4 个 `swap_in.*` 轴内置进整机 `cost_benefit.run_cost_benefit_scan`（网格 A `fault × cost_some` 4 点：`fault=0` 退回走查 I p3 旧基线 25.93、`fault=200` 为走查 L 33.418、`cost_some=2.56` 抬到 33.918；网格 B `page_kb × decompress`：页数 50 / 13、耗时 0.0 / 1.0；`CostBenefitRow` 另存 4 个轴快照字段、`find` 支持 4 个新可选轴并抽出 `OPTIONAL_AXES` 提示，见 knowledge/12 7.16 节）；第 7.15 节把两个 what-if 结果
 （`lmkd_whatif.WhatIfResult` / `memcg_whatif.MemcgWhatIfResult`）同构的查询方法抽成公共模块 `whatif_query.py`
 （`find / values / best / marginal / pivot / pivot3 / pivot_n / pareto / score / rows`，报错文案与边界一处定义），新增
 通用 N 轴交叉表 `pivot_n`（1 轴 == `marginal`、2 轴 == `pivot`、3 轴 == `pivot3`）并给 `lmkd_whatif.WhatIfResult`
@@ -1574,6 +1697,20 @@ direct_reclaim_steps=1`（第 1 步 direct 换出 500、zram 250；第 2/3 步�
     两指标都 minimize 时 24 行逐行权衡全在前沿；`maximize=("compress_ms",)` 时第 0 行同时 peak 最小、compress 最大，
     一行支配其余 23 行。面试要点：**`maximize` 不是「越大越好」的万能开关，而是「这个指标是收益还是代价」的显式声明**——
     收益类指标必须列进 `maximize`，代价类保持默认；`score` 的归一化仍依赖网格极差，跨网格不可比。
+22. **整机 `run_cost_benefit_scan` 为什么要把 `swap_in.*` 内置成可选轴？`fault=0` 的点和 `cost_some` 轴是什么关系？**
+    7.14 节给 `CostBenefitRow` 加了 5 个 swap-in 指标，但预设本身没有换入轴：要扫多组换入参数只能外层替换
+    `base.swap_in` 重建报告，或退回 `lmkd_whatif.run_grid`（拿不到代价-收益行）。7.16 节把 4 个
+    `swap_in.*` 轴内置进 `run_cost_benefit_scan`（`swap_in_page_kb / swap_in_fault_kb_per_step /
+    swap_in_decompress_ms_per_mb / swap_in_cost_some_per_mb`，默认 `None` = 不扫、行快照取 `base.swap_in` 值），
+    轴顺序接在 `sim.compress_ratio` 之后，`CostBenefitRow` 另存 4 个轴快照字段，`find` 新增 4 个关键字并把
+    可选轴清单抽成 `OPTIONAL_AXES`。网格 A（`fault ∈ {0, 200}` × `cost_some ∈ {0.0, 2.56}`）里：`fault=0`
+    的两点不触发 `_swap_in`，`cost_some` 是无效因子（p1 / p2 除快照外逐字段相等，退回走查 I p3 旧基线
+    `peak_some=25.93`、`swapped_kb=1 200`）；`fault=200` 是走查 L（`33.418`、换入 200 kB 把第 2 步从 kswapd
+    打成 direct），`cost_some=2.56` 再 `add_some(0.5)` → `33.918`。网格 B 说明 `page_kb` 只改 pswpin 页数
+    （50 vs 13 = `ceil(200/16)`）、`decompress` 只改 `swap_in_ms`（0.0 / 1.0），都不动峰值与账本。面试要点：
+    **换入参数进代价-收益预设后，「不换入」天然占优（峰值低、无换入耗时），要做帕累托必须把收益侧
+    （`swapped_kb` / `swap_in_kb`）显式 `maximize`**——`pareto(("peak_some", "swapped_kb"), maximize=("swapped_kb",))`
+    才得到 `[p1, p3]` 的权衡前沿。
 
 ## 10. 自查清单
 
@@ -1630,3 +1767,6 @@ direct_reclaim_steps=1`（第 1 步 direct 换出 500、zram 250；第 2/3 步�
 - [ ] 能说清 `COST_METRICS` 追加了 `swap_in_ms / swap_in_cost_some`、`CostBenefitRow` 追加的 5 个 swap-in 字段默认值，以及为什么开启换入时要同时看收益侧与代价侧（用 `pareto(("peak_some", "swap_in_ms", "kills"))` 而不是只看 `total_reclaimed_kb`）
 - [ ] 能手算 4 轴合成网格（`y = 1 + a + 10b + 100c + 1000d`）上 `pivot_n(["a"], "y") = {(0,): 556.0, (1,): 557.0}`、`pivot_n(["a","b"], "y")` 四格 `551 / 561 / 552 / 562`、`pivot_n(["d","c"], "y")` 四格 `6.5 / 106.5 / 1006.5 / 1106.5`，并解释 `pivot_n` 的 1 / 2 / 3 轴分别等价 `marginal` / `pivot` / `pivot3` 与四个校验（空 axes、单字符串、重复轴、未知轴）（7.15 节）
 - [ ] 能手算合成网格 `pareto(("y", "k"), maximize=("k",))` 三档前沿 `(y, k) = (1,0)/(2,1)/(12,2)` 与 `score({"y": 1.0, "k": 1.0}, maximize=("k",))` 的最优 0.009901 / 最差 1.990099；并说出 `lmkd_whatif.WhatIfResult.pareto` 在走查 H 上的四个断言（双指标前沿只剩 `p0 (40,20)`、`maximize=("zram_used_kb",)` 四点 `[40/20, 200/100, 400/200, 134/33]`、`maximize=("swapped_kb",)` 只剩 `(2.0,1024,600)`（swapped 400）、`first_kill_step` 为 None 报错）（7.15 节）
+- [ ] 能说清整机 `run_cost_benefit_scan` 的 4 个新可选换入轴（`swap_in_page_kb / swap_in_fault_kb_per_step / swap_in_decompress_ms_per_mb / swap_in_cost_some_per_mb`，`None` = 不扫、行快照取 `base.swap_in` 值、`base.swap_in is None` 取 `SwapInConfig()` 默认 4 / 0 / 0.0 / 0.0）、轴顺序（接在 `sim.compress_ratio` 之后，`swap_in.cost_some_per_mb` 最快，最多 9 轴）、空序列 / 需 `base.swap_in` / 非法取值报错口径，以及 `OPTIONAL_AXES` 与 `find` 的 4 个新关键字（7.16 节）
+- [ ] 能手算网格 A（`fault ∈ {0, 200}` × `cost_some ∈ {0.0, 2.56}`）：p1 / p2 `peak_some=25.93 / swapped_kb=1 200 / compress_ms=5.859`，p3 `33.418 / 1 400 / 6.836 / swap_in_kb=200 / pages=50 / ms=1.0`，p4 `33.918 / swap_in_cost_some=0.5`；并解释 `fault=0` 时 `cost_some` 轴为什么无效、`pareto(("peak_some", "swapped_kb"), maximize=("swapped_kb",))` 为什么得 `[p1, p3]` 而默认 `pareto()` 只剩 `[p1]`（7.16 节）
+- [ ] 能手算网格 B（`page_kb ∈ {4, 16}` × `decompress ∈ {0.0, 5.12}`）：`swap_in_pages` 50 / 50 / 13 / 13（`ceil(200 / page_kb)`）、`swap_in_ms` 0.0 / 1.0 / 0.0 / 1.0，峰值恒 33.418；并说出网格 C 16 点的行序（`page×8 + fault×4 + decompress×2 + cost_some`）与未扫轴快照回退 `base.swap_in` 的两条断言（7.16 节）
