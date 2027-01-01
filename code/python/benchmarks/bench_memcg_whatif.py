@@ -233,7 +233,7 @@ def bench_memcg_whatif_queries() -> None:
     start = time.perf_counter()
     for _ in range(iterations):
         front = result.pareto(
-            ("group.bg.peak_usage_kb", "group.bg.throttled_steps", "memcg.zram_peak_kb")
+            ("group.bg.peak_usage_kb", "group.bg.throttled_steps", "zram_peak_kb")
         )
         assert len(front) == 4
         ranked = result.score(weights)

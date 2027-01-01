@@ -487,7 +487,7 @@ def test_walkthrough_o_pareto_and_score():
     # p1 (2400, 0, 0)、p4 (1500, 1, 450)、p5 (2200, 2, 0)、p6 (2000, 0, 300) 入选；
     # p2 与 p1 向量相同（只留先出现的 p1）；p3 (2200, 3, 0) 被 p5 支配
     front = result.pareto(
-        ("group.bg.peak_usage_kb", "group.bg.throttled_steps", "memcg.zram_peak_kb")
+        ("group.bg.peak_usage_kb", "group.bg.throttled_steps", "zram_peak_kb")
     )
     assert [p.params for p in front] == [
         {"group.bg.high_kb": 0, "memcg.zram_limit_kb": 0},

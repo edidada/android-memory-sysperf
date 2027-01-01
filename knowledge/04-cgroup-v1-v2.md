@@ -223,7 +223,7 @@ killed_pids=[302] / psi_peak_some=45.0 / psi_peak_full=24.0`；宿主 `free_kb=3
 
 - `marginal("group.bg.high_kb", "free_kb")` → `{0: 2 700.0, 1 000: 3 125.0, 1 600: 3 050.0}`（high=1 000 的主效应最好：1 600 只有配 zram 时才能把 `bg` 压住）；
 - `pivot("group.bg.high_kb", "memcg.zram_limit_kb", "group.bg.peak_usage_kb")` 六格即上表峰值；
-- `pareto(("group.bg.peak_usage_kb", "group.bg.throttled_steps", "memcg.zram_peak_kb"))` 前沿 = 第 1、4、5、6 行
+- `pareto(("group.bg.peak_usage_kb", "group.bg.throttled_steps", "zram_peak_kb"))` 前沿 = 第 1、4、5、6 行
   （第 2 行与第 1 行向量相同只留第 1 行；第 3 行 `(2 200, 3, 0)` 被第 5 行 `(2 200, 2, 0)` 支配）；
 - `score({"group.bg.peak_usage_kb": 1.0, "group.bg.throttled_steps": 1.0})` 排名分数 `[0.333333, 0.555556, 1.0, 1.0, 1.444444, 1.777778]`
   （第 4 行最优、第 3 行最差）；`pareto(("group.bg.throttled_steps", "free_kb"), maximize=("free_kb",))` 只剩第 4、6 行。
