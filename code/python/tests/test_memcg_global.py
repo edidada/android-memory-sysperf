@@ -377,7 +377,8 @@ def test_sys_psi_ok_decay_after_global_reclaim_reaches_low():
     first = link.step([MemcgCharge(101, anon_kb=400)], 0)
     assert (first.action, first.free_kb) == (KSWAPD, 500)
     assert first.sys_psi_some_avg10 == 2.0
-    # free 恰好补到 low 500 → 之后空步都是整机 ok：some 2.0 → 1.0 → 0.5 → 0.25 → 0.125 → 0.0625 → 0.0
+    # free 恰好补到 low 500 → 之后空步都是整机 ok：some 2.0 → 1.0 → 0.5 → 0.25 → 0.125 → 0.062 → 0.0
+    # （`PsiDynamics._scale` 每次都 round(…, 3)：round(0.0625, 3) = 0.062；再下一步 0.031 < min_reported 0.05 → 0.0）
     somes = []
     for i in range(1, 7):
         step = link.step([], i * 1_000)
@@ -386,7 +387,7 @@ def test_sys_psi_ok_decay_after_global_reclaim_reaches_low():
         assert step.donor_groups == () and step.protected_groups == ()
         somes.append(step.sys_psi_some_avg10)
         assert step.sys_psi_full_avg10 == 0.0
-    assert somes == [1.0, 0.5, 0.25, 0.125, 0.0625, 0.0]
+    assert somes == [1.0, 0.5, 0.25, 0.125, 0.062, 0.0]
     assert link.summary()["global_ok_steps"] == 6
     assert link.summary()["sys_psi_peak_some_avg10"] == 2.0
 

@@ -705,7 +705,7 @@ anon 300，CACHED，swapped 200，zram 100）、`app_ui`（902，adj 300，anon 
 | `MemcgGroupConfig.low_kb`（`memory.low` 保护线，默认 0 = 不保护） | 加在字段表**末尾**（`(name, high_kb=0, max_kb=0, oom_group=False, low_kb=0)`，旧位置参数仍兼容）；非负校验 `low_kb 不能为负`；组内 high / max 回收**不看**它——自己的限额触发的回收不受 low 保护，low 只在整机回收时由 `memcg_global` 读取；`memcg_whatif` 的 `GROUP_FIELDS` 由 dataclass 自动推导，因此自动多出 `group.<组名>.low_kb` 轴（纯组内回放里它不改变任何指标） |
 | `MemcgSimulator.group_names` / `group_config(group)` | 组名元组（组配置顺序）与组配置访问器（未知组 `KeyError`）；供 `MemcgGlobalLink` 与测试读组顺序 / 组 low_kb |
 | `MemcgSimulator._reclaim_files(group, need_kb)` / `_swap_out(group, need_kb)` | 组内回收拆出的两个原语（**行为与旧 `_reclaim` 逐字段一致**，旧 `_reclaim = _reclaim_files + _swap_out`）：前者只收 `state in RECLAIMABLE_STATES`（cached / frozen）且 `file_kb > 0` 的成员（`(-adj, pid)`），1:1 释放宿主空闲；后者只把 `anon_kb > 0` 的成员换出到共享 zram（`x = min(anon_kb, need, int(zram_free × ratio))`、`cost = int(x / ratio)`、`free += x − cost`），zram 满（`zram_free <= 0`）即停。整机回收的两段阶梯直接调它们，因此整机回收与组内回收共用同一份 zram / free 账本 |
-| `GlobalLinkConfig(min_kb=0, low_kb=0, protect_low=True, psi=PsiDynamicsConfig())` + `validate_global_link_config` | 整机 min / low 水位（默认 0 / 0 = **不启用整机联动**：判定恒 ok、不做全局回收，逐字段等价裸 `MemcgSimulator`）；校验：`min_kb 不能为负` / `low_kb 不能为负` / `low_kb 不能小于 min_kb` / `protect_low 必须是 bool`；`psi` 是**整机** PSI（`/proc/pressure/memory`）的 `PsiDynamics` 配置，独立于各组 `memory.pressure` |
+| `GlobalLinkConfig(min_kb=0, low_kb=0, protect_low=True, psi=PsiDynamicsConfig())` + `validate_global_link_config` | 整机 min / low 水位（默认 0 / 0 = **不启用整机联动**：判定恒 ok、不做全局回收，逐字段等价裸 `MemcgSimulator`）；校验：`min_kb 不能为负` / `low_kb 不能为负` / `low_kb 不能小于 min_kb` / `protect_low 必须是 bool`（`GlobalLinkConfig.__post_init__` 直接调用 `validate_global_link_config`，非法配置构造时就抛 `ValueError`，与 `MemcgGroupConfig` / `MemcgConfig` 同口径）；`psi` 是**整机** PSI（`/proc/pressure/memory`）的 `PsiDynamics` 配置，独立于各组 `memory.pressure`（`psi` 本身的校验在 `PsiDynamics(...)` 构造时做，如 `decay_factor=1.0` 报 `decay_factor 必须在 (0, 1) 之间`） |
 | `MemcgGlobalLink(groups, members, *, config=None, link=None, free_kb=0)` | 内部持 `sim = MemcgSimulator(...)`、`sys_psi = PsiDynamics(link.psi)`；属性 `link / sim / sys_psi / history / watermarks`（`{"min": min_kb, "low": low_kb}`，可直接喂 `watermark.reclaim_action`）；`group_excess_kb(group)` = `max(0, usage − (low_kb if protect_low else 0))`（未保护余量）；`step(charges, ts_ms)` / `run(steps)` / `summary()` |
 | 单步流程（`step`） | ① **组内结算**：`sim.step(charges, ts_ms)`——charge、组内换入、各组 high / max 回收、组内 OOM（含 `oom_group` 整组杀）、组 PSI 全部照旧；② **整机水位判定**：`reclaim_action(sim.free_kb, {"min": min_kb, "low": low_kb})` 得 `ok / kswapd / direct_reclaim`（与 `reclaim_sim` / `watermark.py` 同口径，读的是组内结算**之后**的宿主空闲）；③ **全局回收（仅 `action != "ok"`）**：把宿主空闲补到整机 `low_kb`（`gap = low_kb − free_kb`）；④ **整机 PSI**：`sys_psi.observe(action)`；⑤ `under_min_kb = max(0, min_kb − free_kb)`（全局回收后仍低于整机 min 的缺口，只记账不杀进程） |
 | 供体计划（`_donor_plan`） | 对每个组算 `excess = usage_kb(group) − (组 low_kb if protect_low else 0)`；`protect_low=True` 且 `low_kb > 0` 且 `usage <= low_kb` 的组进 `protected_groups`（整机回收跳过，按组配置顺序）；其余按 `(−excess, 组配置顺序)` 排供体顺序——**未保护余量越大的组越先被回收**，同余量按配置顺序 |
@@ -771,7 +771,8 @@ low 500——**low 保护买的不是「能回收更多」，而是「整机紧�
 由 LMKD / `reclaim_sim` 兜底（本模块不做整机杀进程）。
 
 **OK 步衰减到 0（`test_sys_psi_ok_decay_after_global_reclaim_reaches_low`）**：同一场景，步 1 后 free 恰好 500 = low → 后续空步 action 全是 ok，
-some 依次 `2.0 → 1.0 → 0.5 → 0.25 → 0.125 → 0.0625 → 0.0`（低于 `min_reported=0.05` 归零），full 恒 0.0，`global_ok_steps=6`、`sys_psi_peak_some_avg10=2.0`。
+some 依次 `2.0 → 1.0 → 0.5 → 0.25 → 0.125 → 0.062 → 0.0`（`_scale` 每步 `round(…, 3)`：`round(0.0625, 3) = 0.062`，再乘 0.5 得 0.031 < `min_reported=0.05` 归零），
+full 恒 0.0，`global_ok_steps=6`、`sys_psi_peak_some_avg10=2.0`。
 
 **走查 AK：组内 OOM kill 先把空闲拉回 low 以上 → 整机 ok（`test_walkthrough_ak_group_oom_kill_clears_global_pressure`）**
 

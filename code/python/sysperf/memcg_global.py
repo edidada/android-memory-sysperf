@@ -92,6 +92,10 @@ class GlobalLinkConfig:
     protect_low: bool = True
     psi: PsiDynamicsConfig = field(default_factory=PsiDynamicsConfig)
 
+    def __post_init__(self) -> None:
+        # 与 MemcgGroupConfig / MemcgConfig 同口径：非法配置在构造时就报错（validate_global_link_config 也可单独调用）
+        validate_global_link_config(self)
+
 
 def validate_global_link_config(config: GlobalLinkConfig) -> None:
     if config.min_kb < 0:
