@@ -1,6 +1,6 @@
-"""cgroup v2 内存控制（memcg）的教学模型：`memory.high` 节流、`memory.max` 组内 OOM（含 `memory.oom.group` 整组杀）与按组 PSI。
+"""cgroup v2 内存控制（memcg）的教学模型：`memory.high` 节流、`memory.max` 组内 OOM（含 `memory.oom.group` 整组杀）、按组 PSI 与 zram 换出 / 换入代价。
 
-对应知识点：`knowledge/04-cgroup-v1-v2.md` 第 4.2 / 4.5 节；`knowledge/12-end-to-end-reclaim-simulation.md` 第 8 节（差距项）。
+对应知识点：`knowledge/04-cgroup-v1-v2.md` 第 4.2 / 4.5 / 4.6 节；`knowledge/12-end-to-end-reclaim-simulation.md` 第 8 节（差距项）。
 
 `reclaim_sim.py` 建模的是**整机**视角（一个全局 `free_kb` + 所有进程 + zram + LMKD）；
 真机上还有另一层——**每个 cgroup 自己的内存限额**（Android 上每个 App 通常落在独立的
@@ -22,7 +22,8 @@
    本步没有 charge 的组只让 per-cgroup PSI 按 ok 步衰减；
 2. 组内回收的候选与整机回收同口径：只回收 cached / frozen 成员的页，按 `oom_score_adj` 降序、pid 升序；
    先文件页（直接释放），不够再把匿名页换出到**全机共享**的 zram（上限 `zram_limit_kb`、压缩比
-   `compress_ratio`，净释放 `x − int(x / ratio)`，压缩块占 `int(x / ratio)`）；
+   `compress_ratio`，净释放 `x − int(x / ratio)`，压缩块占 `int(x / ratio)`）；换出的匿名页可在后续步
+   经 `swap_in_kb_per_group_per_step` 从 zram 换回物理内存（见第 7 条）；
 3. 每次 charge 触发**最多一次**组内 OOM 触发（与 reclaim_sim 一步最多杀一个同口径）：候选为组内存活且
    `oom_score_adj >= kill_adj` 的成员，按 `lmkd.select_victim` 规则选出触发者（`oom_score_adj` 最大，同分
    `kill_heaviest=True` 取 rss 最大、再取 pid 最大）；没有够格候选就只记 `oom`、不杀；
@@ -40,25 +41,39 @@
    - `low`：本模型不产生（恒 0）；
 5. per-cgroup PSI 直接复用 `psi_dynamics.PsiDynamics`（每组一个实例）：本步触发过 high 或 max 回收 →
    记一次 direct reclaim（some +`some_gain_direct`，连续 `full_after_consecutive_direct` 步起 full
-   开始累加）；本步发生了组内 OOM kill → 在 direct 之后再 `relieve()` 折扣；本步未触发任何限额 →
-   记一次 ok 步（指数衰减）。每组每步恰好 observe 一次；本步如果发生了换出且
-   `swap_cost_some_per_mb > 0`，换出代价经 `add_some` 叠加到**该组** some（在 observe 之后、
-   `relieve` 之前，与 `reclaim_sim` 的 swap_cost 顺序同口径）；
+   开始累加）；本步发生了组内 OOM kill → 在 direct 之后再 `relieve()` 折扣；本步未触发任何限额（含没收到
+   charge 但发生了换入的组）→ 记一次 ok 步（指数衰减）。每组每步恰好 observe 一次；本步如果发生了换出且
+   `swap_cost_some_per_mb > 0`，换出代价经 `add_some` 叠加到**该组** some；如果发生了换入且
+   `swap_in_cost_some_per_mb > 0`，换入代价再经 `add_some` 叠加到该组 some（顺序：observe → 换出代价 →
+   换入代价 → `relieve`，与 `reclaim_sim` 的 swap_cost / swap_in 顺序同口径）；
 6. 换出代价账本（默认 0.0 = 不计代价，旧行为逐字段不变）：每次组内 `_reclaim`（high / max 两段各自
    结算）换出 `s` kB 原始匿名页时，按 `compress_ms(kb) = round(kb × compress_ms_per_mb / 1024, 3)`
    累计压缩 CPU 耗时 `compress_ms`，按 `swap_cost_some(kb) = round(kb × swap_cost_some_per_mb / 1024, 3)`
    累计 some 增量 `swap_cost_some`；两者都进 `MemcgGroupStep`、`summary()` 每组累计
    （`compress_ms` / `swap_cost_some`）与 `memcg_whatif.flatten_memcg_summary` 的跨组总额；
-7. 宿主空闲 `free_kb` 只做台账（charge 扣减并触底钳制为 0；组内回收释放 `file + (x − int(x / ratio))`；
-   kill 释放常驻页与 zram 压缩块），**不建模整机水位 / 全局 kswapd / LMKD**——全局回收仍是
-   `reclaim_sim` 的职责；`memory.low` 的「父组 / 全局回收时对兄弟组的相对保护」也不在本模块范围内。
-   台账不变量：`free_kb + Σ存活成员(anon_kb + file_kb) + zram_used_kb` 全程守恒（charge 只是把空闲
-   搬进成员，回收 / 换出 / kill 只是搬回去）。
+7. 换入代价账本（zram swap-in，默认 `swap_in_kb_per_group_per_step=0` = 不换入，旧行为逐字段不变）：
+   每步在施加 charge 之后、限额检查之前，对**每个组**（按组配置顺序）从本组仍在 zram 里（`zram_kb > 0`）的
+   cached / frozen 存活成员换回最多 `swap_in_kb_per_group_per_step` kB 原始匿名页——候选按 `oom_score_adj` 降序、
+   pid 升序，每个成员可换回上限 `orig_backed = min(swapped_kb, ceil(zram_kb × compress_ratio))`，换入
+   `x = min(剩余预算, orig_backed)` 时释放压缩块 `c = zram_kb`（取完）或 `c = min(zram_kb, int(x / compress_ratio))`
+   （截断，与换出 `int(x / ratio)` 对称）：账本 `anon_kb += x`、`swapped_kb −= x`、`zram_kb −= c`、
+   `zram_used_kb −= c`、宿主空闲净减 `x − c`（触底钳制为 0），台账不变量不变；本步发生换入的组**视同收到 charge**
+   做一次限额检查（内核换入缺页也是 charge），于是「换入 → usage 回升超 high → 又被换出」的组内抖动自然出现。
+   换入 `x` kB 按 `swap_in_ms(x) = round(x × swap_in_decompress_ms_per_mb / 1024, 3)` 记解压 CPU 耗时、按
+   `swap_in_cost_some(x) = round(x × swap_in_cost_some_per_mb / 1024, 3)` 叠加到该组 some（见第 5 条顺序）；
+   三者进 `MemcgGroupStep`（`swap_in_kb / swap_in_ms / swap_in_cost_some`）、`summary()` 每组同名键与
+   `memcg_whatif.flatten_memcg_summary` 的跨组总额；
+8. 宿主空闲 `free_kb` 只做台账（charge 扣减并触底钳制为 0；组内回收释放 `file + (x − int(x / ratio))`；
+   kill 释放常驻页与 zram 压缩块；换入净减 `x − int(x / ratio)` 并释放压缩块），**不建模整机水位 / 全局 kswapd /
+   LMKD**——全局回收仍是 `reclaim_sim` 的职责；`memory.low` 的「父组 / 全局回收时对兄弟组的相对保护」也不在
+   本模块范围内。台账不变量：`free_kb + Σ存活成员(anon_kb + file_kb) + zram_used_kb` 全程守恒（charge 只是把
+   空闲搬进成员，回收 / 换出 / 换入 / kill 只是搬回去）。
 
 所有默认值都是教学取值，不是真机标定。
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -137,7 +152,13 @@ class MemcgConfig:
     - compress_ms_per_mb：换出代价系数（默认 0.0 = 不计代价）——每换出 1 MB（1024 kB）原始匿名页的
       zram 压缩 CPU 耗时（毫秒），累计到 `MemcgGroupStep.compress_ms` / `summary()` 每组 `compress_ms`；
     - swap_cost_some_per_mb：换出代价系数（默认 0.0 = 不计代价）——每换出 1 MB 额外叠加到**该组**
-      `memory.pressure` some avg10 的百分点，经 `PsiDynamics.add_some` 叠加。
+      `memory.pressure` some avg10 的百分点，经 `PsiDynamics.add_some` 叠加；
+    - swap_in_kb_per_group_per_step：**每组每步**最多从本组 zram 换回多少 kB 原始匿名页（默认 0 = 不换入；
+      > 0 时每步在 charge 之后、限额检查之前做组内换入，发生换入的组视同收到 charge 做一次限额检查）；
+    - swap_in_decompress_ms_per_mb：换入代价系数（默认 0.0 = 不计代价）——每换入 1 MB（1024 kB）原始匿名页的
+      zram 解压 CPU 耗时（毫秒），累计到 `MemcgGroupStep.swap_in_ms` / `summary()` 每组 `swap_in_ms`；
+    - swap_in_cost_some_per_mb：换入代价系数（默认 0.0 = 不计代价）——每换入 1 MB 额外叠加到**该组**
+      `memory.pressure` some avg10 的百分点，经 `PsiDynamics.add_some` 叠加（在换出代价之后、`relieve` 之前）。
     """
 
     zram_limit_kb: int = 0
@@ -147,6 +168,9 @@ class MemcgConfig:
     kill_heaviest: bool = True
     compress_ms_per_mb: float = 0.0
     swap_cost_some_per_mb: float = 0.0
+    swap_in_kb_per_group_per_step: int = 0
+    swap_in_decompress_ms_per_mb: float = 0.0
+    swap_in_cost_some_per_mb: float = 0.0
 
     def __post_init__(self) -> None:
         if self.zram_limit_kb < 0:
@@ -161,6 +185,12 @@ class MemcgConfig:
             raise ValueError("compress_ms_per_mb 不能为负")
         if not (self.swap_cost_some_per_mb >= 0.0):
             raise ValueError("swap_cost_some_per_mb 不能为负")
+        if self.swap_in_kb_per_group_per_step < 0:
+            raise ValueError("swap_in_kb_per_group_per_step 不能为负")
+        if not (self.swap_in_decompress_ms_per_mb >= 0.0):
+            raise ValueError("swap_in_decompress_ms_per_mb 不能为负")
+        if not (self.swap_in_cost_some_per_mb >= 0.0):
+            raise ValueError("swap_in_cost_some_per_mb 不能为负")
 
     def compress_ms(self, swapped_kb: int) -> float:
         """组内换出 `swapped_kb` kB 原始匿名页的 zram 压缩 CPU 耗时（ms）。
@@ -179,6 +209,24 @@ class MemcgConfig:
         if swapped_kb <= 0 or self.swap_cost_some_per_mb <= 0.0:
             return 0.0
         return round(swapped_kb * self.swap_cost_some_per_mb / 1024.0, 3)
+
+    def swap_in_ms(self, swapped_in_kb: int) -> float:
+        """组内换入 `swapped_in_kb` kB 原始匿名页的 zram 解压 CPU 耗时（ms）。
+
+        `swapped_in_kb <= 0` 或系数为 0 → 0.0；否则 `round(swapped_in_kb × 系数 / 1024, 3)`。
+        """
+        if swapped_in_kb <= 0 or self.swap_in_decompress_ms_per_mb <= 0.0:
+            return 0.0
+        return round(swapped_in_kb * self.swap_in_decompress_ms_per_mb / 1024.0, 3)
+
+    def swap_in_cost_some(self, swapped_in_kb: int) -> float:
+        """组内换入 `swapped_in_kb` kB 原始匿名页带来的该组 some avg10 额外增量（百分点）。
+
+        `swapped_in_kb <= 0` 或系数为 0 → 0.0；否则 `round(swapped_in_kb × 系数 / 1024, 3)`。
+        """
+        if swapped_in_kb <= 0 or self.swap_in_cost_some_per_mb <= 0.0:
+            return 0.0
+        return round(swapped_in_kb * self.swap_in_cost_some_per_mb / 1024.0, 3)
 
 
 @dataclass(frozen=True)
@@ -234,6 +282,9 @@ class MemcgGroupStep:
     compress_ms: float = 0.0  # 本步该组换出压缩 CPU 耗时（ms，按 compress_ms_per_mb 折算）
     swap_cost_some: float = 0.0  # 本步该组换出叠加到 some avg10 的增量（百分点）
     oom_group_kill: bool = False  # 本步该组发生了整组 OOM 击杀（oom_group=True 且确实杀到了）
+    swap_in_kb: int = 0  # 本步该组从 zram 换入的原始匿名页 kB（swap_in_kb_per_group_per_step = 0 时恒 0）
+    swap_in_ms: float = 0.0  # 本步该组换入解压 CPU 耗时（ms，按 swap_in_decompress_ms_per_mb 折算）
+    swap_in_cost_some: float = 0.0  # 本步该组换入叠加到 some avg10 的增量（百分点）
 
 
 @dataclass(frozen=True)
@@ -295,6 +346,9 @@ class MemcgSimulator:
         self._swapped_kb: Dict[str, int] = {name: 0 for name in self._groups}
         self._compress_ms: Dict[str, float] = {name: 0.0 for name in self._groups}
         self._swap_cost_some: Dict[str, float] = {name: 0.0 for name in self._groups}
+        self._swap_in_kb: Dict[str, int] = {name: 0 for name in self._groups}
+        self._swap_in_ms: Dict[str, float] = {name: 0.0 for name in self._groups}
+        self._swap_in_cost_some: Dict[str, float] = {name: 0.0 for name in self._groups}
         self._throttled_steps: Dict[str, int] = {name: 0 for name in self._groups}
         self._peak_usage_kb: Dict[str, int] = {
             name: self.usage_kb(name) for name in self._groups
@@ -401,6 +455,51 @@ class MemcgSimulator:
                 need -= x
         return reclaimed_file, swapped
 
+    def _swap_in(self, group: str, limit_kb: int) -> int:
+        """把最多 limit_kb kB 原始匿名页从 zram 换回本组 cached / frozen 成员（swap-in fault），返回换入 kB。
+
+        - 候选为本组存活、`state in RECLAIMABLE_STATES` 且 `zram_kb > 0`（仍在 zram 里有压缩块）的成员，
+          按 `oom_score_adj` 降序、pid 升序取（与 `_reclaim` 的 anon 候选 / `reclaim_sim._swap_in` 同口径）；
+        - 每个成员当前在 zram 里的原始页估计 `orig_backed = min(swapped_kb, ceil(zram_kb × ratio))`；
+          换入 `x = min(剩余预算, orig_backed)` 原始页：取完（`x >= orig_backed`）时释放它全部 `zram_kb`，
+          否则释放 `c = min(zram_kb, int(x / ratio))`（与换出的 `int(x / ratio)` 截断对称）；
+        - 账本：`anon_kb += x`、`swapped_kb −= x`、`zram_kb −= c`、`zram_used_kb −= c`，
+          宿主空闲净减 `x − c`（恢复 x kB 物理页、释放 c kB 压缩块），触底钳制为 0。
+        """
+        if limit_kb <= 0:
+            return 0
+        ratio = self.config.compress_ratio
+        remaining = limit_kb
+        total_orig = 0
+        total_comp = 0
+        candidates = [
+            m
+            for m in self._members_of(group)
+            if m.state in RECLAIMABLE_STATES and m.zram_kb > 0
+        ]
+        candidates.sort(key=lambda m: (-m.oom_score_adj, m.pid))
+        for m in candidates:
+            if remaining <= 0:
+                break
+            orig_backed = min(m.swapped_kb, math.ceil(m.zram_kb * ratio))
+            if orig_backed <= 0:
+                continue
+            x = min(remaining, orig_backed)
+            if x >= orig_backed:
+                c = m.zram_kb
+            else:
+                c = min(m.zram_kb, int(x / ratio))
+            m.anon_kb += x
+            m.swapped_kb -= x
+            m.zram_kb -= c
+            self.zram_used_kb -= c
+            total_orig += x
+            total_comp += c
+            remaining -= x
+        if total_orig > 0:
+            self.free_kb = max(0, self.free_kb - (total_orig - total_comp))
+        return total_orig
+
     def _pick_victim(self, group: str) -> Optional[MemcgMember]:
         """组内 OOM victim：本组存活且 `oom_score_adj >= kill_adj` 的成员按 select_victim 规则选。"""
         table = {
@@ -437,8 +536,13 @@ class MemcgSimulator:
         return freed
 
     # ---------- 主流程 ----------
-    def _enforce(self, group: str, ts_ms: int) -> MemcgGroupStep:
-        """对本步收到 charge 的组做 memory.high / memory.max 限额检查并推进该组 PSI。"""
+    def _enforce(
+        self, group: str, ts_ms: int, swap_in_kb: int = 0
+    ) -> MemcgGroupStep:
+        """对本步收到 charge（或发生换入）的组做 memory.high / memory.max 限额检查并推进该组 PSI。
+
+        `swap_in_kb` 为本步 `_swap_in` 已换入该组的原始匿名页 kB（0 = 无换入），只用于换入代价账本与步快照。
+        """
         cfg = self._groups[group]
         usage = self.usage_kb(group)
         if usage > self._peak_usage_kb[group]:
@@ -447,6 +551,8 @@ class MemcgSimulator:
         swapped = 0
         compress_ms = 0.0
         swap_cost_some = 0.0
+        swap_in_ms = self.config.swap_in_ms(swap_in_kb)
+        swap_in_cost_some = self.config.swap_in_cost_some(swap_in_kb)
         high_hit = False
         high_throttled = False
         max_hit = False
@@ -518,6 +624,11 @@ class MemcgSimulator:
         self._swap_cost_some[group] = round(
             self._swap_cost_some[group] + swap_cost_some, 3
         )
+        self._swap_in_kb[group] += swap_in_kb
+        self._swap_in_ms[group] = round(self._swap_in_ms[group] + swap_in_ms, 3)
+        self._swap_in_cost_some[group] = round(
+            self._swap_in_cost_some[group] + swap_in_cost_some, 3
+        )
         psi = self._psi[group]
         if high_hit or max_hit:
             psi.observe(DIRECT_RECLAIM)
@@ -525,6 +636,8 @@ class MemcgSimulator:
             psi.observe(OK)
         if swap_cost_some > 0.0:
             psi.add_some(swap_cost_some)
+        if swap_in_cost_some > 0.0:
+            psi.add_some(swap_in_cost_some)
         if killed is not None:
             psi.relieve()
         return MemcgGroupStep(
@@ -541,10 +654,13 @@ class MemcgSimulator:
             compress_ms=compress_ms,
             swap_cost_some=swap_cost_some,
             oom_group_kill=oom_group_kill,
+            swap_in_kb=swap_in_kb,
+            swap_in_ms=swap_in_ms,
+            swap_in_cost_some=swap_in_cost_some,
         )
 
     def step(self, charges: Iterable[MemcgCharge], ts_ms: int) -> MemcgStepResult:
-        """施加本步的 charge 列表并推进一次限额检查；返回本步结果并记入 history。"""
+        """施加本步的 charge 列表（随后按配置做组内换入）并推进一次限额检查；返回本步结果并记入 history。"""
         charged: List[str] = []
         for c in charges:
             member: Optional[MemcgMember] = None
@@ -564,10 +680,20 @@ class MemcgSimulator:
             self.free_kb = max(0, self.free_kb - kb)
             if member.group not in charged:
                 charged.append(member.group)
+        # 组内换入（zram swap-in）：按组配置顺序，每组最多 swap_in_kb_per_group_per_step kB；
+        # 发生换入的组视同收到 charge（内核换入缺页也是 charge）→ 同样进入本步限额检查
+        swapped_in: Dict[str, int] = {}
+        if self.config.swap_in_kb_per_group_per_step > 0:
+            for name in self._groups:
+                got = self._swap_in(name, self.config.swap_in_kb_per_group_per_step)
+                if got > 0:
+                    swapped_in[name] = got
         steps: List[MemcgGroupStep] = []
         for name in self._groups:  # 按组配置顺序输出
-            if name in charged:
-                steps.append(self._enforce(name, ts_ms))
+            if name in charged or name in swapped_in:
+                steps.append(
+                    self._enforce(name, ts_ms, swap_in_kb=swapped_in.get(name, 0))
+                )
             else:
                 psi = self._psi[name]
                 psi.observe(OK)
@@ -604,7 +730,7 @@ class MemcgSimulator:
         return results
 
     def summary(self) -> Dict[str, object]:
-        """汇总：步数、宿主 free / zram 与每组累计（事件、回收量、换出代价 compress_ms / swap_cost_some、PSI 峰值、被杀 pid；`oom_group_kills` 为整组 OOM 击杀步数）。"""
+        """汇总：步数、宿主 free / zram 与每组累计（事件、回收量、换出代价 compress_ms / swap_cost_some、换入 swap_in_kb / swap_in_ms / swap_in_cost_some、PSI 峰值、被杀 pid；`oom_group_kills` 为整组 OOM 击杀步数）。"""
         groups: Dict[str, Dict[str, object]] = {}
         for name in self._groups:
             ev = self._events[name]
@@ -622,6 +748,9 @@ class MemcgSimulator:
                 "swapped_kb": self._swapped_kb[name],
                 "compress_ms": self._compress_ms[name],
                 "swap_cost_some": self._swap_cost_some[name],
+                "swap_in_kb": self._swap_in_kb[name],
+                "swap_in_ms": self._swap_in_ms[name],
+                "swap_in_cost_some": self._swap_in_cost_some[name],
                 "psi_some_avg10": psi.some_avg10,
                 "psi_full_avg10": psi.full_avg10,
                 "psi_peak_some_avg10": psi.peak_some_avg10,

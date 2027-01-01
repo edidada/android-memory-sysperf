@@ -9,7 +9,8 @@
 
 - 轴（axis）是「参数名 → 取值序列」，支持两种写法：
   - `memcg.<MemcgConfig 字段>`：共享配置的标量数值字段 `zram_limit_kb / compress_ratio / kill_adj /
-    compress_ms_per_mb / swap_cost_some_per_mb`（`psi` 嵌套配置与 bool 字段 `kill_heaviest` 不是轴）；
+    compress_ms_per_mb / swap_cost_some_per_mb / swap_in_kb_per_group_per_step / swap_in_decompress_ms_per_mb /
+    swap_in_cost_some_per_mb`（`psi` 嵌套配置与 bool 字段 `kill_heaviest` 不是轴）；
   - `group.<组名>.<字段>`：某个组的限额字段 `high_kb`（`memory.high`）、`max_kb`（`memory.max`）或
     `oom_group`（`memory.oom.group`，bool 轴：`True` = 整组一起杀、`False` = 只杀触发者）；
     组名必须出现在 `base_groups` 里，否则 `ValueError`。
@@ -20,10 +21,11 @@
 - `MemcgWhatIfPoint` 的指标命名：
   - 顶层：`steps / free_kb / zram_used_kb / zram_peak_kb / free_floor_kb`；
   - 每组：`group.<组名>.<字段>`（`usage_kb / peak_usage_kb / high_events / max_events / oom_events / oom_kills /
-    oom_group_kills / throttled_steps / reclaimed_file_kb / swapped_kb / compress_ms / swap_cost_some / psi_some_avg10 /
+    oom_group_kills / throttled_steps / reclaimed_file_kb / swapped_kb / compress_ms / swap_cost_some /
+    swap_in_kb / swap_in_ms / swap_in_cost_some / psi_some_avg10 /
     psi_full_avg10 / psi_peak_some_avg10 / psi_peak_full_avg10 / killed_pids`）；
   - 跨组汇总：`oom_kills_total / oom_group_kills_total / throttled_steps_total / reclaimed_file_kb_total / swapped_kb_total /
-    compress_ms_total / swap_cost_some_total`；
+    compress_ms_total / swap_cost_some_total / swap_in_kb_total / swap_in_ms_total / swap_in_cost_some_total`；
   - 派生：`first_oom_kill_step`（首次组内 OOM kill 的 1-based 步号，没有则 None）/ `oom_kill_steps`（发生 kill 的步数）；
 - `MemcgWhatIfResult` 提供 `find` / `values` / `best` / `marginal`（单轴均值 = 主效应）/ `pivot`（两轴交叉表 = 交互）/
   `pivot3`（三轴交叉表）/ `pivot_n`（通用 N 轴交叉表）/ `pareto`（多指标帕累托前沿，可把个别指标标 `maximize`）/
@@ -87,7 +89,8 @@ def parse_axis(name: str) -> Tuple[str, str, str]:
     """解析轴名，返回 `(kind, group, field)`。
 
     - `memcg.<字段>` → `("memcg", "", <MemcgConfig 标量数值字段>)`（`zram_limit_kb / compress_ratio / kill_adj /
-      compress_ms_per_mb / swap_cost_some_per_mb`）；
+      compress_ms_per_mb / swap_cost_some_per_mb / swap_in_kb_per_group_per_step / swap_in_decompress_ms_per_mb /
+      swap_in_cost_some_per_mb`）；
     - `group.<组名>.<字段>` → `("group", <组名>, <high_kb|max_kb|oom_group>)`；
     - 其他写法 → `ValueError`。
     """
@@ -157,9 +160,10 @@ def flatten_memcg_summary(summary: Mapping[str, Any]) -> Dict[str, Any]:
 
     - 顶层：`steps / free_kb / zram_used_kb / zram_peak_kb`；
     - 每组：`group.<组名>.<summary 里该组的每个键>`（`killed_pids` 拷贝成新 list；含换出代价 `compress_ms` /
-      `swap_cost_some`）；
+      `swap_cost_some` 与换入 `swap_in_kb / swap_in_ms / swap_in_cost_some`）；
     - 跨组汇总：`oom_kills_total / oom_group_kills_total / throttled_steps_total / reclaimed_file_kb_total / swapped_kb_total /
-      compress_ms_total / swap_cost_some_total`（两个代价总额逐组累加后 `round(…, 3)`）。
+      compress_ms_total / swap_cost_some_total / swap_in_kb_total / swap_in_ms_total / swap_in_cost_some_total`
+      （三个代价总额逐组累加后 `round(…, 3)`，`swap_in_kb_total` 为整数 kB）。
     """
     flat: Dict[str, Any] = {
         "steps": summary["steps"],
@@ -174,6 +178,9 @@ def flatten_memcg_summary(summary: Mapping[str, Any]) -> Dict[str, Any]:
     swapped_total = 0
     compress_total = 0.0
     swap_cost_some_total = 0.0
+    swap_in_kb_total = 0
+    swap_in_ms_total = 0.0
+    swap_in_cost_some_total = 0.0
     for name, g in summary["groups"].items():
         oom_kills_total += g["oom_kills"]
         oom_group_kills_total += g.get("oom_group_kills", 0)
@@ -184,6 +191,11 @@ def flatten_memcg_summary(summary: Mapping[str, Any]) -> Dict[str, Any]:
         swap_cost_some_total = round(
             swap_cost_some_total + g.get("swap_cost_some", 0.0), 3
         )
+        swap_in_kb_total += g.get("swap_in_kb", 0)
+        swap_in_ms_total = round(swap_in_ms_total + g.get("swap_in_ms", 0.0), 3)
+        swap_in_cost_some_total = round(
+            swap_in_cost_some_total + g.get("swap_in_cost_some", 0.0), 3
+        )
         for key, value in g.items():
             flat[f"group.{name}.{key}"] = list(value) if key == "killed_pids" else value
     flat["oom_kills_total"] = oom_kills_total
@@ -193,6 +205,9 @@ def flatten_memcg_summary(summary: Mapping[str, Any]) -> Dict[str, Any]:
     flat["swapped_kb_total"] = swapped_total
     flat["compress_ms_total"] = compress_total
     flat["swap_cost_some_total"] = swap_cost_some_total
+    flat["swap_in_kb_total"] = swap_in_kb_total
+    flat["swap_in_ms_total"] = swap_in_ms_total
+    flat["swap_in_cost_some_total"] = swap_in_cost_some_total
     return flat
 
 

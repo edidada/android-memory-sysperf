@@ -14,6 +14,11 @@
   3 步 charge），断言 False 点 `kill_steps=(1, 2) / max_events=2 / free_floor_kb=3 500`、True 点
   `kill_steps=(1,) / max_events=1 / oom_group_kills=1 / psi_some_avg10=1.5 / free_floor_kb=4 000`，
   `values("group.app.oom_group_kills") == [0, 1]`、`marginal("group.app.oom_group", "free_floor_kb") == {False: 3 500.0, True: 4 000.0}`
+- memcg_whatif_swap_in_axis：200 轮 × 3 点数值轴网格（走查 U：`memcg.swap_in_kb_per_group_per_step ∈ {0, 100, 300}`，
+  3 步 charge），断言 `values("group.app.swap_in_kb") == [0, 200, 200]`、
+  `values("group.app.high_events") == [1, 3, 3]`、`values("group.app.psi_some_avg10") == [3.75, 45.0, 45.0]`、
+  预算轴 `marginal("memcg.swap_in_kb_per_group_per_step", "group.app.high_events") == {0: 1.0, 100: 3.0, 300: 3.0}`、
+  `pareto(("group.app.high_events", "group.app.psi_some_avg10"))` 只剩预算 0 点
 
 用法（在 code/python 目录下）:
     python benchmarks/bench_memcg_whatif.py
@@ -40,6 +45,7 @@ MEMCG_WHATIF_HIGH_GRID_BUDGET_MS = 2500.0  # 100 轮 × 6 点 × 走查 M
 MEMCG_WHATIF_MAX_GRID_BUDGET_MS = 2500.0  # 100 轮 × 6 点 × 走查 N
 MEMCG_WHATIF_QUERIES_BUDGET_MS = 2000.0  # 2 000 轮查询
 MEMCG_WHATIF_OOM_GROUP_BUDGET_MS = 1500.0  # 200 轮 × 2 点 bool 轴网格（走查 S）
+MEMCG_WHATIF_SWAP_IN_AXIS_BUDGET_MS = 1500.0  # 200 轮 × 3 点预算轴网格（走查 U）
 
 # 走查 M 场景（与 tests/test_memcg.py 同口径）
 M_GROUPS = (("bg", 1_000, 0), ("fg", 0, 0))
@@ -81,6 +87,15 @@ S_MEMBERS = (
 S_STEPS = (
     (0, ((403, 100, 0),)),
     (1_000, ((403, 100, 0),)),
+    (2_000, ()),
+)
+
+# 走查 U 场景（组内换入 → 再超 high → 又被换出，与 tests/test_memcg_swap_in.py 同口径）
+U_GROUPS = (("app", 1_000, 0),)
+U_MEMBERS = (("app_cache", 601, "app", 900, 800, 0, CACHED),)
+U_STEPS = (
+    (0, ((601, 300, 0),)),
+    (1_000, ()),
     (2_000, ()),
 )
 
@@ -326,11 +341,54 @@ def bench_memcg_whatif_oom_group() -> None:
     )
 
 
+def bench_memcg_whatif_swap_in_axis() -> None:
+    """200 轮 × 3 点数值轴网格：`memcg.swap_in_kb_per_group_per_step ∈ {0, 100, 300}`（走查 U）吞吐与断言。"""
+    iterations = 200
+    steps = _steps(U_STEPS)
+    config = MemcgConfig(zram_limit_kb=600, compress_ratio=2.0)
+    total_psi = 0.0
+    start = time.perf_counter()
+    for _ in range(iterations):
+        result = run_memcg_grid(
+            _groups(U_GROUPS),
+            lambda: _members(U_MEMBERS),
+            steps,
+            {"memcg.swap_in_kb_per_group_per_step": [0, 100, 300]},
+            config=config,
+            free_kb=3_000,
+        )
+        assert len(result) == 3
+        assert result.axis_names == ("memcg.swap_in_kb_per_group_per_step",)
+        assert result.values("group.app.swap_in_kb") == [0, 200, 200]
+        assert result.values("group.app.high_events") == [1, 3, 3]
+        assert result.values("group.app.swapped_kb") == [100, 300, 300]
+        assert result.values("group.app.psi_some_avg10") == [3.75, 45.0, 45.0]
+        assert result.values("group.app.psi_full_avg10") == [0.0, 24.0, 24.0]
+        assert result.marginal(
+            "memcg.swap_in_kb_per_group_per_step", "group.app.high_events"
+        ) == {0: 1.0, 100: 3.0, 300: 3.0}
+        front = result.pareto(("group.app.high_events", "group.app.psi_some_avg10"))
+        assert [p.params["memcg.swap_in_kb_per_group_per_step"] for p in front] == [0]
+        total_psi += sum(result.values("group.app.psi_some_avg10"))
+    elapsed = (time.perf_counter() - start) * 1000.0
+
+    assert total_psi == 93.75 * iterations
+    detail = (
+        f"{iterations} iterations x 3-point swap-in budget grid (0/100/300, "
+        f"{len(steps)} steps), avg {elapsed / iterations * 1000.0:.1f} us/round; "
+        f"swap_in_kb=[0,200,200] high_events=[1,3,3] psi_some=[3.75,45.0,45.0] front=1"
+    )
+    check_budget(
+        "memcg_whatif_swap_in_axis", elapsed, MEMCG_WHATIF_SWAP_IN_AXIS_BUDGET_MS, detail
+    )
+
+
 def main() -> int:
     bench_memcg_whatif_high_grid()
     bench_memcg_whatif_max_grid()
     bench_memcg_whatif_queries()
     bench_memcg_whatif_oom_group()
+    bench_memcg_whatif_swap_in_axis()
     if failures:
         print("BENCH MEMCG WHATIF FAILED: " + "; ".join(failures))
         return 1

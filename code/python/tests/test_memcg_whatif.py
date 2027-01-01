@@ -121,6 +121,9 @@ def test_parse_axis_and_fields():
         "kill_adj",
         "compress_ms_per_mb",
         "swap_cost_some_per_mb",
+        "swap_in_kb_per_group_per_step",
+        "swap_in_decompress_ms_per_mb",
+        "swap_in_cost_some_per_mb",
     }
     assert GROUP_FIELDS == {"high_kb", "max_kb", "oom_group"}
     assert DERIVED_METRICS == ("first_oom_kill_step", "oom_kill_steps")
@@ -133,6 +136,21 @@ def test_parse_axis_and_fields():
         "memcg",
         "",
         "swap_cost_some_per_mb",
+    )
+    assert parse_axis("memcg.swap_in_kb_per_group_per_step") == (
+        "memcg",
+        "",
+        "swap_in_kb_per_group_per_step",
+    )
+    assert parse_axis("memcg.swap_in_decompress_ms_per_mb") == (
+        "memcg",
+        "",
+        "swap_in_decompress_ms_per_mb",
+    )
+    assert parse_axis("memcg.swap_in_cost_some_per_mb") == (
+        "memcg",
+        "",
+        "swap_in_cost_some_per_mb",
     )
     assert parse_axis("group.bg.high_kb") == ("group", "bg", "high_kb")
     assert parse_axis("group.app_0.max_kb") == ("group", "app_0", "max_kb")
@@ -227,6 +245,13 @@ def test_flatten_memcg_summary_of_walkthrough_m():
     assert flat["throttled_steps_total"] == 1
     assert flat["reclaimed_file_kb_total"] == 200
     assert flat["swapped_kb_total"] == 900
+    # 换入未开启：换入字段恒 0，跨组总额为 0
+    assert flat["group.bg.swap_in_kb"] == 0
+    assert flat["group.bg.swap_in_ms"] == 0.0
+    assert flat["group.bg.swap_in_cost_some"] == 0.0
+    assert flat["swap_in_kb_total"] == 0
+    assert flat["swap_in_ms_total"] == 0.0
+    assert flat["swap_in_cost_some_total"] == 0.0
 
 
 # ---------------------------------------------------------------------------

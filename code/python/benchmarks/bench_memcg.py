@@ -17,6 +17,12 @@
   断言每轮 `max_events=1 / oom_events=1 / oom_kills=2 / oom_group_kills=1 / killed_pids=[401, 402]`、
   步 1 `oom_group_kill=True` 且 `oom_killed.freed_kb=1 200 / group_killed_pids=(402,)`、
   `psi_peak_some_avg10=15.0 / psi_some_avg10=1.5`、`free_kb=4 000`，台账守恒 `== 4 800`
+- memcg_swap_in_cycle：200 轮 × 走查 V（组内换入：预算 400/步、3 个 cached 成员在 zram + 1 个 active，4 步），
+  断言每轮步级 `swap_in_kb=[400, 400, 300, 0]`、`swap_in_ms=5.5 / swap_in_cost_some=2.75`、
+  `psi_some_avg10=0.75 / psi_peak_some_avg10=1.5`、`free_kb=3 450 / zram_peak_kb=550`，台账守恒 `== 5 350`
+- memcg_swap_in_thrash_cycle：200 轮 × 走查 U（组内换入 100 → 又超 high → 又被换出，3 步），
+  断言每轮 `high_events=3 / swapped_kb=300 / swap_in_kb=200`、`psi_some_avg10=45.0 / psi_full_avg10=24.0`、
+  `free_kb=2 750 / zram_used_kb=50`，台账守恒 `== 3 800`
 
 用法（在 code/python 目录下）:
     python benchmarks/bench_memcg.py
@@ -43,6 +49,8 @@ MEMCG_HIGH_CYCLE_BUDGET_MS = 1500.0  # 200 轮 × 走查 M（5 步 × 2 组）
 MEMCG_OOM_CYCLE_BUDGET_MS = 1500.0  # 200 轮 × 走查 N（5 步）
 MEMCG_MANY_GROUPS_BUDGET_MS = 2500.0  # 100 轮 × 4 组 × 25 成员 × 15 步
 MEMCG_OOM_GROUP_BUDGET_MS = 1500.0  # 200 轮 × 走查 S（3 步，oom_group=True）
+MEMCG_SWAP_IN_BUDGET_MS = 1500.0  # 200 轮 × 走查 V（4 步，4 成员，组内换入 + 代价）
+MEMCG_SWAP_IN_THRASH_BUDGET_MS = 1500.0  # 200 轮 × 走查 U（3 步，换入 → 再超 high → 又换出）
 
 # 走查 M 场景（与 tests/test_memcg.py 同口径）
 M_GROUPS = (("bg", 1_000, 0), ("fg", 0, 0))
@@ -337,10 +345,118 @@ def bench_memcg_oom_group_cycle() -> None:
     check_budget("memcg_oom_group_cycle", elapsed, MEMCG_OOM_GROUP_BUDGET_MS, detail)
 
 
+def bench_memcg_swap_in_cycle() -> None:
+    """200 轮 × 走查 V：验证组内换入（预算截断 + (-adj, pid) 顺序 + 解压耗时 / some 代价）的确定性。"""
+    iterations = 200
+    steps = [(0, []), (1_000, []), (2_000, []), (3_000, [])]
+    groups = [MemcgGroupConfig("app", high_kb=0, max_kb=0)]
+    config = MemcgConfig(
+        zram_limit_kb=2_000,
+        compress_ratio=2.0,
+        swap_in_kb_per_group_per_step=400,
+        swap_in_decompress_ms_per_mb=5.12,
+        swap_in_cost_some_per_mb=2.56,
+    )
+    total_swap_in = 0
+    total_ms = 0.0
+    total_some = 0.0
+    start = time.perf_counter()
+    for _ in range(iterations):
+        members = [
+            MemcgMember(
+                "app_a", 701, "app", 900, anon_kb=200, state=CACHED, swapped_kb=600, zram_kb=300
+            ),
+            MemcgMember(
+                "app_b", 702, "app", 900, anon_kb=100, state=CACHED, swapped_kb=300, zram_kb=150
+            ),
+            MemcgMember(
+                "app_c", 703, "app", 500, anon_kb=0, state=CACHED, swapped_kb=200, zram_kb=100
+            ),
+            MemcgMember("app_ui", 704, "app", 300, anon_kb=500, state=ACTIVE),
+        ]
+        sim = MemcgSimulator(groups, members, config=config, free_kb=4_000)
+        results = sim.run(steps)
+        summary = sim.summary()
+        app = summary["groups"]["app"]
+        assert len(results) == 4
+        assert [r.groups[0].swap_in_kb for r in results] == [400, 400, 300, 0]
+        assert [r.groups[0].swap_in_ms for r in results] == [2.0, 2.0, 1.5, 0.0]
+        assert app["usage_kb"] == 1_900 and app["peak_usage_kb"] == 1_900
+        assert app["high_events"] == 0 and app["max_events"] == 0 and app["oom_kills"] == 0
+        assert app["swapped_kb"] == 0
+        assert app["swap_in_kb"] == 1_000
+        assert app["swap_in_ms"] == 5.5 and app["swap_in_cost_some"] == 2.75
+        assert app["psi_some_avg10"] == 0.75 and app["psi_peak_some_avg10"] == 1.5
+        assert app["psi_full_avg10"] == 0.0 and app["psi_peak_full_avg10"] == 0.0
+        assert summary["free_kb"] == 3_450
+        assert summary["zram_used_kb"] == 0 and summary["zram_peak_kb"] == 550
+        assert _pool(sim) == 5_350
+        total_swap_in += app["swap_in_kb"]
+        total_ms += app["swap_in_ms"]
+        total_some += app["swap_in_cost_some"]
+    elapsed = (time.perf_counter() - start) * 1000.0
+
+    assert total_swap_in == 1_000 * iterations
+    assert total_ms == 5.5 * iterations
+    assert abs(total_some - 2.75 * iterations) < 1e-9
+    detail = (
+        f"{iterations} iterations × walkthrough V ({len(steps)} steps, 4 members), "
+        f"avg {elapsed / iterations * 1000.0:.1f} us/round; "
+        f"swap_in_kb=1000 swap_in_ms=5.5 swap_in_cost_some=2.75 "
+        f"psi=0.75 peak=1.5 free=3450 zram_peak=550"
+    )
+    check_budget("memcg_swap_in_cycle", elapsed, MEMCG_SWAP_IN_BUDGET_MS, detail)
+
+
+def bench_memcg_swap_in_thrash_cycle() -> None:
+    """200 轮 × 走查 U：验证「换入 → 再超 high → 又被换出」组内抖动循环的账本 / PSI 确定性。"""
+    iterations = 200
+    steps = [(0, [MemcgCharge(601, anon_kb=300)]), (1_000, []), (2_000, [])]
+    groups = [MemcgGroupConfig("app", high_kb=1_000, max_kb=0)]
+    config = MemcgConfig(
+        zram_limit_kb=600, compress_ratio=2.0, swap_in_kb_per_group_per_step=300
+    )
+    total_swapped = 0
+    total_swap_in = 0
+    start = time.perf_counter()
+    for _ in range(iterations):
+        members = [MemcgMember("app_cache", 601, "app", 900, anon_kb=800, state=CACHED)]
+        sim = MemcgSimulator(groups, members, config=config, free_kb=3_000)
+        results = sim.run(steps)
+        summary = sim.summary()
+        app = summary["groups"]["app"]
+        assert len(results) == 3
+        assert [r.groups[0].swap_in_kb for r in results] == [0, 100, 100]
+        assert [r.groups[0].swapped_kb for r in results] == [100, 100, 100]
+        assert app["high_events"] == 3 and app["throttled_steps"] == 0
+        assert app["swapped_kb"] == 300 and app["swap_in_kb"] == 200
+        assert (app["psi_some_avg10"], app["psi_full_avg10"]) == (45.0, 24.0)
+        assert (app["psi_peak_some_avg10"], app["psi_peak_full_avg10"]) == (45.0, 24.0)
+        assert summary["free_kb"] == 2_750
+        assert summary["zram_used_kb"] == 50 and summary["zram_peak_kb"] == 50
+        assert _pool(sim) == 3_800
+        total_swapped += app["swapped_kb"]
+        total_swap_in += app["swap_in_kb"]
+    elapsed = (time.perf_counter() - start) * 1000.0
+
+    assert total_swapped == 300 * iterations
+    assert total_swap_in == 200 * iterations
+    detail = (
+        f"{iterations} iterations × walkthrough U ({len(steps)} steps, thrash loop), "
+        f"avg {elapsed / iterations * 1000.0:.1f} us/round; "
+        f"high=3 swapped=300 swap_in_kb=200 psi=45.0/24.0 free=2750 zram=50"
+    )
+    check_budget(
+        "memcg_swap_in_thrash_cycle", elapsed, MEMCG_SWAP_IN_THRASH_BUDGET_MS, detail
+    )
+
+
 def main() -> int:
     bench_memcg_high_cycle()
     bench_memcg_oom_cycle()
     bench_memcg_oom_group_cycle()
+    bench_memcg_swap_in_cycle()
+    bench_memcg_swap_in_thrash_cycle()
     bench_memcg_many_groups()
     if failures:
         print("BENCH MEMCG FAILED: " + "; ".join(failures))
