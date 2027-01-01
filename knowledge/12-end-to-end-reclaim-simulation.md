@@ -1486,7 +1486,7 @@ direct_reclaim_steps=1`（第 1 步 direct 换出 500、zram 250；第 2/3 步�
   都是无效因子（同 7.14 走查 K）；
 - 换入缺页率仍是固定预算（`fault_kb_per_step`）而非访问概率 / 工作集模型（按访问热度的换入率已在 7.17 节补上：
   `SimConfig.swap_in_heat` + `step(..., accesses=[(pid, kb)])` 的事件驱动换入，固定预算模式保留为默认路径）；
-  每个点的初始 zram 为空，只能靠步序列积累换出页；非线性压缩 / 解压耗时、按压缩代价选换出对象、zram 写回、per-cgroup PSI 与 `memcg.py` 整机联动均未建模；
+  每个点的初始 zram 为空，只能靠步序列积累换出页；非线性压缩 / 解压耗时、按压缩代价选换出对象、zram 写回、per-cgroup PSI 在本模块未建模（per-cgroup 组内限额 / 组 PSI 见 knowledge/04 4.2 的 `memcg.py`，整机水位 × cgroup 联动见 4.8 的 `memcg_global.py`）；
 - 最多 9 个轴，网格规模按笛卡尔积增长，`max_points=256` 上限意味着不能全量扫大序列。
 
 **与真实内核的差距（针对本节）**：本节只是把 7.13 / 7.14 的线性换入模型接进整机代价-收益预设，不新增内核行为；
@@ -2049,8 +2049,12 @@ zram_compress.compress_ms_per_mb → zram_compress.incompressible_ms_per_mb`（i
    swap_in_decompress_ms_per_mb / swap_in_cost_some_per_mb`）、第 7.17 节进一步把固定预算换成按访问热度的
    事件驱动换入率（`SimConfig.swap_in_heat` + `step(..., accesses=[(pid, kb)])`，漏桶热度 `decay` + 访问密度，
    每进程换入 `min(orig_backed, accessed_kb, floor(orig_backed × fault_rate × heat))`，第 7.18 节再把访问事件流接入 what-if 与代价-收益预设：`reclaim_sim.run()` 支持 `(ts_ms, alloc_kb, accesses)` 三元组 steps，`lmkd_whatif` 新增 `swap_in_heat.decay / fault_rate` 轴、`cost_benefit` 新增 `swap_in_heat_decay / swap_in_heat_fault_rate` 可选轴与 `CostBenefitRow.swap_in_heat_peak / swap_in_heat_decay / swap_in_heat_fault_rate`，走查 Z / AA 可回放 4 点网格与 pareto / score 对账）；第 7.19 节再把线性压缩 / 解压耗时换成按进程可压缩性区分的非线性模型（`zram_compress.py` + `SimProcess.compressibility` + `SimConfig.zram_compress`：等效压缩比 `r_eff(c) = R / (R − c·(R − 1))`、换出压缩耗时 `zram_compress_ms`、换入解压 + 拷贝耗时 `zram_decompress_ms`、`order="cost"` 按每净释放 kB 压缩代价 `cost_per_freed_kb(c)` 选换出对象——走查 AB / AC），第 7.20 节再把 `zram_compress.*` 接成 what-if 第八种轴（5 字段）并内置进 `cost_benefit` 的 5 个可选轴与 `COST_METRICS` 的 `zram_compress_ms / zram_decompress_ms`（走查 AD / AE / AF / AG），但仍是「可压缩 / 不可压缩」两档系数按进程级单标量 c 线性混合，不是 per-page 实测曲线；zram 写回仍不计；
-   per-cgroup（每个 App 的 `memory.high` / `memory.max` / `memory.pressure`）已由独立模块 `memcg.py` 建模
-   （knowledge/04 第 4.2 节：组内回收 + 组内 OOM + 按组 PSI，走查 M / N），但尚未与整机 `reclaim_sim` 联动；
+   per-cgroup（每个 App 的 `memory.high` / `memory.max` / `memory.low` / `memory.pressure`）已由独立模块 `memcg.py` 建模
+   （knowledge/04 第 4.2 节：组内回收 + 组内 OOM + 按组 PSI，走查 M / N），且「整机水位 × cgroup 限额」的联动已在
+   `memcg_global.py`（knowledge/04 第 4.8 节，走查 AH~AN：组内结算 → 整机水位判定 → 遵守各组 `memory.low` 的跨组全局回收
+   （文件页 → 匿名页换出两段阶梯，共用同一共享 zram）→ 整机 PSI / `under_min_kb`）里建模；但 `reclaim_sim.MemorySimulator`
+   本身仍不读 cgroup（固定 `memcg` 之外仍是整机一条线：LMKD / refault / 反压 / 换入都不看 per-cgroup 限额），
+   两层联动只存在于 `memcg_global.MemcgGlobalLink` 之内；
    文件页被回收后的**工作集回读**（`workingset_refault`）已由第 7.6 节（`SimConfig.refault` + `refault.py`）建模，
    并在第 7.7 节通过 `lmkd_thrashing_source="refault"` 回接成 `LmkdStrategy` 的 thrashing 门槛（默认仍是 `pgscan` 口径）；
 4. **文件页回收不挑进程**：内核回收 page cache 是全局 LRU，不按进程 adj 排序，

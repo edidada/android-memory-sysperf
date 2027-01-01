@@ -11,8 +11,10 @@
   - `memcg.<MemcgConfig 字段>`：共享配置的标量数值字段 `zram_limit_kb / compress_ratio / kill_adj /
     compress_ms_per_mb / swap_cost_some_per_mb / swap_in_kb_per_group_per_step / swap_in_decompress_ms_per_mb /
     swap_in_cost_some_per_mb`（`psi` 嵌套配置与 bool 字段 `kill_heaviest` 不是轴）；
-  - `group.<组名>.<字段>`：某个组的限额字段 `high_kb`（`memory.high`）、`max_kb`（`memory.max`）或
-    `oom_group`（`memory.oom.group`，bool 轴：`True` = 整组一起杀、`False` = 只杀触发者）；
+  - `group.<组名>.<字段>`：某个组的限额字段 `high_kb`（`memory.high`）、`max_kb`（`memory.max`）、
+    `oom_group`（`memory.oom.group`，bool 轴：`True` = 整组一起杀、`False` = 只杀触发者）或 `low_kb`（`memory.low`
+    软保护，默认 0；**在纯 `MemcgSimulator` 回放里不改变任何指标**——它只在 `memcg_global.MemcgGlobalLink` 的
+    整机回收里生效，见 knowledge/04 4.8，这里能被扫只是 `GROUP_FIELDS` 由字段推导的自然结果）；
     组名必须出现在 `base_groups` 里，否则 `ValueError`。
 - `run_memcg_grid(base_groups, members_factory, steps, axes, *, config=None, free_kb=0, max_points=256)` 对每个组合：
   `apply_axes`（frozen `replace`，不改原对象）→ `members_factory()` 新建一份 `MemcgMember`（成员账本会被仿真改写，
@@ -91,7 +93,7 @@ def parse_axis(name: str) -> Tuple[str, str, str]:
     - `memcg.<字段>` → `("memcg", "", <MemcgConfig 标量数值字段>)`（`zram_limit_kb / compress_ratio / kill_adj /
       compress_ms_per_mb / swap_cost_some_per_mb / swap_in_kb_per_group_per_step / swap_in_decompress_ms_per_mb /
       swap_in_cost_some_per_mb`）；
-    - `group.<组名>.<字段>` → `("group", <组名>, <high_kb|max_kb|oom_group>)`；
+    - `group.<组名>.<字段>` → `("group", <组名>, <high_kb|max_kb|oom_group|low_kb>)`；
     - 其他写法 → `ValueError`。
     """
     if not isinstance(name, str) or not name:
@@ -106,11 +108,11 @@ def parse_axis(name: str) -> Tuple[str, str, str]:
         group, sep, field = rest.rpartition(".")
         if not sep or not group or field not in GROUP_FIELDS:
             raise ValueError(
-                f"未知的 MemcgGroupConfig 轴: {name}（写法 group.<组名>.high_kb、max_kb 或 oom_group）"
+                f"未知的 MemcgGroupConfig 轴: {name}（写法 group.<组名>.high_kb、max_kb、oom_group 或 low_kb）"
             )
         return "group", group, field
     raise ValueError(
-        f"无法识别的轴名 {name!r}（支持 memcg.<MemcgConfig 字段>、group.<组名>.high_kb|max_kb|oom_group）"
+        f"无法识别的轴名 {name!r}（支持 memcg.<MemcgConfig 字段>、group.<组名>.high_kb|max_kb|oom_group|low_kb）"
     )
 
 
@@ -131,7 +133,8 @@ def apply_axes(
 
     - `memcg.*` 轴写进 `MemcgConfig`（`dataclasses.replace`，构造校验立即触发：`zram_limit_kb < 0`、
       `compress_ratio <= 1`（含 NaN）、`kill_adj` 越界都会 `ValueError`）；
-    - `group.<组名>.*` 轴只替换该组的 `MemcgGroupConfig`（`high_kb / max_kb` 为负、`oom_group` 非 bool → `ValueError`）；
+    - `group.<组名>.*` 轴只替换该组的 `MemcgGroupConfig`（`high_kb / max_kb / low_kb` 为负、`oom_group` 非 bool → `ValueError`；
+      `low_kb` 在纯组内限额回放里不改变指标，见模块 docstring）；
       组名不在 `groups` 里 → `ValueError`。
     """
     base_names = [g.name for g in groups]

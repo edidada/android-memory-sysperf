@@ -91,11 +91,11 @@ oom_group_kill 0
 
 | 对象 | 口径 |
 | --- | --- |
-| `MemcgGroupConfig(name, high_kb=0, max_kb=0, oom_group=False)` | 一个组的限额（0 = 未设置）；`name` 非空、两值非负；`oom_group` 对应 `memory.oom.group`（True = 整组一起杀，必须 bool，见 4.5） |
+| `MemcgGroupConfig(name, high_kb=0, max_kb=0, oom_group=False, low_kb=0)` | 一个组的限额（0 = 未设置）；`name` 非空、数值非负；`oom_group` 对应 `memory.oom.group`（True = 整组一起杀，必须 bool，见 4.5）；`low_kb` 对应 `memory.low`（`memory.low` 保护线，默认 0 = 不保护；加在字段表末尾，旧位置参数 `(name, high_kb, max_kb, oom_group)` 仍兼容）——组内 high / max 回收**不看**它（自己的限额触发的回收不受 low 保护），只被 `memcg_global.py` 的整机回收供体计划读取（见 4.8） |
 | `MemcgMember` | 组内进程账本：`name / pid / group / oom_score_adj / anon_kb / file_kb / state / killed / swapped_kb / zram_kb` |
 | `MemcgConfig(zram_limit_kb=0, compress_ratio=2.0, psi=PsiDynamicsConfig(), kill_adj=900, kill_heaviest=True, compress_ms_per_mb=0.0, swap_cost_some_per_mb=0.0, swap_in_kb_per_group_per_step=0, swap_in_decompress_ms_per_mb=0.0, swap_in_cost_some_per_mb=0.0)` | 全机共享 zram 上限与压缩比（必须 > 1）、per-cgroup PSI 配置、组内 OOM 的 adj 门槛、换出代价系数（见 4.4）、组内换入预算与换入代价系数（默认 0 = 不换入，见 4.6） |
 | `MemcgCharge(pid, anon_kb=0, file_kb=0)` | 一次内存分配（charge）；两项都为 0 视为空操作，不算「本步收到 charge」 |
-| `MemcgSimulator(groups, members, config=..., free_kb=...)` | `step(charges, ts_ms) / run(steps)`：按步 charge → （`swap_in_kb_per_group_per_step > 0` 时）每组从 zram 换入（见 4.6）→ 对本步收到 charge **或发生换入**的组做限额检查 → 输出 `MemcgStepResult`（每组 `MemcgGroupStep` + 宿主 `free_kb / zram_used_kb`） |
+| `MemcgSimulator(groups, members, config=..., free_kb=...)` | `step(charges, ts_ms) / run(steps)`：按步 charge → （`swap_in_kb_per_group_per_step > 0` 时）每组从 zram 换入（见 4.6）→ 对本步收到 charge **或发生换入**的组做限额检查 → 输出 `MemcgStepResult`（每组 `MemcgGroupStep` + 宿主 `free_kb / zram_used_kb`）；组内回收拆成两个原语：`_reclaim_files(group, need_kb)`（只收文件页，1:1 释放 `free_kb`）与 `_swap_out(group, need_kb)`（只换出匿名页到共享 zram，净释放 `x − int(x / ratio)`），`_reclaim(group, need_kb) = _reclaim_files + _swap_out`（行为与旧实现逐字段一致）——整机回收层 `memcg_global.py` 的两段阶梯直接调这两个原语（见 4.8）；访问器 `group_names`（组配置顺序元组）与 `group_config(group)`（未知组 `KeyError`） |
 
 **单步判定（`MemcgSimulator._enforce`）**
 
@@ -173,8 +173,9 @@ killed_pids=[302] / psi_peak_some=45.0 / psi_peak_full=24.0`；宿主 `free_kb=3
   「节流」，也不记事件；
 - 组内回收只动 cached / frozen 成员（同 `reclaim_sim` 的教学口径），active 进程的页不回收——这正是走查 M 步 4 节流、
   走查 N 步 4 停在 1 500 的原因；
-- `memory.low`（父组 / 全局回收时对兄弟组的相对保护）未建模；整机水位、全局 kswapd / direct reclaim、LMKD 也未在本模块内
-  建模（仍是 `reclaim_sim.py` 的职责），本模块只有「组内限额 + 共享 zram + 组内 OOM + per-cgroup PSI」；
+- `memory.low`（组间相对保护）在本模块里只作为 `MemcgGroupConfig.low_kb` 字段存在、组内限额检查不看它；整机水位（kswapd / direct reclaim）
+  与「整机回收遵守各组 `memory.low`」的联动在 4.8 的 `memcg_global.py`（`MemcgGlobalLink`）里建模，LMKD 杀进程仍是 `reclaim_sim.py` 的职责；
+  本模块只有「组内限额 + 共享 zram + 组内 OOM + per-cgroup PSI」；
 - 事件计数按「步」近似内核按事件计数的 `memory.events`；`memory.oom.group`（整组一起杀）的建模与走查 S / T 见 4.5，默认 `oom_group=False` 时 `oom_group_kill` 恒 0；
 - 组内换入（swap-in）默认关闭（`swap_in_kb_per_group_per_step=0`，旧行为逐字段不变）；开启后的换回路径、换入代价与走查 U / V 见 4.6：
   本步发生换入的组视同收到 charge 做一次限额检查，所以「换入 → usage 回升超 high → 又被换出」的组内抖动会自然出现；
@@ -193,7 +194,7 @@ killed_pids=[302] / psi_peak_some=45.0 / psi_peak_full=24.0`；宿主 `free_kb=3
 | 对象 | 口径 |
 | --- | --- |
 | 轴 `memcg.<字段>` | `MemcgConfig` 的标量数值字段：`zram_limit_kb / compress_ratio / kill_adj / compress_ms_per_mb / swap_cost_some_per_mb / swap_in_kb_per_group_per_step / swap_in_decompress_ms_per_mb / swap_in_cost_some_per_mb`（嵌套的 `psi` 与 bool 的 `kill_heaviest` 不是轴；换入三轴见 4.6） |
-| 轴 `group.<组名>.<字段>` | 某个组的限额字段 `high_kb`（`memory.high`）/ `max_kb`（`memory.max`）/ `oom_group`（`memory.oom.group` 的 bool 轴，见 4.5）；组名必须在 `base_groups` 里，否则 `ValueError` |
+| 轴 `group.<组名>.<字段>` | 某个组的限额字段 `high_kb`（`memory.high`）/ `max_kb`（`memory.max`）/ `oom_group`（`memory.oom.group` 的 bool 轴，见 4.5）/ `low_kb`（`memory.low` 保护线，默认 0；纯组内回放里它不改变任何指标——只有 4.8 的 `MemcgGlobalLink` 读它）；组名必须在 `base_groups` 里，否则 `ValueError` |
 | `parse_axis` / `canonical_axis_name` | 解析成 `(kind, group, field)` 与规范名 `memcg.<字段>` / `group.<组名>.<字段>` |
 | `apply_axes(groups, config, params)` | `dataclasses.replace` 生成新组限额与新配置（frozen，不改原对象）；负限额、`compress_ratio <= 1`、`kill_adj` 越界、`oom_group` 非 bool、换入三字段越界在构造校验时 `ValueError` |
 | `flatten_memcg_summary(summary)` | 把 `summary()` 扁平化成指标：`group.<组名>.<字段>`（usage / peak_usage / high·max·oom·oom_kills·oom_group_kills 事件 / throttled_steps / reclaimed_file_kb / swapped_kb / compress_ms / swap_cost_some / swap_in_kb / swap_in_ms / swap_in_cost_some / PSI 当前与峰值 / killed_pids）+ 跨组汇总 `oom_kills_total / oom_group_kills_total / throttled_steps_total / reclaimed_file_kb_total / swapped_kb_total / compress_ms_total / swap_cost_some_total / swap_in_kb_total / swap_in_ms_total / swap_in_cost_some_total` |
@@ -263,8 +264,9 @@ killed_pids=[302] / psi_peak_some=45.0 / psi_peak_full=24.0`；宿主 `free_kb=3
 
 **边界与教学简化**
 
-- 内核仍是 4.2 的 `MemcgSimulator`：只在本步收到 charge（或发生换入）的组上检查限额、只回收 cached/frozen 成员、事件按步计数、无 `memory.low` /
-  整机水位（`memory.oom.group` 已建模，见 4.5，可由 `group.<组名>.oom_group` 轴扫描；换入预算与换入代价见 4.6，可是 `memcg.swap_in_*` 三轴），what-if 只负责「换参数重放」；
+- 内核仍是 4.2 的 `MemcgSimulator`：只在本步收到 charge（或发生换入）的组上检查限额、只回收 cached/frozen 成员、事件按步计数；
+  `memory.low` 已作为 `group.<组名>.low_kb` 轴出现（见 4.8），但纯组内回放不看它——`memory.low` 只在整机回收（`memcg_global.MemcgGlobalLink`）里生效，
+  整机水位与 `memcg` 的联动也只在 4.8 的联动层里做（`memcg_whatif` 本身仍是纯组内 what-if；`memory.oom.group` 见 4.5、换入预算与代价见 4.6），what-if 只负责「换参数重放」；
 - 每个点调用一次 `members_factory()` 新建成员账本（`MemcgMember` 会被仿真改写，跨点复用会串账）；`MemcgCharge` 是 frozen 的，可在各点共享；
 - 轴值不做类型转换：`compress_ratio` 传整数 2 也能跑，但 `find` 用 `==` 匹配，轴值与查询值请用同一种数值类型；
 - 点数由 `max_points`（默认 256）守住，避免轴 / 取值过多把 CI 拖垮；所有数值是教学取值下的确定性回放，不是真机标定。
@@ -503,7 +505,7 @@ swapped_kb=500 / killed_pids=[302, 303] / zram_peak_kb=250 / psi_peak_some=45.0 
 - `high` 段行为完全不变（只回收 + 节流，不杀），整组杀只在 `max` 段的 OOM 分支发生；
 - what-if 的 `group.<组>.oom_group` 是 bool 轴：取值必须传 Python 布尔 `[False, True]`（0 / 1 会在 `MemcgGroupConfig` 校验报
   `oom_group 必须是 bool`，网格包成 `参数组合 {...} 非法: ...`），`marginal` 返回的键是 `False` / `True`；
-- 仍然没有 `memory.low`（父组 / 全局回收时的相对保护）、整机水位与 `reclaim_sim` 联动；
+- 组内高 / 低水位之外仍不做整机联动：`memory.low` 的组间保护与整机水位（kswapd / direct reclaim）的联动在 4.8 的 `memcg_global.py` 里，不在本模块；
 - 数值均为教学取值下的确定性回放（`tests/test_memcg_oom_group.py` + `bench_memcg.py` 第 4 项 `memcg_oom_group_cycle` +
   `bench_memcg_whatif.py` 第 4 项 `memcg_whatif_oom_group`），不是真机标定。
 
@@ -614,7 +616,7 @@ anon 300，CACHED，swapped 200，zram 100）、`app_ui`（902，adj 300，anon 
 - 换入候选只看 `zram_kb > 0` 且 cached / frozen 的成员；active 成员即使构造时带着 `zram_kb` 也不会被换入（`test_swap_in_skips_active_members`）；
 - `orig_backed = min(swapped_kb, ceil(zram_kb × ratio))`：构造成员时若 `zram_kb` 与 `swapped_kb` 不自洽（例如 `swapped_kb=0` 但 `zram_kb>0`），换入 0、不会凭空换出页来；
 - 换入的 `swap_in_ms` 只记 CPU 时间账，不影响 PSI 与内存台账（与 `compress_ms` 同口径）；换入的「非解压」代价只有 `swap_in_cost_some` 叠加 some；
-- 换入不会跨组（与 `memory.low` / 整机回收一样不做组间协调），也没有 `reclaim_sim` 的整机水位 / LMKD 联动；
+- 换入本身不会跨组（换入预算是本组每步独立、直接从本组 zram 拿页，不做组间协调）；「整机回收时各组的 `memory.low` 保护与共享 zram 争用」在 4.8 的 `memcg_global.py` 里，与 `reclaim_sim` 的整机水位 / LMKD 联动仍不做；
 - 数值均为教学取值下的确定性回放（`tests/test_memcg_swap_in.py` 9 例 + `bench_memcg.py` 第 4 项 `memcg_swap_in_cycle`、第 5 项 `memcg_swap_in_thrash_cycle` +
   `bench_memcg_whatif.py` 第 5 项 `memcg_whatif_swap_in_axis`），不是真机标定。
 
@@ -687,6 +689,145 @@ anon 300，CACHED，swapped 200，zram 100）、`app_ui`（902，adj 300，anon 
 - 走查 X 的 4 行在内存账面完全相同，`pareto(("swap_in_ms", "swap_in_cost_some"))` 只剩 `(0.0, 0.0)` 行——要看换入代价的取舍得用 `score` 或 `pareto(..., maximize=("swapped_kb",))` 这类「收益最大化」组合（走查 W / Y）；
 - 数值均为教学取值下的确定性回放（`tests/test_memcg_cost_benefit_swap_in.py` 7 例 + `bench_memcg_cost_benefit.py` 第 3 项 `memcg_cost_swap_in`），不是真机标定。
 
+### 4.8 整机水位 × cgroup 限额联动：`memory.low` 保护 + 共享 zram 全局回收 + 整机 PSI（`memcg_global.py`）
+
+4.2~4.7 的 `MemcgSimulator` 只做**组内**限额：本步收到 charge 的组超过自己的 `memory.high` / `memory.max` 才在组内回收 / OOM，宿主 `free_kb`
+只是一本被扣减 / 回补的账；`reclaim_sim.py` 的 `MemorySimulator` 又只做**整机**（一个全局 `free_kb` + 整机水位 → 全局回收 → LMKD 杀进程）。
+真机上这两层是叠在一起的：**整机空闲跌破 low 水位时 kswapd 触发全局回收，跨所有 cgroup 扫描；但每个组的 `memory.low` 是一份软保护——
+组 usage 不超过 `memory.low` 时，别的组（父组 / 兄弟组）触发的回收尽量不从它拿页**。Android 的 vendor 配方里正是用 `memory.low` 保护
+前台 / 系统关键组、用 `memory.high` 压后台组。本轮新增 `sysperf/memcg_global.py` 把这层联动补上：`MemcgGlobalLink` 在 `MemcgSimulator`
+之上每步叠加「整机水位判定 → 跨组全局回收（遵守 `memory.low`、共用同一共享 zram）→ 整机 PSI」。
+
+**对象与口径**
+
+| 对象 / 字段 | 口径 |
+| --- | --- |
+| `MemcgGroupConfig.low_kb`（`memory.low` 保护线，默认 0 = 不保护） | 加在字段表**末尾**（`(name, high_kb=0, max_kb=0, oom_group=False, low_kb=0)`，旧位置参数仍兼容）；非负校验 `low_kb 不能为负`；组内 high / max 回收**不看**它——自己的限额触发的回收不受 low 保护，low 只在整机回收时由 `memcg_global` 读取；`memcg_whatif` 的 `GROUP_FIELDS` 由 dataclass 自动推导，因此自动多出 `group.<组名>.low_kb` 轴（纯组内回放里它不改变任何指标） |
+| `MemcgSimulator.group_names` / `group_config(group)` | 组名元组（组配置顺序）与组配置访问器（未知组 `KeyError`）；供 `MemcgGlobalLink` 与测试读组顺序 / 组 low_kb |
+| `MemcgSimulator._reclaim_files(group, need_kb)` / `_swap_out(group, need_kb)` | 组内回收拆出的两个原语（**行为与旧 `_reclaim` 逐字段一致**，旧 `_reclaim = _reclaim_files + _swap_out`）：前者只收 `state in RECLAIMABLE_STATES`（cached / frozen）且 `file_kb > 0` 的成员（`(-adj, pid)`），1:1 释放宿主空闲；后者只把 `anon_kb > 0` 的成员换出到共享 zram（`x = min(anon_kb, need, int(zram_free × ratio))`、`cost = int(x / ratio)`、`free += x − cost`），zram 满（`zram_free <= 0`）即停。整机回收的两段阶梯直接调它们，因此整机回收与组内回收共用同一份 zram / free 账本 |
+| `GlobalLinkConfig(min_kb=0, low_kb=0, protect_low=True, psi=PsiDynamicsConfig())` + `validate_global_link_config` | 整机 min / low 水位（默认 0 / 0 = **不启用整机联动**：判定恒 ok、不做全局回收，逐字段等价裸 `MemcgSimulator`）；校验：`min_kb 不能为负` / `low_kb 不能为负` / `low_kb 不能小于 min_kb` / `protect_low 必须是 bool`；`psi` 是**整机** PSI（`/proc/pressure/memory`）的 `PsiDynamics` 配置，独立于各组 `memory.pressure` |
+| `MemcgGlobalLink(groups, members, *, config=None, link=None, free_kb=0)` | 内部持 `sim = MemcgSimulator(...)`、`sys_psi = PsiDynamics(link.psi)`；属性 `link / sim / sys_psi / history / watermarks`（`{"min": min_kb, "low": low_kb}`，可直接喂 `watermark.reclaim_action`）；`group_excess_kb(group)` = `max(0, usage − (low_kb if protect_low else 0))`（未保护余量）；`step(charges, ts_ms)` / `run(steps)` / `summary()` |
+| 单步流程（`step`） | ① **组内结算**：`sim.step(charges, ts_ms)`——charge、组内换入、各组 high / max 回收、组内 OOM（含 `oom_group` 整组杀）、组 PSI 全部照旧；② **整机水位判定**：`reclaim_action(sim.free_kb, {"min": min_kb, "low": low_kb})` 得 `ok / kswapd / direct_reclaim`（与 `reclaim_sim` / `watermark.py` 同口径，读的是组内结算**之后**的宿主空闲）；③ **全局回收（仅 `action != "ok"`）**：把宿主空闲补到整机 `low_kb`（`gap = low_kb − free_kb`）；④ **整机 PSI**：`sys_psi.observe(action)`；⑤ `under_min_kb = max(0, min_kb − free_kb)`（全局回收后仍低于整机 min 的缺口，只记账不杀进程） |
+| 供体计划（`_donor_plan`） | 对每个组算 `excess = usage_kb(group) − (组 low_kb if protect_low else 0)`；`protect_low=True` 且 `low_kb > 0` 且 `usage <= low_kb` 的组进 `protected_groups`（整机回收跳过，按组配置顺序）；其余按 `(−excess, 组配置顺序)` 排供体顺序——**未保护余量越大的组越先被回收**，同余量按配置顺序 |
+| 两段阶梯（`_global_reclaim`） | 阶梯一（文件页，1:1）：按供体顺序调 `sim._reclaim_files(name, min(excess, gap))`，回收过的组把剩余 excess 留给阶梯二；阶梯二（匿名页换出）：按供体顺序，把还差的 `gap` 折成原始页需求 `x_need = ceil(gap × r / (r − 1))` 后**回退**：`while x_need > 1 and (x_need − 1) − int((x_need − 1) / r) >= gap: x_need -= 1`，取满足净释放 ≥ gap 的最小整数，再 `sim._swap_out(name, min(该组剩余 excess, x_need))`；共享 zram 满时换不出去，缺口留下 |
+| `GlobalLinkStep` | `ts_ms / action / groups / free_kb / zram_used_kb / reclaimed_file_kb / swapped_kb / donor_groups / protected_groups / under_min_kb / sys_psi_some_avg10 / sys_psi_full_avg10`。`groups` 是 `sim.step()` 产出（**组内结算后、整机回收前**的时点）；`reclaimed_file_kb / swapped_kb` 只算**整机回收**的量（不含组内 high / max 与组内换入）；`donor_groups` 按首次被动用的先后（先阶梯一后阶梯二、段内按供体顺序）；`protected_groups` 在 `action == ok` 或 `protect_low=False` 时为空 |
+| `summary()` | `sim.summary()` 全额（steps / free_kb / zram_used_kb / zram_peak_kb / groups）+ 整机键：`global_reclaimed_file_kb / global_swapped_kb / global_ok_steps / global_kswapd_steps / global_direct_steps / global_donor_steps`（每组被整机回收动过的步数）/ `under_min_steps`（`under_min_kb > 0` 的步数）/ `global_min_kb / global_low_kb / protect_low / sys_psi_some_avg10 / sys_psi_full_avg10 / sys_psi_peak_some_avg10 / sys_psi_peak_full_avg10` |
+
+为什么 `x_need` 要回退：`x − int(x / r)` 是换出 x kB 原始页后的**净**释放（`free += x − cost`），它是关于 x 的阶梯函数（每 `r` 个原始页才多 1 kB 净释放），
+`ceil(gap × r / (r − 1))` 只是连续近似、可能过冲（走查 AN：压缩比 2.5 时该式给 500，而 499 已净释放 300 ≥ gap 300）；回退到最小整数既不浪费换出量，
+也不让「多换出的页」错误地占用供体的 excess 预算。
+
+**走查 AH：`memory.low` 保护 vs `protect_low=False`（`test_walkthrough_ah_memory_low_protection_skips_protected_group` / `..._without_protection_drains_bg`）**
+
+配置：组 `bg`（`low_kb=600`）、`fg`（无任何限额）；成员 `bg_worker`（pid 201，adj 900，anon 600，CACHED）、
+`fg_cached`（pid 301，adj 500，anon 300，CACHED）、`fg_app`（pid 302，adj 0，anon 100，**ACTIVE**）；
+`MemcgConfig(zram_limit_kb=1 000, compress_ratio=2.0)`、`free_kb=800`；`GlobalLinkConfig(min_kb=200, low_kb=500)`。步 1：charge `MemcgCharge(302, anon_kb=500)`。
+
+组内结算：`fg_app` anon 100 → 600，fg usage 900、bg usage 600，宿主 free 300，组内两个组都无 high / max（组 PSI 都 0.0）。
+整机：`min 200 ≤ 300 < low 500` → **kswapd**，`gap = 200`。
+
+| 版本 | 供体计划 | 阶梯一（文件页） | 阶梯二（匿名页换出） | 结果 |
+| --- | --- | --- | --- | --- |
+| `protect_low=True`（默认） | bg usage 600 ≤ low 600 → **protected**；fg 余量 900 → `[(fg, 900)]` | 无文件页 | fg：`x_need` 400 → 回退 399（399 − 199 = 200 ≥ 200），budget 399；`_swap_out("fg", 399)` 只能拿 `fg_cached` 300（cost 150，`fg_app` 是 ACTIVE 不参与）→ free 450 | swapped 300、free 450、zram_used 150、donors `("fg",)`、protected `("bg",)`、`under_min=0`（450 ≥ 200）、sys PSI 2.0 / 0.0；`bg_worker` 一页没动（600 / 0 / 0） |
+| `protect_low=False` | bg 也被当供体（余量 = usage 600）→ 供体序 fg (900) → bg (600) | 无文件页 | fg 同上给 300 → free 450；gap 50 → bg：`x_need` 100 → 回退 99（99 − 49 = 50 ≥ 50）→ `_swap_out("bg", 99)`：`bg_worker` anon 600 → 501、cost 49 → free 500 | swapped 399、free 500、zram_used 199、donors `("fg", "bg")`、protected `()`；`bg_worker` anon 501 / swapped 99 / zram_kb 49 |
+
+两版的内存台账都守恒（`free + Σ存活成员(anon+file) + zram_used` = 800 + 600 + 300 + 100 = 1 800）。读表：保护开时整机回收只能把空闲补到 450（fg 的可回收页只有
+`fg_cached` 的 300，剩余 99 kB 预算落在 ACTIVE 的 `fg_app` 上换不出去），但 bg 受 `memory.low` 保护、一页不被拿走；保护关时 bg 被多拿走 99 kB 原始页才把空闲补到
+low 500——**low 保护买的不是「能回收更多」，而是「整机紧张时不优先牺牲被保护组」**。注意 `usage == low`（600 == 600）也算受保护（`usage <= low`）。
+
+**走查 AI：供体按未保护余量降序 + 文件页 → 匿名页两段阶梯（`test_walkthrough_ai_file_then_anon_ladder_and_donor_order`）**
+
+配置：组配置顺序 `alpha`（`alpha_cache` 301，adj 100，anon 100 + file 100，CACHED，usage 200）、`beta`（`beta_cache` 201，adj 800，anon 400 + file 100，CACHED，usage 500）、
+`gamma`（`gamma_big` 101，adj 300，anon 300，CACHED，usage 300）；`MemcgConfig(zram_limit_kb=1 000, compress_ratio=2.0)`、`free_kb=700`；`GlobalLinkConfig(min_kb=200, low_kb=600)`。
+步 1：charge `MemcgCharge(101, anon_kb=400)` → gamma usage 700，宿主 free 300 → kswapd，`gap = 300`。
+
+余量：gamma 700（配置序号 2）、beta 500（1）、alpha 200（0）→ 供体顺序 **gamma → beta → alpha**（与配置顺序正好相反）：
+
+| 段 | gamma | beta | alpha | 段后 free |
+| --- | --- | --- | --- | --- |
+| 阶梯一（文件页） | 无文件页 → 0 | 收 100（`beta_cache` file 100 → 0），余量 500 → 400 | gap 200 → 收 100（`alpha_cache` file 100 → 0），余量 200 → 100 | 500 |
+| 阶梯二（匿名页） | gap 100 → `x_need` 200 → 回退 199（199 − 99 = 100），budget 199 → 换出 199（cost 99）→ 停 | 不进入（gap 已 ≤ 0） | 不进入 | 600 |
+
+结果：`reclaimed_file_kb=200`、`swapped_kb=199`、`donor_groups=("beta", "alpha", "gamma")`（按首次被动用先后）、`free_kb=600`、`zram_used_kb=99`；
+`alpha_cache`(anon 100, file 0) / `beta_cache`(anon 400, file 0) / `gamma_big`(anon 501, swapped 199, zram_kb 99)；台账 700 + 200 + 500 + 300 = 1 700 守恒。
+读表：**文件页优先**（1:1 释放、无压缩代价）先跨组扫完，才轮到匿名页换出；供体顺序由「未保护余量」而不是组配置顺序决定。
+
+**走查 AJ：整机 PSI 的 kswapd / 连续 direct 累 full / kswapd 衰减（`test_walkthrough_aj_system_psi_direct_full_and_kswapd_decay`）**
+
+配置：组 `app`（无限额），成员 `app_cache`（101，adj 500，anon 1 000，CACHED）；`MemcgConfig(zram_limit_kb=5 000, compress_ratio=2.0)`、`free_kb=600`；
+`GlobalLinkConfig(min_kb=200, low_kb=500)`。5 步 charge：`400 / 400 / 400 / 100 / 空`：
+
+| 步 | charge | 入口 free | 整机 action | gap → 换出（cost） | 结束 free | anon | zram_used | 整机 some / full |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | +400 | 200 | kswapd（200 ≥ min 200） | 300 → `x_need` 599（cost 299） | 500 | 801 | 299 | 2.0 / 0.0 |
+| 2 | +400 | 100 | direct_reclaim（< min 200） | 400 → `x_need` 799（cost 399） | 500 | 402 | 698 | 17.0 / 0.0（连续 direct 第 1 步，full 不累） |
+| 3 | +400 | 100 | direct_reclaim | 400 → 799（cost 399） | 500 | 3 | 1 097 | 32.0 / 12.0（连续第 2 步，full 开始累） |
+| 4 | +100 | 400 | kswapd | 100 → `x_need` 199，但余量只有 103 → budget 103（cost 51） | 452 | 0 | 1 148 | 34.0 / 6.0（kswapd：some +2、full ×0.5） |
+| 5 | 空 | 452 | kswapd（452 < low 500） | 无供体（余量 0） | 452 | 0 | 1 148 | 36.0 / 3.0（full 再 ×0.5） |
+
+汇总：`global_swapped_kb=2 300`、`zram_peak_kb=1 148`、`global_kswapd_steps=3`、`global_direct_steps=2`、`global_donor_steps={"app": 4}`（步 5 没动账本）、`under_min_steps=0`、
+`sys_psi` 末态 36.0 / 3.0、峰值 36.0 / 12.0；台账 600 + 1 000 = 1 600 = 452 + 0 + 1 148 守恒。
+注意第 4 步 free 452 < low 500 仍判 kswapd——本层只记录缺口、不做「补不满就杀」；真机上这种持续 kswapd 会推高 `/proc/pressure/memory` 的 some，
+由 LMKD / `reclaim_sim` 兜底（本模块不做整机杀进程）。
+
+**OK 步衰减到 0（`test_sys_psi_ok_decay_after_global_reclaim_reaches_low`）**：同一场景，步 1 后 free 恰好 500 = low → 后续空步 action 全是 ok，
+some 依次 `2.0 → 1.0 → 0.5 → 0.25 → 0.125 → 0.0625 → 0.0`（低于 `min_reported=0.05` 归零），full 恒 0.0，`global_ok_steps=6`、`sys_psi_peak_some_avg10=2.0`。
+
+**走查 AK：组内 OOM kill 先把空闲拉回 low 以上 → 整机 ok（`test_walkthrough_ak_group_oom_kill_clears_global_pressure`）**
+
+配置：组 `app`（`max_kb=1 000`）；成员 `app_cache`（101，adj 500，anon 600，CACHED）、`app_hog`（102，adj 950，anon 300，CACHED）；`MemcgConfig(zram_limit_kb=0, compress_ratio=2.0)`、
+`free_kb=900`；`GlobalLinkConfig(min_kb=200, low_kb=500)`。步 1：charge `MemcgCharge(102, anon_kb=200)`：
+组内：app usage 1 100 > max 1 000 → `max` 事件 → `_reclaim("app", 100)`（无文件页，zram 上限 0 换不出去）→ 0 → 仍 1 100 → `oom` 事件 → victim `app_hog`（唯一 adj ≥ 900）→ 杀，
+释放 500 → 宿主 free 700 → 1 200、usage 600；组 PSI：`observe(direct_reclaim)` 15.0 → `relieve()` ×0.4 = **6.0**（full 0.0）。
+整机：free 1 200 ≥ low 500 → **ok**，不做全局回收、`sys_psi` 仍 **0.0 / 0.0**——**组 PSI（memory.pressure）和整机 PSI（/proc/pressure/memory）是两份独立的账**：
+组内 OOM 杀进程不会让整机 some 升高，反之整机回收也不回写组 PSI。汇总：`groups["app"]["oom_kills"]=1`、`oom_killed.pid=102`、`freed_kb=500`、`groups["app"]["psi_some_avg10"]=6.0`、`global_ok_steps=1`。
+
+**走查 AL：共享 zram 满 → 换不出去 → `under_min_kb` 缺口（`test_walkthrough_al_under_min_when_shared_zram_full`）**
+
+配置：组 `app`，成员 `app_cache`（101，adj 500，anon 1 000，CACHED）；`MemcgConfig(zram_limit_kb=100, compress_ratio=2.0)`、`free_kb=400`；`GlobalLinkConfig(min_kb=300, low_kb=500)`：
+
+| 步 | charge | 入口 free | action | 整机换出 | 结束 free / zram_used | `under_min_kb` | 整机 some / full |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | +300 | 100（< min 300） | direct_reclaim | gap 400 → `x_need` 799，budget 799，但 zram 只剩 100 kB → `orig_capacity = int(100 × 2.0) = 200` → 只换出 200（cost 100，zram 满） | 200 / 100 | 100（300 − 200） | 15.0 / 0.0 |
+| 2 | 空 | 200（< min 300） | direct_reclaim | `zram_free = 0` → 换出 0，donors `()` | 200 / 100 | 100 | 30.0 / 12.0（连续第 2 步 direct，full 开始累） |
+
+汇总：`under_min_steps=2`、`global_direct_steps=2`、`global_swapped_kb=200`、`global_donor_steps={"app": 1}`（步 2 没动账本）、`zram_peak_kb=100`、`sys_psi_peak_full_avg10=12.0`；
+台账 400 + 1 000 = 1 400 = 200 + 1 100 + 100 守恒。`under_min_kb` 就是「整机已到 min 以下、kswapd / direct 回收都用尽（zram 满 / 保护组不能动 / 没有可回收页）后仍差的量」——真机上这正是 LMKD 的压力来源。
+
+**走查 AM：组内 high 回收先结算，整机再补 gap（`test_walkthrough_am_group_high_reclaim_first_then_global_topup`）**
+
+配置：组 `bg`（`high_kb=500`）、`fg`（无限额）；成员 `bg_worker`（201，adj 900，anon 800，CACHED）、`fg_cache`（301，adj 400，anon 500，CACHED）；
+`MemcgConfig(zram_limit_kb=2 000, compress_ratio=2.0)`、`free_kb=800`；`GlobalLinkConfig(min_kb=200, low_kb=600)`。步 1：`MemcgCharge(201, anon_kb=500)` + `MemcgCharge(301, anon_kb=200)`：
+① 组内：`bg` usage 1 300 > high 500 → 组内换出 800（`bg_worker` anon 1 300 → 500，cost 400 → zram_used 400），宿主 free 100 → 500，bg usage 500（不再节流），bg 组 PSI 15.0；`fg` usage 700、组 PSI 0.0；
+② 整机：free 500 < low 600 → kswapd，`gap = 100`；供体余量 fg 700 > bg 500 → fg 先：`x_need` 100 → 回退 199，budget 199 → 换出 199（cost 99）→ free 600；
+结果：`reclaimed_file_kb=0`、`swapped_kb=199`（整机）、`donor_groups=("fg",)`、`protected_groups=()`、`free_kb=600`、`zram_used_kb=499`、整机 PSI 2.0 / 0.0；
+成员：`bg_worker`(anon 500, swapped 800, zram_kb 400) / `fg_cache`(anon 501, swapped 199, zram_kb 99)；台账 800 + 800 + 500 = 2 100 = 600 + 1 001 + 499 守恒。
+汇总：`zram_peak_kb=499`、`global_swapped_kb=199`、`groups["bg"]["swapped_kb"]=800`、`groups["bg"]["high_events"]=1`、`groups["fg"]["swapped_kb"]=0`、`global_donor_steps={"bg": 0, "fg": 1}`。
+读表：`step.groups` 快照是组内结算后、整机回收前的时点（bg usage 500、swapped 800），整机回收的 199 kB 只从 `link.sim.members[...]` / `link.summary()` 读；组内换出记组 PSI（15.0），整机换出不记组 PSI（fg 组 PSI 仍 0.0）。
+
+**走查 AN：非整数压缩比 2.5 的 `x_need` 回退（`test_walkthrough_an_non_integer_ratio_steps_back_to_minimal_x`）**
+
+配置：组 `app`，`app_cache`（101，adj 500，anon 1 000，CACHED）；`MemcgConfig(zram_limit_kb=2 000, compress_ratio=2.5)`、`free_kb=500`；`GlobalLinkConfig(min_kb=200, low_kb=500)`。步 1：charge +300 → anon 1 300、free 200 → kswapd（200 ≥ min 200）、`gap = 300`。
+`x_need = ceil(300 × 2.5 / 1.5) = 500` → 回退检查：499 − `int(499 / 2.5) = 199` → 净 300 ≥ 300 → 取 **499**（再试 498 − 199 = 299 < 300 → 停）。`_swap_out("app", 499)`：cost = `int(499 / 2.5) = 199`，净释放 300 → free 500；`app_cache` anon 801 / swapped 499 / zram_kb 199；台账 500 + 1 000 = 1 500 = 500 + 801 + 199 守恒。
+
+**确定性、多步回放与 summary（`test_link_run_determinism_and_summary` / `test_link_default_config_is_sim_passthrough` / `test_global_link_config_validation` / `test_low_kb_field_and_group_accessors` / `test_reclaim_is_reclaim_files_plus_swap_out`）**
+
+- 默认 `GlobalLinkConfig()`（0 / 0）下 `MemcgGlobalLink` 每步与裸 `MemcgSimulator` 逐字段一致（`groups / free_kb / zram_used_kb` 相同，`action` 恒 ok，`sys_psi` 恒 0.0，`summary()` 含 `sim.summary()` 全部键且 global 计数全 0、`global_donor_steps = {每组: 0}`）；
+- 走查 AH 场景再跑一步空步：free 450 仍 < low 500 → 再判 kswapd，但 fg 只剩 ACTIVE 的 `fg_app`、bg 受保护 → 一页都回收不到（`swapped_kb=0`、`donors=()`、`protected=("bg",)`），整机 some 2.0 → 4.0；两次全新构造回放结果相同（确定性）；
+- `group_config("nope")` 抛 `KeyError("未知的组: nope")`；`low_kb` 为负 → `ValueError("low_kb 不能为负")`；`MemcgGlobalLink([], [], ...)` → `groups 不能为空`；整机 `psi` 配置非法（如 `decay_factor=1.0`）→ `PsiDynamics` 的 `decay_factor 必须在 (0, 1) 之间`；
+- `_reclaim = _reclaim_files + _swap_out` 重构护栏：`need 500`、file 300、anon 400、zram 上限 100、free 100 → 两者都 `(300, 200)`，`free 500 / zram_used 100`，成员 `(anon 200, file 0, swapped 200, zram_kb 100)`；`need <= 0` 返回 `(0, 0)`。
+
+**边界与教学简化**
+
+- 整机回收只做**一轮扫描**（每段阶梯对每个供体组各调用一次原语），不做 kswapd 的循环扫描 / 优先级衰减 / 多轮 aging；供体组顺序是组层近似（`(−excess, 组配置顺序)`），不是内核的 `mem_cgroup` 树后序遍历与 `memory.low` 相对保护权重（effective protection）；
+- `memory.low` 只按「`usage <= low_kb` 的组跳过、组最多被回收 `usage − low_kb`」这一种口径建模：不建模 `memory.min`（硬保护，本层不区分 min 与 low 的差别，min 只对整机水位有意义）、不建模父组 low 向下分给子组的层级权重、不建模访问热度加权；
+- 整机回收**不回写 `step.groups`**（快照时点是组内结算后、整机回收前），不回写组 PSI、不产生 `memory.events` 计数（`events` 仍只按组内 high / max 触发计）；整机回收后的状态用 `link.sim.usage_kb(...)` / `link.summary()` 读；
+- 整机 PSI 的 some / full 是 `PsiDynamics` 教学模型（direct 连续 2 步才累 full、ok 步 ×0.5 衰减、低于 0.05 归零），不代表真机 10s / 60s / 300s 窗口，也不与组 PSI 相互折算；
+- 整机回收**只用文件页 + 匿名页换出**，不做整机 LMKD 杀进程、不建模 `reclaim_sim` 的 refault / workingset / 反压；`under_min_kb` 只记缺口（真机此时 LMKD 兜底）；
+- 不做整机回收的代价记账（整机换出不计 `compress_ms` / `swap_cost_some`，也不计整机换入），zram 写回 / 多流压缩 / zram 上限动态调整都不建模；
+- 所有默认值（水位、zram 上限、压缩比、PSI 增益）都是教学取值，不是真机标定；真机对齐用 `cat /sys/fs/cgroup/<path>/memory.low`、`memory.current`、`memory.events`、`memory.pressure` 与 `cat /proc/pressure/memory` 做同一套口径的对照；
+- 测试与基准：`tests/test_memcg_global.py` 14 例（含 `test_memcg_whatif.py` 的 `GROUP_FIELDS` 断言同步加上 `low_kb`）+ `benchmarks/bench_memcg_global.py` 两项（`memcg_global_low_protection`：走查 AH 保护开 / 关各一次 × 200 轮；`memcg_global_psi_steps`：走查 AJ 5 步 × 200 轮），预算 3 000 ms / 3 000 ms，由 GitHub Actions 运行。
+
 ## 5. 实操
 
 ```bash
@@ -714,6 +855,8 @@ adb shell cat /proc/cgroups                       # 查看各控制器启用情�
 12. 为什么给一个组开了 `memory.high` 以后，被换出的匿名页「再访问」会让该组的 PSI 更高？换入预算（`swap_in_kb_per_group_per_step`）怎么权衡？（答：换入缺页也是 charge——解压 zram 页、分配物理页计入该组，usage 回升；若再次超过 `memory.high`，回收器只能把同一批页再换出（走查 U：预算 300 时步 2 / 3 每步「换入 100 → 又换出 100」，`high_events` 1 → 3、`swapped_kb` 100 → 300、some 3.75 → 45.0、full 0.0 → 24.0）；换入本身还记 `swap_in_ms`（解压 CPU，5.12 ms/MB 时走查 V 换入 1 100 kB = 5.5 ms）与 `swap_in_cost_some`（2.56 点/MB 时 2.75 点，some 峰值 1.5、末态 0.75）；预算 0 = 不换入，走查 U 的预算 0 点在 high 事件与 some 上都支配另外两点。真机上调优含义：`memory.high` 压得过低 + zram 里有大量该组匿名页 = 抖动风险，应抬高 high、留足 zram，或限制后台组匿名页规模；PSI 顺序为 `observe → add_some(换出代价) → add_some(换入代价) → relieve`，走查 kill 步是 `(15.0 + 0.5 + 0.5) × 0.4 = 6.4` 而非 7.0）
 13. 做 cgroup 限额的代价-收益评估时，换了组内换入以后账本多了哪几个指标、多了哪几条轴？为什么「设了 high + 给换入预算」反而是纯代价？（答：`MemcgCostBenefitRow` 多了换入指标 `swap_in_kb / swap_in_ms / swap_in_cost_some` 与派生 `total_swap_ms = round(compress_ms + swap_in_ms, 3)`，多了 3 个换入轴快照与 3 条可选轴 `memcg.swap_in_kb_per_group_per_step / swap_in_decompress_ms_per_mb / swap_in_cost_some_per_mb`（`run_memcg_cost_benefit_scan` 空序列报 `不能为空`、负值报 `参数组合 {...} 非法`，`report.find` 的 `OPTIONAL_AXES` 扩到 5 条，没给齐报「请补全其余轴」）。走查 Y 里不设 `high` 时 charge 后 1 100 不超限 → 零换出、zram 无页可换回，free 底 2 700；设 `high=1 000` 换出 100 → free 底 2 750（+50）；再加换入预算 300 只是每步「换入 100 → 又超 high → 又换出 100」的抖动，free 底仍是 2 750，high 事件 1 → 3、some 峰值 15.0 → 45.0、`swap_in_kb` 0 → 200 —— 收益在预算 0 处已经拿满。走查 X 则说明两个换入代价轴各管一段：解压系数只动 `swap_in_ms / total_swap_ms`（5.5），some 系数只动 `swap_in_cost_some`（2.75）与 `psi_peak_some_avg10`（1.5），四行内存账面完全一致）
 
+14. 整机空闲跌破 low 水位触发 kswapd 全局回收时，`memory.low` 起什么作用？`memory.low` 能不能保护一个组不被它自己的 `memory.high` / `memory.max` 回收？（答：`memory.low` 是**组间相对保护**——整机回收时若某组 `usage <= memory.low` 就不再从它拿页，本模型的供体计划把这类组记进 `protected_groups` 并跳过，其余组最多被回收 `usage − low`；它**不能**保护一个组不被自己的 `high` / `max` 回收（那是组内限额触发的回收，与 low 无关），也不保护组不被自己的 OOM 杀。见 knowledge/04 4.8 走查 AH：bg `low_kb=600` 而 usage 600（`== low` 也算受保护）→ 保护开时 bg 一页不动、fg 换出 300 后 free 450 就停；`protect_low=False` 时 bg 再被拿走 99 原始页才把 free 补到 low 500。整机回收与组内回收共用同一份 zram 台账（走查 AM：组内 high 先换出 800，整机再从 fg 补 199）；整机 PSI 与组 `memory.pressure` 是两份独立的账——组内 OOM kill 不会推高整机 some（走查 AK：组 PSI 6.0 而整机 0.0），整机回收也不记组 PSI（走查 AM：fg 组 PSI 仍 0.0）；全局回收后仍低于整机 min 的缺口记 `under_min_kb`（走查 AL：共享 zram 只有 100 kB → 只能换出 200 → free 200 < min 300 → 缺口 100，连续两步 direct 把整机 full 推到 12.0））
+
 ## 7. 自查清单
 
 - [ ] 能用 `/proc/<pid>/cgroup` 判断一个 App 进程落在哪个组
@@ -734,3 +877,6 @@ adb shell cat /proc/cgroups                       # 查看各控制器启用情�
 - [ ] 能复述走查 U（预算 300：high 1 → 3、swapped 100 → 300、swap_in_kb 0 → 200、some 3.75 → 45.0 / full 0.0 → 24.0）与走查 V（`swap_in_kb=1 100 / swap_in_ms=5.5 / swap_in_cost_some=2.75`、成员顺序 `(-adj, pid)` 与预算截断），并说出 `observe → add_some(换出代价) → add_some(换入代价) → relieve` 的顺序（kill 步 6.4 vs 7.0），以及 `memcg.swap_in_*` 三轴的 what-if 读法
 - [ ] 知道代价-收益账本里的换入指标（`swap_in_kb / swap_in_ms / swap_in_cost_some / total_swap_ms = round(compress_ms + swap_in_ms, 3)`）与 3 条可选换入轴 `memcg.swap_in_kb_per_group_per_step / swap_in_decompress_ms_per_mb / swap_in_cost_some_per_mb`，能复述走查 W（预算 0 / 100 / 300：high 事件 1 / 3 / 3、some 峰值 15.0 / 45.0 / 45.0、`swap_in_kb` 0 / 200 / 200，默认三指标同向量只留预算 0 行；`pareto(..., maximize=("swapped_kb",))` 前沿为预算 0 与 100 两行）与走查 X（解压系数只动 `swap_in_ms / total_swap_ms = 5.5`、some 系数只动 `swap_in_cost_some = 2.75` 与 some 峰值 1.5，`score({"swap_in_ms": 1.0, "swap_in_cost_some": 1.0})` 为 `[0.0, 1.0, 1.0, 2.0]`）
 - [ ] 能用走查 Y（`high_kb ∈ {0, 1 000}` × 换入预算 `{0, 300}`）说明「设 high 换出 100 → free 底 +50；再给预算 300 只是纯代价（free 底不变 2 750、high 事件 1 → 3、some 峰值 15.0 → 45.0、`swap_in_kb` 200）」，并说出 `pareto(("psi_peak_some_avg10", "free_floor_kb"), maximize=("free_floor_kb",))` 只剩 `(0, 0)` 与 `(1 000, 0)` 两行的原因，以及 `score(..., maximize=("free_floor_kb",))` 的归一化方向（越大越好的列取 `(max − x) / span`）
+- [ ] 能说清 `memory.low`（`MemcgGroupConfig.low_kb`）的口径：组内 high / max 回收不看它、只被整机回收的供体计划读；`MemcgGlobalLink` 单步四段（组内结算 → `reclaim_action(free, {min, low})` → 全局回收（供体按 `(−excess, 组顺序)`、`usage <= low` 进 `protected_groups`、文件页阶梯一 → 匿名页换出阶梯二）→ 整机 PSI），且整机回收与组内回收共用同一份共享 zram / free 账本
+- [ ] 能复述走查 AH（保护开：bg 一页不动、swapped 300 / free 450 / donors `(fg,)` / protected `(bg,)`；保护关：swapped 399 / free 500 / donors `(fg, bg)`）、AI（余量降序 gamma → beta → alpha；文件页 200 + 换出 199 → free 600）、AJ（5 步整机 PSI：some 2.0 → 17.0 → 32.0 / full 12.0 → 34.0 / 6.0 → 36.0 / 3.0，kswapd 3 / direct 2）、AK（组内 OOM 释放 500 → 整机 ok、组 PSI 6.0 而整机 0.0）、AL（zram 满 `under_min_kb=100` 连续 2 步 → some 30.0 / full 12.0）、AM（组内 high 先换出 800、整机再补 199 → free 600 / zram 499，`step.groups` 是整机回收前的快照）与 AN（压缩比 2.5：`x_need` 500 回退 499 → cost 199 / free 500）
+- [ ] 知道 `x_need = ceil(gap × r / (r − 1))` 为什么只是连续近似、为什么要回退到满足 `x − int(x / r) >= gap` 的最小整数，以及 `_reclaim = _reclaim_files + _swap_out` 两个原语为什么拆出来（整机回收两段阶梯直接复用，且旧行为逐字段不变）

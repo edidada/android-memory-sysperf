@@ -65,9 +65,16 @@
    `memcg_whatif.flatten_memcg_summary` 的跨组总额；
 8. 宿主空闲 `free_kb` 只做台账（charge 扣减并触底钳制为 0；组内回收释放 `file + (x − int(x / ratio))`；
    kill 释放常驻页与 zram 压缩块；换入净减 `x − int(x / ratio)` 并释放压缩块），**不建模整机水位 / 全局 kswapd /
-   LMKD**——全局回收仍是 `reclaim_sim` 的职责；`memory.low` 的「父组 / 全局回收时对兄弟组的相对保护」也不在
-   本模块范围内。台账不变量：`free_kb + Σ存活成员(anon_kb + file_kb) + zram_used_kb` 全程守恒（charge 只是把
-   空闲搬进成员，回收 / 换出 / 换入 / kill 只是搬回去）。
+   LMKD**——全局回收仍是 `reclaim_sim` 的职责，而「整机水位 + `memory.low` 保护的跨组全局回收 + 整机 PSI」由
+   `memcg_global.py` 的 `MemcgGlobalLink` 在本模块之上叠加（见 knowledge/04 4.8 节）；本模块另提供两段组内回收
+   原语 `_reclaim_files`（只回收文件页）与 `_swap_out`（只换出匿名页）供该联动层按「文件页 → 匿名页换出」两段
+   阶梯跨组调用，`_reclaim` 就是这两段的组合。台账不变量：`free_kb + Σ存活成员(anon_kb + file_kb) + zram_used_kb`
+   全程守恒（charge 只是把空闲搬进成员，回收 / 换出 / 换入 / kill 只是搬回去）。
+9. `memory.low`（`MemcgGroupConfig.low_kb`，默认 0 = 不保护，与 `memory.low 0` 同口径）：只表示「整机 / 跨组回收
+   时对本组的软保护」，**组内 high / max 触发的回收不看它**（与内核口径一致：low 是「别人回收时对我的保护」）；
+   本模块只保存该字段（顺带自动进 `memcg_whatif.GROUP_FIELDS` 的 `group.<组名>.low_kb` 轴，在纯组内限额下不改变
+   任何指标），真正读取它的是 `memcg_global.MemcgGlobalLink`（组 usage ≤ low 的组在全局回收里被跳过、组最多被
+   全局回收 `usage − low_kb`）。
 
 所有默认值都是教学取值，不是真机标定。
 """
@@ -106,12 +113,17 @@ class MemcgGroupConfig:
     - oom_group：`memory.oom.group`：True 时本组触发 OOM 会**整组一起杀**（先杀触发者，再把组内其余
       `oom_score_adj >= kill_adj` 的存活成员按 `(-oom_score_adj, pid)` 全部杀掉，`oom_group_kill` 递增）；
       False（默认）只杀触发者一个。必须传 bool（0 / 1 不自动转换）。
+    - low_kb：`memory.low` 软保护（kB，默认 0 = 不保护；见模块 docstring 第 9 条）：组 usage ≤ low_kb 时，
+      整机 / 跨组回收（`memcg_global.MemcgGlobalLink`）跳过本组；组最多被全局回收 `usage − low_kb`。
+      **组内 high / max 触发的回收不看它**；在只有 `MemcgSimulator` 的回放里它不改变任何指标。
+      加在字段表末尾（`oom_group` 之后）以保持旧位置参数 `(name, high_kb, max_kb, oom_group)` 兼容。
     """
 
     name: str
     high_kb: int = 0
     max_kb: int = 0
     oom_group: bool = False
+    low_kb: int = 0
 
     def __post_init__(self) -> None:
         if not isinstance(self.name, str) or not self.name:
@@ -122,6 +134,8 @@ class MemcgGroupConfig:
             raise ValueError("max_kb 不能为负")
         if not isinstance(self.oom_group, bool):
             raise ValueError("oom_group 必须是 bool")
+        if self.low_kb < 0:
+            raise ValueError("low_kb 不能为负")
 
 
 @dataclass
@@ -362,6 +376,15 @@ class MemcgSimulator:
             raise KeyError(f"未知的组: {group!r}")
         return self._groups[group]
 
+    @property
+    def group_names(self) -> Tuple[str, ...]:
+        """组名（按构造时 `groups` 的配置顺序）——供 `memcg_global` 整机联动按组配置顺序扫描。"""
+        return tuple(self._groups)
+
+    def group_config(self, group: str) -> MemcgGroupConfig:
+        """该组的限额配置（frozen `MemcgGroupConfig`，含 `low_kb`）；未知组 `KeyError`。"""
+        return self._require_group(group)
+
     def usage_kb(self, group: str) -> int:
         """组当前 usage（memory.current 口径）：Σ 存活成员 anon_kb + file_kb（不含已换出页）。"""
         self._require_group(group)
@@ -399,16 +422,16 @@ class MemcgSimulator:
     def _members_of(self, group: str) -> List[MemcgMember]:
         return [m for m in self.members if m.group == group and not m.killed]
 
-    def _reclaim(self, group: str, need_kb: int) -> Tuple[int, int]:
-        """在组内回收最多 need_kb kB（文件页优先，再匿名页换出到共享 zram）。
+    def _reclaim_files(self, group: str, need_kb: int) -> int:
+        """只在组内回收**文件页**（阶梯一，1:1 释放宿主空闲），最多 need_kb kB，返回回收的文件页 kB。
 
-        返回 `(回收的文件页 kB, 换出的原始匿名页 kB)`；回收 / 换出直接从组内成员的账本扣减。
+        候选为本组存活、`state in RECLAIMABLE_STATES` 且 `file_kb > 0` 的成员，按 `oom_score_adj` 降序、pid 升序；
+        回收直接 `file_kb −= take`、`free_kb += take`。`memcg_global.MemcgGlobalLink` 的整机回收阶梯一直接调用它。
         """
         if need_kb <= 0:
-            return 0, 0
-        ratio = self.config.compress_ratio
+            return 0
         need = need_kb
-        reclaimed_file = 0
+        reclaimed = 0
         file_donors = [
             m
             for m in self._members_of(group)
@@ -421,38 +444,62 @@ class MemcgSimulator:
             take = min(m.file_kb, need)
             m.file_kb -= take
             self.free_kb += take
-            reclaimed_file += take
+            reclaimed += take
             need -= take
+        return reclaimed
+
+    def _swap_out(self, group: str, need_kb: int) -> int:
+        """只在组内把**匿名页换出到共享 zram**（阶梯二），按 need_kb kB（原始匿名页口径）申请，返回换出的原始页 kB。
+
+        候选为本组存活、`state in RECLAIMABLE_STATES` 且 `anon_kb > 0` 的成员，按 `oom_score_adj` 降序、pid 升序；
+        每个成员 `x = min(anon_kb, 剩余 need, int(zram_free × ratio))`、压缩块 `cost = int(x / ratio)`（防御性钳到
+        `zram_free`）：`anon_kb −= x`、`swapped_kb += x`、`zram_kb += cost`、`zram_used_kb += cost`（刷新峰值）、
+        `free_kb += x − cost`。共享 zram 满（`zram_free <= 0`）即停。`MemcgGlobalLink` 的整机回收阶梯二直接调用它。
+        """
+        if need_kb <= 0:
+            return 0
+        ratio = self.config.compress_ratio
+        need = need_kb
         swapped = 0
-        if need > 0:
-            anon_donors = [
-                m
-                for m in self._members_of(group)
-                if m.state in RECLAIMABLE_STATES and m.anon_kb > 0
-            ]
-            anon_donors.sort(key=lambda m: (-m.oom_score_adj, m.pid))
-            for m in anon_donors:
-                if need <= 0:
-                    break
-                zram_free = self.config.zram_limit_kb - self.zram_used_kb
-                if zram_free <= 0:
-                    break
-                orig_capacity = int(zram_free * ratio)
-                x = min(m.anon_kb, need, orig_capacity)
-                if x <= 0:
-                    break
-                cost = int(x / ratio)
-                if cost > zram_free:  # 防御性钳制：按 orig_capacity 推算不会触发
-                    cost = zram_free
-                m.anon_kb -= x
-                m.swapped_kb += x
-                m.zram_kb += cost
-                self.zram_used_kb += cost
-                if self.zram_used_kb > self.zram_peak_kb:
-                    self.zram_peak_kb = self.zram_used_kb
-                self.free_kb += x - cost
-                swapped += x
-                need -= x
+        anon_donors = [
+            m
+            for m in self._members_of(group)
+            if m.state in RECLAIMABLE_STATES and m.anon_kb > 0
+        ]
+        anon_donors.sort(key=lambda m: (-m.oom_score_adj, m.pid))
+        for m in anon_donors:
+            if need <= 0:
+                break
+            zram_free = self.config.zram_limit_kb - self.zram_used_kb
+            if zram_free <= 0:
+                break
+            orig_capacity = int(zram_free * ratio)
+            x = min(m.anon_kb, need, orig_capacity)
+            if x <= 0:
+                break
+            cost = int(x / ratio)
+            if cost > zram_free:  # 防御性钳制：按 orig_capacity 推算不会触发
+                cost = zram_free
+            m.anon_kb -= x
+            m.swapped_kb += x
+            m.zram_kb += cost
+            self.zram_used_kb += cost
+            if self.zram_used_kb > self.zram_peak_kb:
+                self.zram_peak_kb = self.zram_used_kb
+            self.free_kb += x - cost
+            swapped += x
+            need -= x
+        return swapped
+
+    def _reclaim(self, group: str, need_kb: int) -> Tuple[int, int]:
+        """在组内回收最多 need_kb kB（文件页优先，再匿名页换出到共享 zram）= `_reclaim_files` + `_swap_out`。
+
+        返回 `(回收的文件页 kB, 换出的原始匿名页 kB)`；回收 / 换出直接从组内成员的账本扣减。
+        """
+        if need_kb <= 0:
+            return 0, 0
+        reclaimed_file = self._reclaim_files(group, need_kb)
+        swapped = self._swap_out(group, need_kb - reclaimed_file)
         return reclaimed_file, swapped
 
     def _swap_in(self, group: str, limit_kb: int) -> int:

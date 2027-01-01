@@ -1,0 +1,314 @@
+"""整机水位与 cgroup 限额（memcg）的联动层：`memory.low` 保护 + 跨组共享 zram 回收 + 整机 PSI（教学模型）。
+
+对应知识点：`knowledge/04-cgroup-v1-v2.md` 第 4.8 节；`knowledge/12-end-to-end-reclaim-simulation.md` 第 8 节。
+
+`memcg.py` 的 `MemcgSimulator` 只管**组内**：本步收到 charge（或换入）的组超过 `memory.high` / `memory.max`
+就在**该组内**回收 / OOM，宿主空闲 `free_kb` 只做台账；`reclaim_sim.py` 的 `MemorySimulator` 只管**整机**：
+一个全局 `free_kb` + 整机水位 → 全局回收 → LMKD。真机上这两层是叠在一起的：整机空闲跌破 low 水位时
+kswapd 触发**全局回收**，跨所有 cgroup 扫描——但 `memory.low` 给每个组一份**软保护**：组 usage 不超过
+`memory.low` 时，全局回收（父组 / 兄弟组视角）尽量不从它拿页。本模块把这层联动补上：
+
+- `MemcgGroupConfig.low_kb`（`memory.low`，默认 0 = 不保护）：组内限额检查**不看**它（自己的 high / max
+  触发的回收不受 low 保护，与内核口径一致——low 是「别人回收时对我的保护」）；
+- `GlobalLinkConfig`：整机水位 `min_kb` / `low_kb`（要求 `low_kb >= min_kb >= 0`，默认 0 / 0 = 不启用整机
+  联动：整机判定恒为 ok、不做全局回收）、`protect_low`（默认 True：全局回收遵守各组 `memory.low`；False =
+  忽略各组 low_kb、按组配置顺序扫供体）、整机 PSI 动态配置 `psi`（`/proc/pressure/memory` 口径，独立于各组
+  `memory.pressure` 的 `PsiDynamics`）；
+- `MemcgGlobalLink.step(charges, ts_ms)` 每步三段：
+  1. **组内结算**：直接调用 `MemcgSimulator.step(charges, ts_ms)`——charge、组内换入、各组 high / max
+     限额回收、组内 OOM（含 `oom_group` 整组杀）、组 PSI 全部照旧（`link.sim` 可继续做
+     `usage_kb / events / group_psi` 查询）；
+  2. **整机水位判定**：`watermark.reclaim_action(sim.free_kb, {"min": min_kb, "low": low_kb})`，得到
+     `ok / kswapd / direct_reclaim`（与 `reclaim_sim` 同口径，读的是组内结算**之后**的宿主空闲）；
+  3. **全局回收（仅 action != ok）**：目标把宿主空闲补到整机 `low_kb` 水位，跨组按「文件页 → 匿名页换出」
+     两段阶梯回收：
+     - 供体计划：对每个组算未保护余量 `excess = usage_kb(group) − (组 low_kb if protect_low else 0)`；
+       `protect_low=True` 且 `usage <= low_kb` 的组进 `protected_groups`（整机回收跳过）；其余按
+       `(−excess, 组配置顺序)` 排成供体顺序——未保护余量越大的组越先被回收，同量按配置顺序；
+     - 阶梯一（文件页，1:1）：按供体顺序调用 `MemcgSimulator._reclaim_files(group, min(excess, gap))`，
+       `gap = low_kb − sim.free_kb`；
+     - 阶梯二（匿名页换出到共享 zram）：按供体顺序，把还差的 `gap` 折成原始页需求
+       `x_need = ceil(gap × r / (r − 1))` 并回退到满足 `x − int(x / r) >= gap` 的最小 x（`x_need` 过冲收回），
+       预算 `min(该组剩余 excess, x_need)` 调用 `MemcgSimulator._swap_out(group, budget)`；
+     - 共享 zram：组内回收与整机回收共用同一个 `sim.zram_used_kb / zram_limit_kb / compress_ratio` 台账
+       （整机回收也受 zram 上限约束，zram 满时换不出去，缺口留下）；
+  4. **整机 PSI**：`sys_psi.observe(action)`（ok 衰减 / kswapd `+some_gain_kswapd` / direct
+     `+some_gain_direct`，连续 `full_after_consecutive_direct` 步 direct 才累 full），进 `GlobalLinkStep` 的
+     `sys_psi_some_avg10 / sys_psi_full_avg10` 与 `summary()` 的 `sys_psi_*` 键。组 PSI（`memory.pressure`）
+     与整机 PSI（`/proc/pressure/memory`）是两份独立的账：组内 high / max 回收推高组 PSI，整机水位回收推高
+     整机 PSI，互不折算；
+  5. `under_min_kb = max(0, min_kb − sim.free_kb)`：全局回收后仍低于整机 min 水位的缺口（保护组不能动 /
+     没有可回收页 / zram 满都可能导致补不满）。真实系统此时由 LMKD 兜底杀进程——那是 `reclaim_sim` 的职责，
+     本模块只记录缺口，不做整机杀进程。
+
+`GlobalLinkStep.groups` 是 `MemcgSimulator.step()` 产出的各组快照（**组内结算后、整机回收前**的时点）；整机
+回收只改成员账本与宿主空闲 / zram，不回写组快照——整机回收后的状态用 `link.sim.usage_kb(...)` /
+`link.summary()` 读。`summary()` 在 `MemcgSimulator.summary()` 基础上追加 `global_* / under_min_steps /
+sys_psi_*` 键。
+
+教学简化（与真实内核的差距，见 knowledge/04 4.8 节）：
+- 整机回收只做一轮扫描（每段阶梯每供体组各一次），不做 kswapd 的循环 / 优先级衰减 / 多轮 aging；
+- `memory.low` 只按「usage 超过 low 的部分才可被回收」这一种口径建模，不建模内核里按组层级（父组 low 分给
+  子组）与访问热度加权的保护权重；
+- 全局回收的供体顺序是 `(−excess, 组配置顺序)`（组层），组内成员选择仍是 memcg 的 `(−oom_score_adj, pid)`；
+- 整机回收不推进组 PSI、不产生 `memory.events` 计数（events 仍只按组内 high / max 触发计数）；
+- `psi` 的 some / full 仍是 `PsiDynamics` 教学模型，不代表真机 10s / 60s / 300s 窗口；
+- 所有默认值（水位、zram 上限、压缩比、PSI 增益）都是教学取值，不是真机标定。
+"""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+from typing import Dict, Iterable, List, Sequence, Tuple
+
+from .memcg import (
+    MemcgCharge,
+    MemcgConfig,
+    MemcgGroupConfig,
+    MemcgGroupStep,
+    MemcgMember,
+    MemcgSimulator,
+)
+from .psi_dynamics import PsiDynamics, PsiDynamicsConfig
+from .watermark import DIRECT_RECLAIM, KSWAPD, OK, reclaim_action
+
+
+@dataclass(frozen=True)
+class GlobalLinkConfig:
+    """整机水位联动配置（教学默认值：`min_kb = low_kb = 0` → 不启用整机联动）。
+
+    - `min_kb`：整机 min 水位（`free < min` → `direct_reclaim`；全局回收后仍不足的部分记入 `under_min_kb`）；
+    - `low_kb`：整机 low 水位（`min <= free < low` → `kswapd`；全局回收的目标就是把空闲补到 `low_kb`）；
+      要求 `low_kb >= min_kb` 且两者非负；
+    - `protect_low`：True（默认）时全局回收遵守各组 `MemcgGroupConfig.low_kb`（`usage <= low` 的组跳过、
+      组最多被回收 `usage − low_kb`）；False 时忽略各组 low_kb（视作 0），供体仍按 `(−excess, 组顺序)` 排；
+      必须传 bool；
+    - `psi`：整机 PSI（`/proc/pressure/memory`，`psi_dynamics.PsiDynamicsConfig`），由整机回收动作驱动
+      （`observe(action)`），与各组 `memory.pressure` 的 `PsiDynamics` 相互独立。
+    """
+
+    min_kb: int = 0
+    low_kb: int = 0
+    protect_low: bool = True
+    psi: PsiDynamicsConfig = field(default_factory=PsiDynamicsConfig)
+
+
+def validate_global_link_config(config: GlobalLinkConfig) -> None:
+    if config.min_kb < 0:
+        raise ValueError("min_kb 不能为负")
+    if config.low_kb < 0:
+        raise ValueError("low_kb 不能为负")
+    if config.low_kb < config.min_kb:
+        raise ValueError("low_kb 不能小于 min_kb")
+    if not isinstance(config.protect_low, bool):
+        raise ValueError("protect_low 必须是 bool")
+
+
+@dataclass(frozen=True)
+class GlobalLinkStep:
+    """一次 `MemcgGlobalLink.step()` 的结果：组内结算快照 + 整机水位回收 + 整机 PSI。
+
+    - `action`：本步整机水位判定（`ok / kswapd / direct_reclaim`）；
+    - `groups`：各组快照（`MemcgSimulator.step()` 产出，**组内结算后、整机回收前**的时点）；
+    - `free_kb / zram_used_kb`：本步结束时宿主空闲与共享 zram 占用（组内结算 + 整机回收都算完）；
+    - `reclaimed_file_kb`：本步**整机回收**的文件页 kB（不含组内 high / max 回收）；
+    - `swapped_kb`：本步**整机回收**换出的原始匿名页 kB（不含组内 high / max 与组内换入）；
+    - `donor_groups`：本步整机回收实际动过的组（按首次被回收的先后：先阶梯一后阶梯二、阶梯内按供体顺序）；
+    - `protected_groups`：本步因 `usage <= memory.low` 被整机回收跳过的组（按组配置顺序；`protect_low=False`
+      或 `action == ok` 时为空）；
+    - `under_min_kb`：整机回收后仍低于整机 min 水位的缺口 kB（0 = 已补到 min 以上）；
+    - `sys_psi_some_avg10 / sys_psi_full_avg10`：本步结束的整机 PSI（`/proc/pressure/memory` 口径）。
+    """
+
+    ts_ms: int
+    action: str
+    groups: Tuple[MemcgGroupStep, ...]
+    free_kb: int
+    zram_used_kb: int
+    reclaimed_file_kb: int = 0
+    swapped_kb: int = 0
+    donor_groups: Tuple[str, ...] = ()
+    protected_groups: Tuple[str, ...] = ()
+    under_min_kb: int = 0
+    sys_psi_some_avg10: float = 0.0
+    sys_psi_full_avg10: float = 0.0
+
+
+class MemcgGlobalLink:
+    """`MemcgSimulator`（组内限额）+ 整机水位 / 整机 PSI 的联动层（教学模型）。
+
+    构造参数与 `MemcgSimulator` 相同（`groups / members / config / free_kb`），外加 `link=GlobalLinkConfig`；
+    成员对象会被直接改写（与 `MemcgSimulator` 同口径，跨次回放请用工厂新建成员）。
+    """
+
+    def __init__(
+        self,
+        groups: Sequence[MemcgGroupConfig],
+        members: Iterable[MemcgMember],
+        *,
+        config: MemcgConfig | None = None,
+        link: GlobalLinkConfig | None = None,
+        free_kb: int = 0,
+    ) -> None:
+        self.link = link or GlobalLinkConfig()
+        validate_global_link_config(self.link)
+        self.sim = MemcgSimulator(groups, members, config=config, free_kb=free_kb)
+        self.sys_psi = PsiDynamics(self.link.psi)
+        self._global_reclaimed_file_kb = 0
+        self._global_swapped_kb = 0
+        self._global_ok_steps = 0
+        self._global_kswapd_steps = 0
+        self._global_direct_steps = 0
+        self._under_min_steps = 0
+        self._global_donor_steps: Dict[str, int] = {
+            name: 0 for name in self.sim.group_names
+        }
+        self.history: List[GlobalLinkStep] = []
+
+    # ---------- 查询 ----------
+    @property
+    def watermarks(self) -> Dict[str, int]:
+        """整机水位字典 `{"min": min_kb, "low": low_kb}`（可直接喂 `watermark.reclaim_action`）。"""
+        return {"min": self.link.min_kb, "low": self.link.low_kb}
+
+    def group_excess_kb(self, group: str) -> int:
+        """该组当前可被整机回收的未保护余量 kB：`max(0, usage_kb − low_kb)`。
+
+        `protect_low=False` 时各组 low 被忽略（视作 0），余量就是 `usage_kb`；未知组 `KeyError`。
+        """
+        usage = self.sim.usage_kb(group)
+        low = self.sim.group_config(group).low_kb if self.link.protect_low else 0
+        return max(0, usage - low)
+
+    # ---------- 全局回收 ----------
+    def _donor_plan(self) -> Tuple[List[Tuple[str, int]], Tuple[str, ...]]:
+        """供体计划：`([(组名, 未保护余量)] 按 (−excess, 组配置顺序), 受保护组名元组)`。"""
+        plan: List[Tuple[str, int, int]] = []
+        protected: List[str] = []
+        for idx, name in enumerate(self.sim.group_names):
+            usage = self.sim.usage_kb(name)
+            low = self.sim.group_config(name).low_kb if self.link.protect_low else 0
+            if usage <= low:
+                # 只有设了 memory.low（low_kb > 0）且 usage 不超过它才算「受保护」；空组 / low=0 不算
+                if self.link.protect_low and low > 0:
+                    protected.append(name)
+                continue
+            plan.append((name, usage - low, idx))
+        plan.sort(key=lambda t: (-t[1], t[2]))
+        return [(name, excess) for name, excess, _ in plan], tuple(protected)
+
+    def _global_reclaim(
+        self, target_kb: int
+    ) -> Tuple[int, int, Tuple[str, ...], Tuple[str, ...]]:
+        """整机回收：把宿主空闲补到 target_kb（整机 low 水位），返回 `(文件页 kB, 换出原始页 kB, 动过的组, 受保护组)`。"""
+        ratio = self.sim.config.compress_ratio
+        plan, protected = self._donor_plan()
+        remaining = list(plan)
+        reclaimed_file = 0
+        swapped = 0
+        touched: List[str] = []
+        # 阶梯一：文件页（1:1 释放宿主空闲）
+        for i, (name, excess) in enumerate(remaining):
+            gap = target_kb - self.sim.free_kb
+            if gap <= 0:
+                break
+            if excess <= 0:
+                continue
+            got = self.sim._reclaim_files(name, min(excess, gap))
+            if got > 0:
+                reclaimed_file += got
+                remaining[i] = (name, excess - got)
+                if name not in touched:
+                    touched.append(name)
+        # 阶梯二：匿名页换出到共享 zram（原始页需求 x_need = 满足 x − int(x / r) >= gap 的最小 x）
+        for name, excess in remaining:
+            gap = target_kb - self.sim.free_kb
+            if gap <= 0:
+                break
+            if excess <= 0:
+                continue
+            x_need = math.ceil(gap * ratio / (ratio - 1.0))
+            while x_need > 1 and (x_need - 1) - int((x_need - 1) / ratio) >= gap:
+                x_need -= 1
+            got = self.sim._swap_out(name, min(excess, x_need))
+            if got > 0:
+                swapped += got
+                if name not in touched:
+                    touched.append(name)
+        return reclaimed_file, swapped, tuple(touched), protected
+
+    # ---------- 主流程 ----------
+    def step(self, charges: Iterable[MemcgCharge], ts_ms: int) -> GlobalLinkStep:
+        """组内结算（charge → 组内换入 → high/max → 组内 OOM）→ 整机水位判定 → 全局回收 → 整机 PSI。"""
+        group_result = self.sim.step(charges, ts_ms)
+        action = reclaim_action(self.sim.free_kb, self.watermarks)
+        reclaimed_file = 0
+        swapped = 0
+        donors: Tuple[str, ...] = ()
+        protected: Tuple[str, ...] = ()
+        if action != OK:
+            reclaimed_file, swapped, donors, protected = self._global_reclaim(
+                self.link.low_kb
+            )
+        some, full = self.sys_psi.observe(action)
+        under_min = max(0, self.link.min_kb - self.sim.free_kb)
+        self._global_reclaimed_file_kb += reclaimed_file
+        self._global_swapped_kb += swapped
+        if action == OK:
+            self._global_ok_steps += 1
+        elif action == KSWAPD:
+            self._global_kswapd_steps += 1
+        elif action == DIRECT_RECLAIM:
+            self._global_direct_steps += 1
+        if under_min > 0:
+            self._under_min_steps += 1
+        for name in donors:
+            self._global_donor_steps[name] += 1
+        result = GlobalLinkStep(
+            ts_ms=ts_ms,
+            action=action,
+            groups=group_result.groups,
+            free_kb=self.sim.free_kb,
+            zram_used_kb=self.sim.zram_used_kb,
+            reclaimed_file_kb=reclaimed_file,
+            swapped_kb=swapped,
+            donor_groups=donors,
+            protected_groups=protected,
+            under_min_kb=under_min,
+            sys_psi_some_avg10=some,
+            sys_psi_full_avg10=full,
+        )
+        self.history.append(result)
+        return result
+
+    def run(
+        self, steps: Iterable[Tuple[int, Sequence[MemcgCharge]]]
+    ) -> List[GlobalLinkStep]:
+        """按 `(ts_ms, charges)` 序列逐步回放，返回每步结果列表。"""
+        return [self.step(charges, ts_ms) for ts_ms, charges in steps]
+
+    def summary(self) -> Dict[str, object]:
+        """`MemcgSimulator.summary()` + 整机联动累计：`global_reclaimed_file_kb / global_swapped_kb /
+        global_ok_steps / global_kswapd_steps / global_direct_steps / global_donor_steps（每组被整机回收动过的步数）/
+        under_min_steps / global_min_kb / global_low_kb / protect_low / sys_psi_some_avg10 / sys_psi_full_avg10 /
+        sys_psi_peak_some_avg10 / sys_psi_peak_full_avg10`。"""
+        out = self.sim.summary()
+        out.update(
+            {
+                "global_reclaimed_file_kb": self._global_reclaimed_file_kb,
+                "global_swapped_kb": self._global_swapped_kb,
+                "global_ok_steps": self._global_ok_steps,
+                "global_kswapd_steps": self._global_kswapd_steps,
+                "global_direct_steps": self._global_direct_steps,
+                "global_donor_steps": dict(self._global_donor_steps),
+                "under_min_steps": self._under_min_steps,
+                "global_min_kb": self.link.min_kb,
+                "global_low_kb": self.link.low_kb,
+                "protect_low": self.link.protect_low,
+                "sys_psi_some_avg10": self.sys_psi.some_avg10,
+                "sys_psi_full_avg10": self.sys_psi.full_avg10,
+                "sys_psi_peak_some_avg10": self.sys_psi.peak_some_avg10,
+                "sys_psi_peak_full_avg10": self.sys_psi.peak_full_avg10,
+            }
+        )
+        return out
