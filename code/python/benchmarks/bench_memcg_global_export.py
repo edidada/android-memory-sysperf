@@ -546,12 +546,12 @@ def bench_export_scale() -> None:
         attr_csv = res.export("kill_attribution", fmt="csv")
         assert attr_csv == (
             attr_header + "\n"
-            "800,0,app,101,v1,900,100,lmkd_under_min\n"
-            "800,0,app,102,v2,800,100,lmkd_under_min\n"
-            "800,1000,app,101,v1,900,100,lmkd_under_min\n"
-            "800,1000,app,102,v2,800,100,lmkd_under_min\n"
-            "850,0,app,101,v1,900,100,lmkd_under_min\n"
-            "850,1000,app,101,v1,900,100,lmkd_under_min\n"
+            "800,0,0,app,101,v1,900,100,lmkd_under_min\n"
+            "800,0,0,app,102,v2,800,100,lmkd_under_min\n"
+            "800,1000,0,app,101,v1,900,100,lmkd_under_min\n"
+            "800,1000,1000,app,102,v2,800,100,lmkd_under_min\n"
+            "850,0,0,app,101,v1,900,100,lmkd_under_min\n"
+            "850,1000,0,app,101,v1,900,100,lmkd_under_min\n"
         )
         blocked_csv = res.export("blocked_reasons", fmt="csv")
         assert blocked_csv == (
