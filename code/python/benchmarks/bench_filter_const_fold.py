@@ -325,7 +325,7 @@ def bench_fold_lmkd() -> None:
     assert describe_filter(w_one) == "kills > 0.0"
     assert describe_filter(w_bp) == "(backpressure_steps // 2) == 1.0"
     expect = {
-        id(w_all): (1, 2, 3),
+        id(w_all): (0, 1, 2, 3),
         id(w_pair): (2, 3),
         id(w_one): (0,),
         id(w_bp): (2, 3),
