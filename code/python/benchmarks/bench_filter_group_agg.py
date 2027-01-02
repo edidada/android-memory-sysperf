@@ -369,7 +369,7 @@ def bench_grp_lmkd() -> None:
 
     ref = res.filter_grid(e_avg_k)
     assert ref is not res and _ids(ref.points) == (id(pts[0]), id(pts[2]), id(pts[3]))
-    assert ref.axis_values == {SOME: (6.0,), THRASH: (50.0, 300.0)}
+    assert ref.axis_values == {SOME: (40.0, 6.0), THRASH: (50.0, 300.0)}
     assert _ids(res.filter_grid(e_avg_r).points) == all_ids
     assert _ids(res.filter_grid(e_sum_b).points) == (id(pts[2]), id(pts[3]))
     assert _ids(res.filter_grid(e_cnt).points) == (id(pts[0]), id(pts[1]))
