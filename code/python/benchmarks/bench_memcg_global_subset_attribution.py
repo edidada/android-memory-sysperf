@@ -26,7 +26,8 @@
 - memcg_global_subset_attribution_scale：放大网格 `link.lmkd.min_adj [800, 850, 950] × link.lmkd.kill_timeout_ms
   [0, 1000]`（CI 底座，6 点）；每轮断言 `values("lmkd_kills") == [2, 2, 1, 1, 0, 0]`；
   `kill_attribution()` 6 行（pids [101, 102, 101, 102, 101, 101]、min_adj [800, 800, 800, 800, 850, 850]、timeout
-  [0, 1000, 0, 1000, 0, 1000]、Σ freed 600）；`subset({"link.lmkd.kill_timeout_ms": 0})`：3 点（含空点 (950, 0)）、
+  [0, 0, 1000, 1000, 0, 1000]（点序 (800,0) 两刀同在 timeout 0 / (800,1000) 两刀 timeout 1000 /
+  (850,0) 与 (850,1000) 各一刀）、Σ freed 600）；`subset({"link.lmkd.kill_timeout_ms": 0})`：3 点（含空点 (950, 0)）、
   `values("lmkd_kills") == [2, 1, 0]`、`kills_by_pid()` 101 `{kills 2, freed 200, ts (0, 0)}` + 102 `{kills 1,
   freed 100, ts (0,)}`、`kill_timeline()` 单条 `(ts 0, kills 3, freed 300, pids (101, 102), points 2)`、
   `kill_attribution()` 3 行（空点不出行）；`subset({"link.lmkd.min_adj": 800})`：2 点、`values("lmkd_kills") == [2, 2]`、
@@ -448,7 +449,7 @@ def bench_subset_attribution_scale() -> None:
 
     expect_attr_pids = [101, 102, 101, 102, 101, 101]
     expect_attr_min_adj = [800, 800, 800, 800, 850, 850]
-    expect_attr_timeout = [0, 1000, 0, 1000, 0, 1000]
+    expect_attr_timeout = [0, 0, 1000, 1000, 0, 1000]
 
     expect_t_pid = {
         101: _pid_entry(101, "v1", 900, 2, 200, (0, 0)),
