@@ -161,6 +161,13 @@ from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Seque
 from .memcg import MemcgCharge, MemcgConfig, MemcgGroupConfig, MemcgMember
 from .memcg_global import GlobalLinkConfig, GlobalLinkKill, LinkLmkdConfig, MemcgGlobalLink
 from .memcg_global_export import export_pivot, export_result_view
+from .memcg_global_filter import (
+    MetricWhere,
+    describe_where,
+    filter_by_metrics,
+    narrow_axis_values,
+    normalize_where,
+)
 from .memcg_global_reason_pivot import pivot_blocked_reasons
 from .memcg_global_slice import slice_points
 from .memcg_whatif import flatten_memcg_summary
@@ -960,6 +967,52 @@ class MemcgGlobalWhatIfResult:
             merged,
             canonicalize=canonical_global_axis_name,
         )
+        return MemcgGlobalWhatIfResult(
+            axis_names=self.axis_names, axis_values=narrowed, points=kept
+        )
+
+    # ---------- 7.41：跨点网格的派生指标过滤（slice_grid 的指标侧补充） ----------
+    def filter_grid(
+        self,
+        where: Any = None,
+        *,
+        criteria: Optional[Mapping[str, Any]] = None,
+        **kwargs: Any,
+    ) -> "MemcgGlobalWhatIfResult":
+        """按派生指标（可叠加轴等值条件）过滤出子网格（7.41，闭合 7.40 报告遗留「切片 / 透视不支持派生指标过滤」）。
+
+        - `where`：派生指标条件，支持 `MetricWhere(metric, op, value)`（`memcg_global_filter.MetricWhere`，本模块
+          亦导出）、三元组 `(metric, op, value)`、映射 `{"metric", "op", "value"}` 或它们的任意可迭代序列（多条
+          之间 AND、保序短路）；指标名同 `values()`（扁平化 summary 字段 / `first_under_min_step`），未知指标报
+          `未知指标 '...'（可用扁平化 summary 字段、first_under_min_step）`；运算符 ∈
+          `FILTER_OPS = ("==", "!=", "<", "<=", ">", ">=")`；
+        - `criteria`（`轴名 → 取值` 等值映射）与关键字参数先走 `subset()` 收窄子网格（轴条件先于指标条件校验，
+          报错沿用 `subset` 文案）；只给轴条件不给 `where`（或 `where` 为空序列）时等价于 `subset()`（返回该新
+          对象）；两者都没给报 `filter_grid 至少需要一个指标条件（where）或轴条件（criteria / 关键字参数）`；
+        - 返回**新的** `MemcgGlobalWhatIfResult`：`axis_names` 原样保留；`axis_values` 按保留点收窄为该轴实际出现
+          过的取值（仍按原 `axis_values` 顺序）；`points` 保持原网格顺序并复用不可变点对象；原结果不被修改；
+        - 过滤后没有任何点 → `ValueError`：`按指标条件 lmkd_kills >= 2 过滤后没有任何点（当前子网格共 2 个点）`；
+          条件格式 / 运算符 / `bool` / `None` / 不可比较类型报错见 `memcg_global_filter`；
+        - 子网格上 `find / values / marginal / pivot / blocked_reason_pivot / kills_by_pid / export / subset /
+          slice_grid / filter_grid` 照常可用。实现委托 `memcg_global_filter`（见 knowledge/04 4.26）。
+        """
+        if criteria is not None or kwargs:
+            base = self.subset(criteria, **kwargs)
+        else:
+            base = self
+        conditions = normalize_where(where)
+        if not conditions:
+            if base is self:
+                raise ValueError(
+                    "filter_grid 至少需要一个指标条件（where）或轴条件（criteria / 关键字参数）"
+                )
+            return base
+        kept = filter_by_metrics(base.points, conditions, metric_getter=metric_value)
+        if not kept:
+            raise ValueError(
+                f"按指标条件 {describe_where(conditions)} 过滤后没有任何点（当前子网格共 {len(base.points)} 个点）"
+            )
+        narrowed = narrow_axis_values(self.axis_names, self.axis_values, kept)
         return MemcgGlobalWhatIfResult(
             axis_names=self.axis_names, axis_values=narrowed, points=kept
         )

@@ -149,6 +149,13 @@ from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Seque
 from .memcg import MemcgCharge, MemcgConfig, MemcgGroupConfig, MemcgMember
 from .memcg_global import GlobalLinkConfig, GlobalLinkKill
 from .memcg_global_export import export_result_view
+from .memcg_global_filter import (
+    MetricWhere,
+    describe_where,
+    metric_matches,
+    narrow_axis_values,
+    normalize_where,
+)
 from .memcg_global_whatif import (
     MemcgGlobalWhatIfPoint,
     MemcgGlobalWhatIfResult,
@@ -590,6 +597,75 @@ class MemcgGlobalCostBenefitReport:
             if group_axis in grid_sub.axis_values:
                 updates["group_compressibility"] = grid_sub.axis_values[group_axis]
         return replace(self, grid=grid_sub, rows=rows_sub, **updates)
+
+    # ---------- 7.41：跨报告行的派生指标过滤（slice_grid 的指标侧补充） ----------
+    def filter_grid(
+        self,
+        where: Any = None,
+        *,
+        criteria: Optional[Mapping[str, Any]] = None,
+        **kwargs: Any,
+    ) -> "MemcgGlobalCostBenefitReport":
+        """按行级派生指标（可叠加行字段切片条件）过滤出子报告（7.41，闭合 7.40 报告遗留「切片 / 透视不支持派生指标过滤」）。
+
+        - `where`：指标条件，写法同 `MemcgGlobalWhatIfResult.filter_grid`（`MetricWhere` / 三元组 / 映射 /
+          序列，多条 AND）；可用指标名 = `_row_summary` 的 21 个键（`free_floor_kb / under_min_steps /
+          under_min_peak_kb / protected_steps_total / reclaimed_file_kb / swapped_kb / total_reclaimed_kb /
+          compress_ms / swap_cost_some / zram_peak_kb / donor_steps_total / sys_psi_some_avg10 /
+          sys_psi_full_avg10 / sys_psi_peak_some_avg10 / sys_psi_peak_full_avg10 / zram_compress_ms /
+          zram_compress_cost_some / lmkd_kills / lmkd_blocked_steps / lmkd_blocked_kill_timeout /
+          lmkd_blocked_no_victim`），未知指标报 `未知的 MemcgGlobalCostBenefitRow 指标 '...'`；注意
+          `first_under_min_step` 不在行摘要里（用 `under_min_steps` 替代）；
+        - `criteria`（行字段 → 切片条件）与关键字参数先走 `slice_grid()` 收窄子报告（写法同 `slice_grid`：标量
+          等值 / 多取值 / `range` / `AxisWindow`，报错沿用 `slice_grid` 文案）；只给行条件不给 `where`（或 `where`
+          为空序列）时等价于 `slice_grid()`（返回该新对象）；两者都没给报
+          `filter_grid 至少需要一个指标条件（where）或轴条件（criteria / 关键字参数）`；
+        - 返回**新的** `MemcgGlobalCostBenefitReport`：`rows` 保序复用满足条件的行对象、`grid` = 对应子网格
+          （点与保留行 1:1 复用）、各轴元组属性按保留行收窄（未扫轴仍空元组）、`compressibility_group` 不变；
+          原报告不被修改；
+        - 过滤后没有任何行 → `ValueError`：`按指标条件 lmkd_kills >= 9 过滤后没有任何行（当前子报告共 3 行）`；
+          条件格式 / 运算符 / `bool` / `None` / 不可比较类型报错见 `memcg_global_filter`。
+        """
+        if criteria is not None or kwargs:
+            base = self.slice_grid(criteria, **kwargs)
+        else:
+            base = self
+        conditions = normalize_where(where)
+        if not conditions:
+            if base is self:
+                raise ValueError(
+                    "filter_grid 至少需要一个指标条件（where）或轴条件（criteria / 关键字参数）"
+                )
+            return base
+        kept_rows: List[MemcgGlobalCostBenefitRow] = []
+        kept_points: List[MemcgGlobalWhatIfPoint] = []
+        for row, point in zip(base.rows, base.grid.points):
+            view = _row_view(row)
+            matched = True
+            for cond in conditions:
+                if not metric_matches(_view_metric(view, cond.metric), cond):
+                    matched = False
+                    break
+            if matched:
+                kept_rows.append(row)
+                kept_points.append(point)
+        if not kept_rows:
+            raise ValueError(
+                f"按指标条件 {describe_where(conditions)} 过滤后没有任何行（当前子报告共 {len(base.rows)} 行）"
+            )
+        narrowed = narrow_axis_values(
+            base.grid.axis_names, base.grid.axis_values, kept_points
+        )
+        grid_sub = replace(base.grid, axis_values=narrowed, points=tuple(kept_points))
+        updates: Dict[str, Any] = {}
+        for field_name, axis in REPORT_FIELD_AXES.items():
+            if axis in grid_sub.axis_values:
+                updates[field_name] = grid_sub.axis_values[axis]
+        if self.compressibility_group is not None:
+            group_axis = group_compressibility_axis(self.compressibility_group)
+            if group_axis in grid_sub.axis_values:
+                updates["group_compressibility"] = grid_sub.axis_values[group_axis]
+        return replace(self, grid=grid_sub, rows=tuple(kept_rows), **updates)
 
     def kill_attribution(self) -> List[Dict[str, Any]]:
         """逐条 LMKD 击杀的按点归属明细（7.34，跨点视图补上「哪个点杀的」）。
