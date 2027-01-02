@@ -469,7 +469,7 @@ def _expr_points():
 
 
 def _bad_expr_points():
-    """7.54 报错用 2 点表：`ok` 全部合法、`nil` 的 kills 为 None（另有 flag / text / nan / zero 列）。"""
+    """7.54 报错用 2 点表：`ok` 全部合法、`nil` 的 `kills` 为 None（另有 `nil` 列两点都是 None，以及 flag / text / nan / zero 列）。"""
     rows = [
         (
             "ok",
@@ -480,6 +480,7 @@ def _bad_expr_points():
                 "text": "x",
                 "nan": float("nan"),
                 "zero": 0,
+                "nil": None,
             },
         ),
         (
@@ -491,6 +492,7 @@ def _bad_expr_points():
                 "text": "y",
                 "nan": 1.0,
                 "zero": 0,
+                "nil": None,
             },
         ),
     ]
