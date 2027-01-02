@@ -86,6 +86,26 @@
   把 `MetricCompare` 当叶子（在 `all / any` 里不加圆括号）；
 - 六个 `filter_grid` 一行不改即获得算术子表达式与跨指标比较（都经 `normalize_filter` / `check_filter_expr` +
   `filter_by_metrics`），六个模块同样导出 `MetricBinary / MetricCompare`（常量 `FILTER_ARITH_OPS` 在 `memcg_global_filter`）。
+
+7.48 给算术操作数加标量函数子表达式（闭合 7.47 报告 §6 遗留 1 后半的「无 min / max / abs / round 等标量函数」）：
+- `FILTER_FUNC_ARITY = {"abs": 1, "round": 1, "floor": 1, "ceil": 1, "sqrt": 1, "min": 2, "max": 2, "clamp": 3}`
+  与 `FILTER_FUNC_NAMES = tuple(FILTER_FUNC_ARITY)`（顺序即报错可选列表）；
+- frozen 节点 `MetricCall(name, *args)`（`args` 存成元组，字段 `(name, args)`；也是算术操作数，可嵌进
+  `MetricBinary` / `MetricCall` / `MetricCompare`，可任意嵌套）：构造期校验函数名（未知报
+  `未知算术函数 'log'（可选: 'abs', 'round', 'floor', 'ceil', 'sqrt', 'min', 'max', 'clamp'）`）、参数个数
+  （报 `算术函数 'min' 需要 2 个参数，得到 1 个`）、每个参数走 `_check_arith_operand`（7.47 报错文案不变，
+  `MetricBinary 节点` 一条不列出 `MetricCall`）；`MetricCall` **不能直接当过滤条件**（`normalize_filter` 报
+  `算术节点 abs(kills) 不能直接作为过滤条件，请用 MetricCompare 比较`）；
+- `_arith_value` 新增 `MetricCall` 分支 `_call_value(call, point, metric_getter)`：实参先左后右求成 `float`
+  （左侧报错优先），`abs(x)` → `abs(x)`；`round(x)` → `float(round(x))`（Python 内置 round 的银行家舍入：`round(2.5)
+  == 2.0`、`round(3.5) == 4.0`）；`floor(x)` → `float(math.floor(x))`；`ceil(x)` → `float(math.ceil(x))`；
+  `sqrt(x)` → `math.sqrt(x)`（负数报 `算术函数 'sqrt' 的参数不能为负，得到 -4.0`）；`min(a, b)` / `max(a, b)`；
+  `clamp(x, lo, hi)` → `min(max(x, lo), hi)`（`lo > hi` 报 `算术函数 'clamp' 的下界 5.0 不能大于上界 2.0`）；
+- `_describe_arith` 追加 `MetricCall`：`名(参1, 参2, ...)`（实参按 `_describe_arith` 各自描述，嵌套算术子式仍带
+  自己的括号，如 `abs((kills - 1))`、`clamp((kills + steps), 0, 10)`、`max(min(a, b), abs(c))`）；
+- 写法与旧契约：`MetricCompare` 两侧仍是算术操作数，六个 `filter_grid` 一行不改即支持；`FILTER_OPS` /
+  `FILTER_ARITH_OPS` / 语法糖 / `MetricWhere` / `normalize_where` 旧契约与 7.47 报错文案不变；六个模块同样导出
+  `MetricCall`（常量 `FILTER_FUNC_ARITY / FILTER_FUNC_NAMES` 在 `memcg_global_filter`）。
 """
 from __future__ import annotations
 
@@ -105,6 +125,21 @@ FILTER_LOGIC_KEYS = ("all", "any", "not")
 
 FILTER_ARITH_OPS = ("+", "-", "*", "/")
 """7.47：过滤表达式算术子表达式的运算符（加 / 减 / 乘 / 除），用于 `MetricBinary` 与 `MetricCompare` 的数值操作数树。"""
+
+FILTER_FUNC_ARITY = {
+    "abs": 1,
+    "round": 1,
+    "floor": 1,
+    "ceil": 1,
+    "sqrt": 1,
+    "min": 2,
+    "max": 2,
+    "clamp": 3,
+}
+"""7.48：过滤表达式算术子表达式的标量函数（函数名 → 参数个数），用于 `MetricCall`。"""
+
+FILTER_FUNC_NAMES = tuple(FILTER_FUNC_ARITY)
+"""7.48：标量函数名（按 `FILTER_FUNC_ARITY` 定义顺序，报错可选列表用）。"""
 
 FILTER_MAX_DEPTH = 32
 """7.43：原始写法（映射 / 序列）的逻辑嵌套层数上限，超过报 `指标条件嵌套超过最大深度 32`。"""
@@ -613,8 +648,9 @@ def sugar_matches(actual: Any, node: Any) -> bool:
 
 
 def _check_arith_operand(value: Any) -> None:
-    """校验算术操作数（7.47）：非空指标名 / 有限数值（`bool` 不算）/ `MetricBinary` 节点，其它一律报错。"""
-    if isinstance(value, MetricBinary):
+    """校验算术操作数（7.47；7.48 起 `MetricCall` 也算）：非空指标名 / 有限数值（`bool` 不算）/ `MetricBinary` /
+    `MetricCall` 节点，其它一律报错（文案沿用 7.47，不列出 `MetricCall`）。"""
+    if isinstance(value, (MetricBinary, MetricCall)):
         return
     if isinstance(value, str):
         if not value:
@@ -635,8 +671,9 @@ def _check_arith_operand(value: Any) -> None:
 class MetricBinary:
     """算术子表达式节点（7.47）：`left <op> right`，`op` ∈ `FILTER_ARITH_OPS`（`+` / `-` / `*` / `/`）。
 
-    - `left` / `right`：算术操作数 —— 非空字符串（指标名）、有限数值（`int` / `float`，`bool` 不算）或另一个
-      `MetricBinary` 节点；`left` / `right` 只是描述用字段名，构造顺序是 `MetricBinary(op, left, right)`；
+    - `left` / `right`：算术操作数 —— 非空字符串（指标名）、有限数值（`int` / `float`，`bool` 不算）、另一个
+      `MetricBinary` 或 `MetricCall`（7.48）节点；`left` / `right` 只是描述用字段名，构造顺序是
+      `MetricBinary(op, left, right)`；
     - 构造期报错：未知运算符 `未知算术运算符 '%'（可选: '+', '-', '*', '/'）`；空指标名
       `算术表达式里的指标名必须是非空字符串，得到 ''`；`bool` `算术表达式操作数不能是 bool，得到 True`；
       `NaN` / `inf` `算术表达式操作数必须是有限数值，得到 nan`；其它类型
@@ -659,11 +696,47 @@ class MetricBinary:
         _check_arith_operand(self.right)
 
 
+@dataclass(frozen=True, init=False)
+class MetricCall:
+    """标量函数子表达式节点（7.48）：`name(arg1, arg2, ...)`，`name` ∈ `FILTER_FUNC_NAMES`。
+
+    - 构造写法是 `MetricCall(name, *args)`：字段为 `name`（函数名）与 `args`（实参元组），可用 `==` / `hash` 比较；
+    - 每个实参都是算术操作数 —— 非空字符串（指标名）、有限数值（`bool` 不算）、`MetricBinary` 或另一个
+      `MetricCall`（可任意嵌套）；校验与报错文案沿用 7.47（`_check_arith_operand`，文案不列出 `MetricCall`）；
+    - 构造期报错：未知函数名 `未知算术函数 'log'（可选: 'abs', 'round', 'floor', 'ceil', 'sqrt', 'min', 'max',
+      'clamp'）`；参数个数不对 `算术函数 'min' 需要 2 个参数，得到 1 个`；
+    - 语义（求值见 `_call_value`，实参先左后右求成 `float`，左侧报错优先）：`abs(x)`；`round(x)` = `float(round(x))`
+      （Python 内置 round 的银行家舍入：`round(2.5) == 2.0`、`round(3.5) == 4.0`）；`floor(x)` = `float(math.floor(x))`；
+      `ceil(x)` = `float(math.ceil(x))`；`sqrt(x)` = `math.sqrt(x)`（负数报 `算术函数 'sqrt' 的参数不能为负，得到 -4.0`）；
+      `min(a, b)` / `max(a, b)`；`clamp(x, lo, hi)` = `min(max(x, lo), hi)`（`lo > hi` 报
+      `算术函数 'clamp' 的下界 5.0 不能大于上界 2.0`）；
+    - `MetricCall` 只是数值操作数，**不能直接当过滤条件**（`normalize_filter` 报
+      `算术节点 abs(kills) 不能直接作为过滤条件，请用 MetricCompare 比较`），请放进 `MetricCompare` 的一侧。
+    """
+
+    name: str
+    args: Tuple[Any, ...]
+
+    def __init__(self, name: str, *args: Any) -> None:
+        if not isinstance(name, str) or name not in FILTER_FUNC_ARITY:
+            raise ValueError(
+                "未知算术函数 "
+                f"{name!r}（可选: {', '.join(repr(n) for n in FILTER_FUNC_NAMES)}）"
+            )
+        arity = FILTER_FUNC_ARITY[name]
+        if len(args) != arity:
+            raise ValueError(f"算术函数 {name!r} 需要 {arity} 个参数，得到 {len(args)} 个")
+        for arg in args:
+            _check_arith_operand(arg)
+        object.__setattr__(self, "name", name)
+        object.__setattr__(self, "args", tuple(args))
+
+
 @dataclass(frozen=True)
 class MetricCompare:
     """跨指标 / 算术表达式比较节点（7.47）：`left <op> right`，`op` ∈ `FILTER_OPS`（6 个比较运算符）。
 
-    - `left` / `right`：算术操作数（非空指标名 / 有限数值 / `MetricBinary`），校验口径与报错文案同 `MetricBinary`；
+    - `left` / `right`：算术操作数（非空指标名 / 有限数值 / `MetricBinary` / `MetricCall`），校验口径与报错文案同 `MetricBinary`；
       字符串一律视作指标名（字符串常量比较仍用 `MetricWhere`）；未知运算符报
       `未知比较运算符 '~'（可选: '==', '!=', '<', '<=', '>', '>='）`；
     - 求值见 `_compare_matches`：两侧各按 `_arith_value` 取成 `float` 后按 `op` 比较；指标取值为 `None` / `bool` /
@@ -686,14 +759,17 @@ class MetricCompare:
 
 
 def _arith_value(operand: Any, point: Any, metric_getter: Callable[[Any, str], Any]) -> float:
-    """求算术操作数在 `point` 上的数值（7.47）。
+    """求算术操作数在 `point` 上的数值（7.47；7.48 起支持 `MetricCall`）。
 
+    - `MetricCall`：交给 `_call_value`（实参先左后右求值，左侧报错优先，再按函数名计算）；
     - `MetricBinary`：先求左再求右（左操作数的报错优先），`/` 且右侧数值 == 0 报 `算术表达式除数不能为 0`；
     - `str`（指标名）：经 `metric_getter` 取实际值；`None` → `指标 '...' 在该点为 None，不能用于算术表达式`；
       `bool` → `指标 '...' 的取值 True 是 bool，不能用算术表达式`；非数值 →
       `指标 '...' 的取值 'x' 不是数值，不能用算术表达式`；`NaN` → `指标 '...' 在该点为 NaN，不能用于算术表达式`；
     - 数值常量（构造期已校验有限）→ `float(operand)`。
     """
+    if isinstance(operand, MetricCall):
+        return _call_value(operand, point, metric_getter)
     if isinstance(operand, MetricBinary):
         left = _arith_value(operand.left, point, metric_getter)
         right = _arith_value(operand.right, point, metric_getter)
@@ -720,6 +796,41 @@ def _arith_value(operand: Any, point: Any, metric_getter: Callable[[Any, str], A
     return float(operand)
 
 
+def _call_value(
+    call: MetricCall, point: Any, metric_getter: Callable[[Any, str], Any]
+) -> float:
+    """求标量函数子表达式 `MetricCall` 在 `point` 上的数值（7.48）。
+
+    实参先左后右递归 `_arith_value` 求成 `float`（左侧报错优先），再按 `call.name` 计算：`abs` / `round`（Python
+    内置 round 的银行家舍入，`float(round(x))`）/ `floor` / `ceil` / `sqrt`（负数报
+    `算术函数 'sqrt' 的参数不能为负，得到 ...`）/ `min` / `max` / `clamp`（`lo > hi` 报
+    `算术函数 'clamp' 的下界 ... 不能大于上界 ...`）。
+    """
+    values = [_arith_value(arg, point, metric_getter) for arg in call.args]
+    name = call.name
+    if name == "abs":
+        return abs(values[0])
+    if name == "round":
+        return float(round(values[0]))
+    if name == "floor":
+        return float(math.floor(values[0]))
+    if name == "ceil":
+        return float(math.ceil(values[0]))
+    if name == "sqrt":
+        value = values[0]
+        if value < 0:
+            raise ValueError(f"算术函数 'sqrt' 的参数不能为负，得到 {value!r}")
+        return math.sqrt(value)
+    if name == "min":
+        return min(values[0], values[1])
+    if name == "max":
+        return max(values[0], values[1])
+    value, low, high = values
+    if low > high:
+        raise ValueError(f"算术函数 'clamp' 的下界 {low!r} 不能大于上界 {high!r}")
+    return min(max(value, low), high)
+
+
 def _compare_matches(
     node: MetricCompare, point: Any, metric_getter: Callable[[Any, str], Any]
 ) -> bool:
@@ -740,7 +851,10 @@ def _compare_matches(
 
 
 def _describe_arith(node: Any) -> str:
-    """算术操作数文案（7.47）：指标名原样、数值用 `repr`、`MetricBinary` → `(左 op 右)`（嵌套二元子式自己带括号）。"""
+    """算术操作数文案（7.47；7.48 起含 `MetricCall`）：指标名原样、数值用 `repr`、`MetricBinary` → `(左 op 右)`
+    （嵌套二元子式自己带括号）、`MetricCall` → `名(参1, 参2, ...)`（实参按 `_describe_arith` 各自描述）。"""
+    if isinstance(node, MetricCall):
+        return f"{node.name}({', '.join(_describe_arith(arg) for arg in node.args)})"
     if isinstance(node, MetricBinary):
         return f"({_describe_arith(node.left)} {node.op} {_describe_arith(node.right)})"
     if isinstance(node, str):
@@ -823,7 +937,7 @@ def _normalize_filter(where: Any, depth: int) -> Optional[Any]:
         return where
     if isinstance(where, MetricCompare):
         return where
-    if isinstance(where, MetricBinary):
+    if isinstance(where, (MetricBinary, MetricCall)):
         raise ValueError(
             f"算术节点 {_describe_arith(where)} 不能直接作为过滤条件，请用 MetricCompare 比较"
         )
@@ -873,6 +987,9 @@ def normalize_filter(where: Any) -> Optional[Any]:
     7.47 起还接受 `MetricCompare` 节点（原样返回，幂等），可放进 `all` / `any` / `not` 与序列任意嵌套；直接传
     `MetricBinary`（或把它放进 `all` / `any` / 序列）报
     `算术节点 (kills + 1) 不能直接作为过滤条件，请用 MetricCompare 比较`。
+
+    7.48 起 `MetricCall` 同样不能直接当条件（或放进 `all` / `any` / 序列），报
+    `算术节点 abs(kills) 不能直接作为过滤条件，请用 MetricCompare 比较`。
     """
     return _normalize_filter(where, 0)
 
@@ -882,7 +999,8 @@ def check_filter_expr(where: Any) -> Any:
 
     `normalize_filter(where)` 归一后为 `None`（`None` / `[]` / `()` / `set()` / 空迭代器）→
     `ValueError("filter_grid 至少需要一个指标条件（where）")`；否则返回归一后的表达式节点
-    （`MetricWhere` / `MetricNot` / `MetricAll` / `MetricAny`，7.45 起含五个语法糖节点，7.47 起含 `MetricCompare`）。
+    （`MetricWhere` / `MetricNot` / `MetricAll` / `MetricAny`，7.45 起含五个语法糖节点，7.47 起含 `MetricCompare`）；
+    直接传 `MetricBinary` / `MetricCall` 报 `算术节点 ... 不能直接作为过滤条件，请用 MetricCompare 比较`。
     """
     expr = normalize_filter(where)
     if expr is None:
@@ -932,6 +1050,8 @@ def describe_filter(node: Any) -> str:
       `m endswith 'x'` / `m regex '^x'`，与 `MetricWhere` 一样按叶子处理（在 `all` / `any` 里不加圆括号）；
     - 7.47 `MetricCompare`：`_describe_arith(左) op _describe_arith(右)`（指标名原样、数值 `repr`、`MetricBinary`
       写成 `(左 op 右)`，如 `(kills + backpressure_steps) > 9`），与 `MetricWhere` 一样按叶子处理；
+    - 7.48 `MetricCall`：`_describe_arith` 写成 `名(参1, 参2, ...)`（实参里的算术子式保留自己的括号，如
+      `abs((kills - 1))`、`clamp((kills + steps), 0, 10)`、`max(min(a, b), abs(c))`）；
     - 平铺条件（叶子或叶子组成的 `MetricAll`）的输出与 `describe_where` 逐字符一致。
     """
     expr = normalize_filter(node)

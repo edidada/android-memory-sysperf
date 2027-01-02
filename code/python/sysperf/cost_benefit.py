@@ -78,6 +78,7 @@ from .memcg_global_filter import (
     MetricAny,
     MetricBetween,
     MetricBinary,
+    MetricCall,
     MetricCompare,
     MetricContains,
     MetricEndswith,
