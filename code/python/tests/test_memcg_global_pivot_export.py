@@ -843,8 +843,8 @@ def test_pivot_export_pure_functions():
         {"reason": 'r,with"quote', "k": "a,b", "count": 1}
     ]
 
-    # 元组轴取值：JSON → list，CSV → "|" 连接
-    tuple_axis = {"r": {("x", "y"): 2}}
+    # 元组轴取值：列键元组长度 1、元素本身是元组 → JSON → list，CSV → "|" 连接
+    tuple_axis = {"r": {(("x", "y"),): 2}}
     assert pivot_records(["k"], tuple_axis) == [{"reason": "r", "k": ["x", "y"], "count": 2}]
     assert export_pivot_csv(["k"], tuple_axis) == "reason,k,count\nr,x|y,2\n"
 
