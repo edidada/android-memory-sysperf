@@ -119,6 +119,7 @@ def test_zram_axis_constants_and_canonical_names():
         group_compressibility_axis("bg"),
     ):
         assert canonical_global_axis_name(name) == name
+    # 7.28 起 6 条；7.31 起末尾再加 3 条 LMKD 轴（见 knowledge/04 4.16）
     assert OPTIONAL_AXES == (
         "compress_ms_per_mb",
         "swap_cost_some_per_mb",
@@ -126,6 +127,9 @@ def test_zram_axis_constants_and_canonical_names():
         "zram_compress_incompressible_ms_per_mb",
         "zram_compress_some_per_compress_ms",
         "group_compressibility",
+        "lmkd_min_adj",
+        "lmkd_kill_timeout_ms",
+        "lmkd_kill_heaviest",
     )
     # 默认帕累托指标 7.28 不变（仍 6 键）
     assert PARETO_METRICS == (

@@ -1,7 +1,9 @@
 """整机联动层的代价-收益预设扫描：`link.low_kb` × `link.protect_low`（可选追加整机换出代价轴 `link.compress_ms_per_mb` /
-`link.swap_cost_some_per_mb` 与 7.28 追加的非线性 zram 轴 `link.zram_compress.<字段>` / `group.<组名>.compressibility`）。
+`link.swap_cost_some_per_mb`、7.28 追加的非线性 zram 轴 `link.zram_compress.<字段>` / `group.<组名>.compressibility`
+与 7.31 追加的 LMKD 兜底轴 `link.lmkd.min_adj` / `link.lmkd.kill_timeout_ms` / `link.lmkd.kill_heaviest`）。
 
-对应知识点：`knowledge/04-cgroup-v1-v2.md` 第 4.10 节（4.4 / 4.7 的组内代价-收益账本 + 4.9 的整机联动层）与 4.13 节。
+对应知识点：`knowledge/04-cgroup-v1-v2.md` 第 4.10 节（4.4 / 4.7 的组内代价-收益账本 + 4.9 的整机联动层）、
+4.13 节与 4.16 节（7.31 LMKD 兜底轴）。
 
 4.9 的 `memcg_global_whatif` 能回答「整机 low 水位 / 保护开关 / 某组 low 换一个取值会怎样」，但把整机回收量
 直接当收益看会漏掉**代价**：整机换出的每一 kB 匿名页都要 zram 压缩（CPU 耗时 `compress_ms`）并把整机 some
@@ -16,6 +18,12 @@
   `link.zram_compress.incompressible_ms_per_mb` / `link.zram_compress.some_per_compress_ms`（要求基准 `link.zram_compress`
   非 None）与 `group.<compressibility_group>.compressibility`（要求同时给 `compressibility_group`）；轴顺序固定追加在
   两条线性代价轴之后；
+- 7.31 可选追加 3 条 LMKD 兜底轴（与 `memcg_global_whatif` 的 4.15 同一套轴写法）：`lmkd_min_adj` →
+  `link.lmkd.min_adj`、`lmkd_kill_timeout_ms` → `link.lmkd.kill_timeout_ms`、`lmkd_kill_heaviest` →
+  `link.lmkd.kill_heaviest`（都是 `None` = 不扫；三条都要求基准 `link.lmkd` 非 None，否则网格首个点报
+  `参数组合 {...} 非法: link.lmkd.* 轴需要 base link 已配置 lmkd（LinkLmkdConfig）`）；换出的 `LinkLmkdConfig`
+  走 `validate_link_lmkd_config`（`min_adj ∈ [0, 1000]` / `kill_timeout_ms >= 0` / `kill_heaviest` bool）；
+  轴顺序固定追加在 `group.<compressibility_group>.compressibility` 之后；
 - 每个网格点展开成一行 `MemcgGlobalCostBenefitRow`：
   - 收益侧：`free_floor_kb`（全程宿主空闲最低点，**越高越好**）/ `under_min_steps`（整机回收后仍低于整机 min 的
     步数）/ `under_min_peak_kb`（最深的缺口 kB）/ `protected_steps_total`（受保护组的「组·步」数 = 保护买到了多少）；
@@ -30,16 +38,24 @@
     `zram_compress_ms_per_mb` / `zram_compress_incompressible_ms_per_mb` / `zram_compress_some_per_compress_ms`
     （未配 `link.zram_compress` 时为 `None`，配了没扫则取 base 值）/ `group_compressibility`（未指定
     `compressibility_group` 时为 `None`，指定了没扫则取该组 base 值）；
+  - LMKD 兜底账本（7.31，取自扁平化 summary）：`lmkd_kills`（累计击杀成员数，代价）/ `lmkd_blocked_steps`
+    （被冷却挡住或没候选的步数，代价）/ `lmkd_blocked_kill_timeout` 与 `lmkd_blocked_no_victim`（按原因分列，
+    两者之和 = `lmkd_blocked_steps`）；未配 `link.lmkd` 时四键全 0。四键进 `_row_summary`，可直接用于
+    `pareto(metrics=...)` / `score(weights=...)`（7.31 不改默认 `PARETO_METRICS` 6 键，见下）；
+  - 轴快照（7.31 追加）：`lmkd_min_adj` / `lmkd_kill_timeout_ms` / `lmkd_kill_heaviest`（未配 `link.lmkd` 时为
+    `None`，配了没扫则取 base `link.lmkd` 的值）；
 - `MemcgGlobalCostBenefitReport` 提供 `find(low_kb, protect_low, *, compress_ms_per_mb=None, swap_cost_some_per_mb=None,
   zram_compress_ms_per_mb=None, zram_compress_incompressible_ms_per_mb=None, zram_compress_some_per_compress_ms=None,
-  group_compressibility=None)`、
+  group_compressibility=None, lmkd_min_adj=None, lmkd_kill_timeout_ms=None, lmkd_kill_heaviest=None)`、
   `pareto(metrics=PARETO_METRICS, maximize=())`、`score(weights, maximize=())` 与 `grid`（底层
   `MemcgGlobalWhatIfResult`，可继续做 `marginal / pivot / pivot_n`）；`pareto / score` 委托公共查询层
   `whatif_query.py`（与 `lmkd_whatif` / `memcg_whatif` / `memcg_cost_benefit` 同一份实现，报错文案一致）。
 
 注意 `PARETO_METRICS` 默认是 `under_min_peak_kb / compress_ms / swap_cost_some / zram_peak_kb / zram_compress_ms /
 zram_compress_cost_some`（全部越小越好；7.27 把非线性两本账补进默认前沿——未配置 `link.zram_compress` 时它们恒 0.0、
-不改变任何已有前沿结果）；`free_floor_kb` 与 `protected_steps_total` 是「越大越好」的收益指标，做 `pareto / score`
+不改变任何已有前沿结果）；7.31 的 `lmkd_kills / lmkd_blocked_steps` 不并进默认前沿（默认仍 6 键，与 4.12 / 4.13 口径
+一致；要按「少杀进程 / 少被挡」筛前沿时显式传 `metrics=("under_min_peak_kb", "lmkd_kills", "lmkd_blocked_steps", ...)`）；
+`free_floor_kb` 与 `protected_steps_total` 是「越大越好」的收益指标，做 `pareto / score`
 时要放进 `maximize=`。所有数值都是教学模型的确定性回放结果，不是真机标定。
 """
 from __future__ import annotations
@@ -72,6 +88,10 @@ ZRAM_COMPRESS_MS_AXIS = "link.zram_compress.compress_ms_per_mb"
 ZRAM_COMPRESS_INCOMPRESSIBLE_AXIS = "link.zram_compress.incompressible_ms_per_mb"
 ZRAM_COMPRESS_SOME_AXIS = "link.zram_compress.some_per_compress_ms"
 GROUP_COMPRESSIBILITY_AXIS_TEMPLATE = "group.{group}.compressibility"
+# 7.31：LMKD 兜底扫描轴（与 memcg_global_whatif 4.15 同一套轴写法，要求基准 link.lmkd 非 None）
+LMKD_MIN_ADJ_AXIS = "link.lmkd.min_adj"
+LMKD_KILL_TIMEOUT_AXIS = "link.lmkd.kill_timeout_ms"
+LMKD_KILL_HEAVIEST_AXIS = "link.lmkd.kill_heaviest"
 
 
 def group_compressibility_axis(group: str) -> str:
@@ -90,7 +110,7 @@ PARETO_METRICS: Tuple[str, ...] = (
     "zram_compress_cost_some",
 )
 
-# report.find 里按固定顺序补全的「可选轴」（7.28 加 4 条非线性轴快照）
+# report.find 里按固定顺序补全的「可选轴」（7.28 加 4 条非线性轴快照，7.31 追加 3 条 LMKD 轴快照）
 OPTIONAL_AXES: Tuple[str, ...] = (
     "compress_ms_per_mb",
     "swap_cost_some_per_mb",
@@ -98,6 +118,9 @@ OPTIONAL_AXES: Tuple[str, ...] = (
     "zram_compress_incompressible_ms_per_mb",
     "zram_compress_some_per_compress_ms",
     "group_compressibility",
+    "lmkd_min_adj",
+    "lmkd_kill_timeout_ms",
+    "lmkd_kill_heaviest",
 )
 
 
@@ -129,6 +152,13 @@ class MemcgGlobalCostBenefitRow:
     zram_compress_incompressible_ms_per_mb: Optional[float] = None  # 轴快照（7.28）：不可压缩页压缩耗时系数（同上）
     zram_compress_some_per_compress_ms: Optional[float] = None  # 轴快照（7.28）：压缩耗时 → some 反馈系数（同上）
     group_compressibility: Optional[float] = None  # 轴快照（7.28）：compressibility_group 的可压缩性（未指定组 → None）
+    lmkd_kills: int = 0  # 代价（7.31）：整机 LMKD 兜底累计击杀成员数（未配 link.lmkd 时恒 0）
+    lmkd_blocked_steps: int = 0  # 代价（7.31）：LMKD 兜底被冷却挡住或没候选的步数
+    lmkd_blocked_kill_timeout: int = 0  # 代价（7.31）：被 kill_timeout_ms 冷却挡住的步数
+    lmkd_blocked_no_victim: int = 0  # 代价（7.31）：没有 oom_score_adj >= min_adj 候选的步数
+    lmkd_min_adj: Optional[int] = None  # 轴快照（7.31）：LMKD 击杀门槛 adj（未配 link.lmkd → None）
+    lmkd_kill_timeout_ms: Optional[int] = None  # 轴快照（7.31）：LMKD 击杀冷却 ms（同上）
+    lmkd_kill_heaviest: Optional[bool] = None  # 轴快照（7.31）：同 adj 是否先杀重进程（同上）
 
     @property
     def total_reclaimed_kb(self) -> int:
@@ -156,6 +186,10 @@ def _row_summary(row: MemcgGlobalCostBenefitRow) -> Dict[str, Any]:
         "sys_psi_peak_full_avg10": row.sys_psi_peak_full_avg10,
         "zram_compress_ms": row.zram_compress_ms,
         "zram_compress_cost_some": row.zram_compress_cost_some,
+        "lmkd_kills": row.lmkd_kills,
+        "lmkd_blocked_steps": row.lmkd_blocked_steps,
+        "lmkd_blocked_kill_timeout": row.lmkd_blocked_kill_timeout,
+        "lmkd_blocked_no_victim": row.lmkd_blocked_no_victim,
     }
 
 
@@ -184,6 +218,9 @@ def _row_view(row: MemcgGlobalCostBenefitRow) -> _RowView:
         "zram_compress_incompressible_ms_per_mb": row.zram_compress_incompressible_ms_per_mb,
         "zram_compress_some_per_compress_ms": row.zram_compress_some_per_compress_ms,
         "group_compressibility": row.group_compressibility,
+        "lmkd_min_adj": row.lmkd_min_adj,
+        "lmkd_kill_timeout_ms": row.lmkd_kill_timeout_ms,
+        "lmkd_kill_heaviest": row.lmkd_kill_heaviest,
     }
     return _RowView(params=params, summary=_row_summary(row), row=row)
 
@@ -203,6 +240,9 @@ class MemcgGlobalCostBenefitReport:
     zram_compress_some_per_compress_ms: Tuple[float, ...] = ()
     compressibility_group: Optional[str] = None
     group_compressibility: Tuple[float, ...] = ()
+    lmkd_min_adj: Tuple[int, ...] = ()
+    lmkd_kill_timeout_ms: Tuple[int, ...] = ()
+    lmkd_kill_heaviest: Tuple[bool, ...] = ()
 
     def __len__(self) -> int:
         return len(self.rows)
@@ -223,6 +263,9 @@ class MemcgGlobalCostBenefitReport:
         zram_compress_incompressible_ms_per_mb: Optional[float] = None,
         zram_compress_some_per_compress_ms: Optional[float] = None,
         group_compressibility: Optional[float] = None,
+        lmkd_min_adj: Optional[int] = None,
+        lmkd_kill_timeout_ms: Optional[int] = None,
+        lmkd_kill_heaviest: Optional[bool] = None,
     ) -> MemcgGlobalCostBenefitRow:
         """按轴取值查唯一的行；未给的可选轴不参与匹配。
 
@@ -246,6 +289,12 @@ class MemcgGlobalCostBenefitReport:
             )
         if group_compressibility is not None:
             wanted["group_compressibility"] = group_compressibility
+        if lmkd_min_adj is not None:
+            wanted["lmkd_min_adj"] = lmkd_min_adj
+        if lmkd_kill_timeout_ms is not None:
+            wanted["lmkd_kill_timeout_ms"] = lmkd_kill_timeout_ms
+        if lmkd_kill_heaviest is not None:
+            wanted["lmkd_kill_heaviest"] = lmkd_kill_heaviest
         matched = [
             row
             for row in self.rows
@@ -312,6 +361,7 @@ def _row_from_point(
     params = point.params
     summary = point.summary
     zc = base_link.zram_compress
+    lmkd = base_link.lmkd
     return MemcgGlobalCostBenefitRow(
         low_kb=params[LOW_KB_AXIS],
         protect_low=params[PROTECT_LOW_AXIS],
@@ -357,6 +407,19 @@ def _row_from_point(
                 base_group_compressibility,
             )
         ),
+        lmkd_kills=summary["lmkd_kills"],
+        lmkd_blocked_steps=summary["lmkd_blocked_steps"],
+        lmkd_blocked_kill_timeout=summary["lmkd_blocked_reason_counts.kill_timeout"],
+        lmkd_blocked_no_victim=summary["lmkd_blocked_reason_counts.no_victim"],
+        lmkd_min_adj=params.get(
+            LMKD_MIN_ADJ_AXIS, lmkd.min_adj if lmkd is not None else None
+        ),
+        lmkd_kill_timeout_ms=params.get(
+            LMKD_KILL_TIMEOUT_AXIS, lmkd.kill_timeout_ms if lmkd is not None else None
+        ),
+        lmkd_kill_heaviest=params.get(
+            LMKD_KILL_HEAVIEST_AXIS, lmkd.kill_heaviest if lmkd is not None else None
+        ),
     )
 
 
@@ -374,6 +437,9 @@ def run_memcg_global_cost_benefit_scan(
     zram_compress_some_per_compress_ms: Optional[Sequence[float]] = None,
     compressibility_group: Optional[str] = None,
     group_compressibility: Optional[Sequence[float]] = None,
+    lmkd_min_adj: Optional[Sequence[int]] = None,
+    lmkd_kill_timeout_ms: Optional[Sequence[int]] = None,
+    lmkd_kill_heaviest: Optional[Sequence[bool]] = None,
     config: Optional[MemcgConfig] = None,
     link: Optional[GlobalLinkConfig] = None,
     free_kb: int = 0,
@@ -394,9 +460,15 @@ def run_memcg_global_cost_benefit_scan(
       （`group_compressibility` 给了但 `compressibility_group` 为 None → `group_compressibility 轴需要同时指定
       compressibility_group`；`compressibility_group` 给了但 `group_compressibility` 为 None → `compressibility_group
       需要同时提供 group_compressibility`；组名不在 `base_groups` → `未知的组: '<名>'（可用的组: …）`）；
+    - 7.31 的 3 条 LMKD 兜底轴（`None` = 不扫，空序列 → `<名> 不能为空`）：`lmkd_min_adj` → `link.lmkd.min_adj`、
+      `lmkd_kill_timeout_ms` → `link.lmkd.kill_timeout_ms`、`lmkd_kill_heaviest` → `link.lmkd.kill_heaviest`
+      （三条都要求基准 `link.lmkd` 非 None，否则网格首个点报 `参数组合 {...} 非法: link.lmkd.* 轴需要 base link
+      已配置 lmkd（LinkLmkdConfig）`；非法取值被 `validate_link_lmkd_config` 拦截：`min_adj 必须在 [0, 1000]
+      之间` / `kill_timeout_ms 不能为负` / `kill_heaviest 必须是 bool`）；
     - 轴顺序固定：`low_kb → protect_low → [compress_ms_per_mb] → [swap_cost_some_per_mb] →
       [link.zram_compress.compress_ms_per_mb] → [link.zram_compress.incompressible_ms_per_mb] →
-      [link.zram_compress.some_per_compress_ms] → [group.<组>.compressibility]`；其余校验（非法组合
+      [link.zram_compress.some_per_compress_ms] → [group.<组>.compressibility] → [link.lmkd.min_adj] →
+      [link.lmkd.kill_timeout_ms] → [link.lmkd.kill_heaviest]`；其余校验（非法组合
       `参数组合 {...} 非法: ...`（如 `low_kb < min_kb`、系数为负、`protect_low=1`、非法 `order` / `compressibility`）、
       超 `max_points`）由 `run_memcg_global_grid` 给出；
     - `config` / `link` / `free_kb` / `max_points`：透传 `run_memcg_global_grid`（`link=None` → 默认
@@ -446,6 +518,23 @@ def run_memcg_global_cost_benefit_scan(
     elif compressibility_group is not None:
         raise ValueError("compressibility_group 需要同时提供 group_compressibility")
 
+    # 7.31：3 条 LMKD 兜底轴（None = 不扫；空序列报 `<名> 不能为空`；基准 link.lmkd=None 的守卫由网格首个点给出）
+    lmkd_adj_values: Optional[Tuple[int, ...]] = None
+    if lmkd_min_adj is not None:
+        lmkd_adj_values = tuple(lmkd_min_adj)
+        if not lmkd_adj_values:
+            raise ValueError("lmkd_min_adj 不能为空")
+    lmkd_timeout_values: Optional[Tuple[int, ...]] = None
+    if lmkd_kill_timeout_ms is not None:
+        lmkd_timeout_values = tuple(lmkd_kill_timeout_ms)
+        if not lmkd_timeout_values:
+            raise ValueError("lmkd_kill_timeout_ms 不能为空")
+    lmkd_heaviest_values: Optional[Tuple[bool, ...]] = None
+    if lmkd_kill_heaviest is not None:
+        lmkd_heaviest_values = tuple(lmkd_kill_heaviest)
+        if not lmkd_heaviest_values:
+            raise ValueError("lmkd_kill_heaviest 不能为空")
+
     base_names = [g.name for g in base_groups]
     base_group_c: Optional[float] = None
     if compressibility_group is not None:
@@ -473,6 +562,12 @@ def run_memcg_global_cost_benefit_scan(
         axes[ZRAM_COMPRESS_SOME_AXIS] = zc_some_values
     if comp_values is not None:
         axes[group_compressibility_axis(compressibility_group)] = comp_values
+    if lmkd_adj_values is not None:
+        axes[LMKD_MIN_ADJ_AXIS] = lmkd_adj_values
+    if lmkd_timeout_values is not None:
+        axes[LMKD_KILL_TIMEOUT_AXIS] = lmkd_timeout_values
+    if lmkd_heaviest_values is not None:
+        axes[LMKD_KILL_HEAVIEST_AXIS] = lmkd_heaviest_values
 
     grid = run_memcg_global_grid(
         base_groups,
@@ -510,4 +605,11 @@ def run_memcg_global_cost_benefit_scan(
         ),
         compressibility_group=compressibility_group,
         group_compressibility=comp_values if comp_values is not None else (),
+        lmkd_min_adj=lmkd_adj_values if lmkd_adj_values is not None else (),
+        lmkd_kill_timeout_ms=(
+            lmkd_timeout_values if lmkd_timeout_values is not None else ()
+        ),
+        lmkd_kill_heaviest=(
+            lmkd_heaviest_values if lmkd_heaviest_values is not None else ()
+        ),
     )

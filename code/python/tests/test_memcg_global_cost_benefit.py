@@ -121,6 +121,7 @@ def test_constants_and_axis_names():
     assert (LOW_KB_AXIS, PROTECT_LOW_AXIS) == ("link.low_kb", "link.protect_low")
     assert COMPRESS_MS_AXIS == "link.compress_ms_per_mb"
     assert SWAP_COST_SOME_AXIS == "link.swap_cost_some_per_mb"
+    # 7.28 起 6 条；7.31 起末尾再加 3 条 LMKD 轴（见 knowledge/04 4.16），PARETO_METRICS 仍 6 键
     assert OPTIONAL_AXES == (
         "compress_ms_per_mb",
         "swap_cost_some_per_mb",
@@ -128,6 +129,9 @@ def test_constants_and_axis_names():
         "zram_compress_incompressible_ms_per_mb",
         "zram_compress_some_per_compress_ms",
         "group_compressibility",
+        "lmkd_min_adj",
+        "lmkd_kill_timeout_ms",
+        "lmkd_kill_heaviest",
     )
     assert PARETO_METRICS == (
         "under_min_peak_kb",
