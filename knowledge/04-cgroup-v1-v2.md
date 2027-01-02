@@ -2650,7 +2650,7 @@ min 从 300 降到 200 后步 2 的 action 从 direct 变 kswapd（同一份场�
     `compute_aggregates` 顺序 / 去重 / 无聚合不遍历 `points` / 空候选集 `count → 0.0` 与 `median` 报 `共 0 个点`；`nil` / `flag` /
     `text` / `nan` / `bogus` / 无上下文报错；合成 3 点表 `a(kills 4, steps 2, free 10)` / `b(0, 5, 3)` / `c(2.5, 2, 5)` 上 7 条过滤
     （`kills > median(kills)` → a、`kills >= p90(kills)` → a、`free >= median(free)` → a / c、`abs(kills - median(kills)) >= 2.5` → b、
-    `steps > median(steps)` → b、`kills <= avg - std` → b、`count(text) == 3` → 全留）与 `MetricAll` 组合；
+    `steps > median(steps)` → b、`kills <= avg - std` → b、`count(text) == 3` → 全留）与 `MetricAll` 组合（`kills > median(kills)` 且 `free >= median(free)` → 仅 a，c 的 kills 2.5 不满足 `> 2.5`）；
   - HK 走查 D 2×2 `lmkd_whatif`：`reclaimed_file_kb > median` → P2 / P3、`>= p90` → P2 / P3、`<= avg - std` → P0 / P1、
     `kills > median(kills)` → 仅 P0（`first_kill_step [2]`）、`backpressure_steps >= p90` → P2 / P3、`avg + std` 与 `std == 1` 全留、
     四种写法等价、空结果 `p90(kills) > 9`、`first_kill_step` 的 `None` 报错、未知指标 / `[]` / 原网格不变；
