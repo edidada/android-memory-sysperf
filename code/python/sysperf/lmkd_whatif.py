@@ -26,7 +26,9 @@
   7.42 另有 `filter_grid(where)`：按 `values()` 口径的派生指标过滤子网格（复用只读过滤层 `memcg_global_filter`，
   返回新 `WhatIfResult`，`axis_values` 收窄、点复用；见 knowledge/04 4.27 节）；7.43 起 `where` 支持
   `{"all": [...]}` / `{"any": [...]}` / `{"not": ...}` 与 `MetricAll` / `MetricAny` / `MetricNot` 的布尔组合
-  嵌套（见 knowledge/04 4.28 节）。
+  嵌套（见 knowledge/04 4.28 节）；7.44 起另有 `top_grid(metric, n, *, maximize=False)`：按单个数值指标稳定
+  排序取前 N 名的子网格（`points` 按排名顺序复用、`axis_values` 收窄；委托 `whatif_query.top_points`，
+  见 knowledge/04 4.29 节）。
 
 约束（都会抛 `ValueError`，信息里带出错的轴或组合）：
 - `axes` 不能为空；每个轴的取值不能为空；轴名归一后不能重复；总点数不能超过 `max_points`（默认 256）；
@@ -79,6 +81,7 @@ from .whatif_query import (
     pivot_n as pivot_n_query,
     rows as rows_query,
     score as score_query,
+    top_points,
     values as values_query,
 )
 
@@ -424,6 +427,34 @@ class WhatIfResult:
             raise ValueError(
                 f"按指标条件 {describe_filter(expr)} 过滤后没有任何点（当前网格共 {len(self.points)} 个点）"
             )
+        narrowed = narrow_axis_values(self.axis_names, self.axis_values, kept)
+        return WhatIfResult(
+            axis_names=self.axis_names, axis_values=narrowed, points=kept
+        )
+
+    def top_grid(self, metric: str, n: int, *, maximize: bool = False) -> "WhatIfResult":
+        """按单个数值指标排序取前 N 名的子网格（7.44，闭合 7.43 报告 §6 遗留「`filter_grid` 无排序 Top-N」）。
+
+        - `metric`：指标名，口径同 `values()` / `best(metric)`（`metric_value`：`MemorySimulator.summary()` 字段如
+          `kills` / `lmkd_kills` / `reclaimed_file_kb` / `backpressure_steps` / `free_kb`，或派生指标 `first_kill_step` /
+          `kill_steps`）；未知指标报 `未知指标 '...'（可用 summary 字段、first_kill_step、kill_steps）`；
+        - `n`：取前几名，必须是 `>= 1` 的整数（`bool` 不算），否则 `n 必须是 >= 1 的整数，得到 ...`；`n` 大于点数时
+          返回全部点的全排序（不报错）；
+        - `maximize`：默认 `False` 越小越好（与 `best(minimize=True)` / `pareto` / `score` 同一默认方向），
+          `True` 越大越好；非 bool 报 `maximize 必须是 bool，得到 ...`；`metric` 非空字符串校验同口径
+          （`metric 必须是非空字符串，得到 ...`）；
+        - 取值口径：某点为 `None`（如无 kill 时的 `first_kill_step`）报
+          `指标 '...' 在该点为 None（如无 kill 时 first_kill_step），无法比较`（与 `best` 逐字一致）；非数值报
+          `指标 '...' 不是数值: ...`；`NaN` 报 `指标 '...' 在该点为 NaN，无法排序`；
+        - 稳定排序：取值并列时保持原网格顺序；返回**新的** `WhatIfResult`：`points` 按**排名顺序**（最优在前）复用
+          原不可变点对象、`axis_names` 原样保留、`axis_values` 按保留点收窄（仍按原顺序、不删轴）；原结果不被修改；
+        - 常与 `filter_grid` 连用（先布尔过滤再排序取头部）；子网格上 `find / values / best / marginal / pivot /
+          pivot_n / pareto / score / rows / filter_grid / top_grid` 照常可用。实现委托 `whatif_query.top_points`。
+        """
+        ranked = top_points(
+            self.points, metric, n, maximize=maximize, metric_value=metric_value
+        )
+        kept = tuple(point for point, _value in ranked)
         narrowed = narrow_axis_values(self.axis_names, self.axis_values, kept)
         return WhatIfResult(
             axis_names=self.axis_names, axis_values=narrowed, points=kept

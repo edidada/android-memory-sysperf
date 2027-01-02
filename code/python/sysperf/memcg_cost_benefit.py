@@ -31,7 +31,10 @@
   同口径）AND 过滤出子报告——`rows` 与 `grid.points` 按 1:1 逐 id 复用，`grid.axis_values` 与 `REPORT_FIELD_AXES`
   对应的轴元组属性（含带组名的 `high_kb`）收窄，空 `where` / 空结果 / 未知指标各有 `ValueError`
   （见 knowledge/04 4.27 节）；7.43 起 `where` 支持 `{"all": [...]}` / `{"any": [...]}` / `{"not": ...}` 与
-  `MetricAll` / `MetricAny` / `MetricNot` 的布尔组合嵌套（见 knowledge/04 4.28 节）。
+  `MetricAll` / `MetricAny` / `MetricNot` 的布尔组合嵌套（见 knowledge/04 4.28 节）；7.44 起另有
+  `top_grid(metric, n, *, maximize=False)`：按行摘要 20 键之一稳定排序取前 N 名的子报告（`rows` / `grid.points`
+  按排名顺序 1:1 复用、`REPORT_FIELD_AXES` 轴元组属性与带组名 `high_kb` 收窄；委托 `whatif_query.top_points`，
+  见 knowledge/04 4.29 节）。
 
 所有数值都是教学模型的确定性回放结果，不是真机标定。
 """
@@ -57,6 +60,7 @@ from .memcg_whatif import MemcgWhatIfPoint, MemcgWhatIfResult, run_memcg_grid
 from .whatif_query import (
     pareto as pareto_query,
     score as score_query,
+    top_points,
 )
 
 DEFAULT_HIGH_KB: Tuple[int, ...] = (0, 1_000, 1_600)
@@ -328,6 +332,49 @@ class MemcgCostBenefitReport:
             )
         kept_rows = tuple(row for row, _point in kept)
         kept_points = tuple(point for _row, point in kept)
+        narrowed = narrow_axis_values(
+            self.grid.axis_names, self.grid.axis_values, kept_points
+        )
+        grid_sub = replace(self.grid, axis_values=narrowed, points=kept_points)
+        updates: Dict[str, Any] = {}
+        for field_name, axis in REPORT_FIELD_AXES.items():
+            if axis in narrowed:
+                updates[field_name] = narrowed[axis]
+        high_axis = HIGH_KB_AXIS_TEMPLATE.format(group=self.group)
+        if high_axis in narrowed:
+            updates["high_kb"] = narrowed[high_axis]
+        return replace(self, grid=grid_sub, rows=kept_rows, **updates)
+
+    def top_grid(self, metric: str, n: int, *, maximize: bool = False) -> "MemcgCostBenefitReport":
+        """按行级数值指标排序取前 N 名的子报告（7.44，闭合 7.43 报告 §6 遗留「`filter_grid` 无排序 Top-N」）。
+
+        - `metric`：指标名 = `_row_summary(row)` 的 20 个键（与 `pareto / score / filter_grid` 的 `_view_metric`
+          同一口径：`group_peak_usage_kb` / `free_floor_kb` / `throttled_steps` / `compress_ms` / `swapped_kb` /
+          `total_reclaimed_kb` / `oom_kills` / `total_swap_ms` 等）；未知指标（含网格规范轴名）报
+          `未知的 MemcgCostBenefitRow 指标 '...'`；
+        - `n`：取前几名，必须是 `>= 1` 的整数（`bool` 不算），否则 `n 必须是 >= 1 的整数，得到 ...`；`n` 大于行数时
+          返回全部行的全排序（不报错）；
+        - `maximize`：默认 `False` 越小越好（与 `best(minimize=True)` / `pareto` / `score` 同一默认方向），
+          `True` 越大越好（如按 `free_floor_kb` / `total_reclaimed_kb` 取收益最大的前 N 行）；非 bool 报
+          `maximize 必须是 bool，得到 ...`；
+        - 取值口径：某行为 `None` 报 `指标 '...' 在该点为 None（如无 kill 时 first_kill_step），无法比较`（与
+          `whatif_query` 逐字一致）；`NaN` 报 `指标 '...' 在该点为 NaN，无法排序`；未知指标 / 非数值按 `_view_metric`；
+        - 稳定排序：取值并列时保持原报告顺序；返回**新的** `MemcgCostBenefitReport`：`rows` 按**排名顺序**（最优在前）
+          复用原不可变行对象、`grid` = 子网格（`points` 与保留行 1:1 逐 id 复用、`axis_names` 保留、`axis_values`
+          收窄）、`REPORT_FIELD_AXES` 的轴元组属性与带组名的 `high_kb` 按保留行收窄（未扫描的轴仍为 `()`），`group`
+          等其余属性不变；原报告不被修改；
+        - 常与 `filter_grid` 连用（先布尔过滤再排序取头部）；子报告上 `find / pareto / score / grid.* /
+          filter_grid / top_grid` 照常可用。实现委托 `whatif_query.top_points`。
+        """
+        ranked = top_points(
+            list(zip(self.rows, self.grid.points)),
+            metric,
+            n,
+            maximize=maximize,
+            metric_value=lambda pair, name: _view_metric(_row_view(pair[0]), name),
+        )
+        kept_rows = tuple(row for (row, _point), _value in ranked)
+        kept_points = tuple(point for (_row, point), _value in ranked)
         narrowed = narrow_axis_values(
             self.grid.axis_names, self.grid.axis_values, kept_points
         )

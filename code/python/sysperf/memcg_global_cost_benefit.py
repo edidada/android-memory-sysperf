@@ -133,6 +133,14 @@
   `"[]\n"`、`indent` 默认 2）或 CSV（表头 `reason,<轴 1>,...,<轴 n>,count` + 每条记录一行，空表只剩表头）；表头与列名用
   规范网格轴名，`axes` 校验 / 报错与 `blocked_reason_pivot` 一致，`fmt` / `indent` 校验同 7.36 `export`；
   子报告 `subset() / slice_grid()` 上只含子网格的列与阻断；既有口径全部不变。
+- 7.44 按行级数值指标排序取前 N 名（闭合 7.43 报告 §6 遗留「`filter_grid` 无排序 Top-N」）——报告新增
+  `top_grid(metric, n, *, maximize=False)`：`metric` 取 `_row_summary` 的 21 个键之一（与 `pareto / score /
+  filter_grid` 同一 `_view_metric` 口径；`first_under_min_step` / 明细字段报 `未知的 MemcgGlobalCostBenefitRow
+  指标 '...'`），`n >= 1` 的 int、`maximize` 默认 `False`（越小越好）并与 `pareto / score` 同向；稳定排序（并列
+  保持原行顺序）；返回**新的** `MemcgGlobalCostBenefitReport`：`rows` 与 `grid.points` 按**排名顺序** 1:1 逐 id
+  复用、`grid.axis_values` 与各轴元组属性（`REPORT_FIELD_AXES` + 带组名 `group_compressibility`）按保留行收窄、
+  `compressibility_group` 不变、原报告不被修改；`filter_grid` 之后可继续 `top_grid` 取头部；报错文案与
+  `whatif_query.top_points` / `_view_metric` 一致（见 knowledge/04 4.29 节）。
 
 注意 `PARETO_METRICS` 默认是 `under_min_peak_kb / compress_ms / swap_cost_some / zram_peak_kb / zram_compress_ms /
 zram_compress_cost_some`（全部越小越好；7.27 把非线性两本账补进默认前沿——未配置 `link.zram_compress` 时它们恒 0.0、
@@ -175,6 +183,7 @@ from .memcg_global_slice import spec_matches
 from .whatif_query import (
     pareto as pareto_query,
     score as score_query,
+    top_points,
 )
 
 DEFAULT_LOW_KB: Tuple[int, ...] = (400, 500, 600)
@@ -670,6 +679,55 @@ class MemcgGlobalCostBenefitReport:
             if group_axis in grid_sub.axis_values:
                 updates["group_compressibility"] = grid_sub.axis_values[group_axis]
         return replace(self, grid=grid_sub, rows=tuple(kept_rows), **updates)
+
+    # ---------- 7.44：跨报告行按派生指标排序取前 N 名（filter_grid 的排序侧补充） ----------
+    def top_grid(
+        self, metric: str, n: int, *, maximize: bool = False
+    ) -> "MemcgGlobalCostBenefitReport":
+        """按行级数值指标排序取前 N 名的子报告（7.44，闭合 7.43 报告 §6 遗留「`filter_grid` 无排序 Top-N」）。
+
+        - `metric`：指标名 = `_row_summary` 的 21 个键（与 `pareto / score / filter_grid` 同一 `_view_metric` 口径：
+          `free_floor_kb` / `under_min_steps` / `under_min_peak_kb` / `protected_steps_total` / `reclaimed_file_kb` /
+          `swapped_kb` / `total_reclaimed_kb` / `compress_ms` / `swap_cost_some` / `zram_peak_kb` /
+          `donor_steps_total` / `sys_psi_*` 四项 / `zram_compress_ms` / `zram_compress_cost_some` / `lmkd_kills` /
+          `lmkd_blocked_steps` / `lmkd_blocked_kill_timeout` / `lmkd_blocked_no_victim`）；未知指标（含
+          `first_under_min_step` 与明细字段）报 `未知的 MemcgGlobalCostBenefitRow 指标 '...'`；
+        - `n`：取前几名，必须是 `>= 1` 的整数（`bool` 不算），否则 `n 必须是 >= 1 的整数，得到 ...`；`n` 大于行数时
+          返回全部行的全排序（不报错）；
+        - `maximize`：默认 `False` 越小越好（与 `pareto / score` 同一默认方向），`True` 越大越好（如按
+          `free_floor_kb` / `protected_steps_total` 取收益最大的前 N 行）；非 bool 报 `maximize 必须是 bool，得到 ...`；
+        - 取值口径：某行为 `None` 报 `指标 '...' 在该点为 None（如无 kill 时 first_kill_step），无法比较`（与
+          `whatif_query` 逐字一致）；`NaN` 报 `指标 '...' 在该点为 NaN，无法排序`；
+        - 稳定排序：取值并列时保持原报告顺序；返回**新的** `MemcgGlobalCostBenefitReport`：`rows` 按**排名顺序**
+          （最优在前）复用原不可变行对象、`grid` = 子网格（`points` 与保留行 1:1 逐 id 复用、`axis_names` 保留、
+          `axis_values` 收窄）、各轴元组属性（`REPORT_FIELD_AXES` + 带组名 `group_compressibility`）按保留行收窄
+          （未扫轴仍空元组）、`compressibility_group` 不变；原报告不被修改；
+        - 常与 `filter_grid` / `slice_grid` / `subset` 连用（先过滤再排序取头部）；子报告上 `find / pareto / score /
+          detail_rows / 跨点视图 / blocked_reason_pivot / export_blocked_reason_pivot / subset / slice_grid /
+          filter_grid / top_grid` 照常可用。实现委托 `whatif_query.top_points`（见 knowledge/04 4.29 节）。
+        """
+        ranked = top_points(
+            list(zip(self.rows, self.grid.points)),
+            metric,
+            n,
+            maximize=maximize,
+            metric_value=lambda pair, name: _view_metric(_row_view(pair[0]), name),
+        )
+        kept_rows = tuple(row for (row, _point), _value in ranked)
+        kept_points = tuple(point for (_row, point), _value in ranked)
+        narrowed = narrow_axis_values(
+            self.grid.axis_names, self.grid.axis_values, kept_points
+        )
+        grid_sub = replace(self.grid, axis_values=narrowed, points=kept_points)
+        updates: Dict[str, Any] = {}
+        for field_name, axis in REPORT_FIELD_AXES.items():
+            if axis in grid_sub.axis_values:
+                updates[field_name] = grid_sub.axis_values[axis]
+        if self.compressibility_group is not None:
+            group_axis = group_compressibility_axis(self.compressibility_group)
+            if group_axis in grid_sub.axis_values:
+                updates["group_compressibility"] = grid_sub.axis_values[group_axis]
+        return replace(self, grid=grid_sub, rows=kept_rows, **updates)
 
     def kill_attribution(self) -> List[Dict[str, Any]]:
         """逐条 LMKD 击杀的按点归属明细（7.34，跨点视图补上「哪个点杀的」）。

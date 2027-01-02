@@ -188,6 +188,7 @@ from .whatif_query import (
     pivot_n as pivot_n_query,
     rows as rows_query,
     score as score_query,
+    top_points,
     values as values_query,
 )
 
@@ -1020,6 +1021,40 @@ class MemcgGlobalWhatIfResult:
             raise ValueError(
                 f"按指标条件 {describe_filter(expr)} 过滤后没有任何点（当前子网格共 {len(base.points)} 个点）"
             )
+        narrowed = narrow_axis_values(self.axis_names, self.axis_values, kept)
+        return MemcgGlobalWhatIfResult(
+            axis_names=self.axis_names, axis_values=narrowed, points=kept
+        )
+
+    # ---------- 7.44：跨点网格按派生指标排序取前 N 名（filter_grid 的排序侧补充） ----------
+    def top_grid(
+        self, metric: str, n: int, *, maximize: bool = False
+    ) -> "MemcgGlobalWhatIfResult":
+        """按单个数值指标排序取前 N 名的子网格（7.44，闭合 7.43 报告 §6 遗留「`filter_grid` 无排序 Top-N」）。
+
+        - `metric`：指标名，口径同 `values()` / `best(metric)`（扁平化 summary 字段如 `lmkd_kills` /
+          `under_min_steps` / `free_floor_kb` / `sys_psi_peak_some_avg10` / `global_donor_steps_total`，或派生指标
+          `first_under_min_step`）；未知指标报 `未知指标 '...'（可用扁平化 summary 字段、first_under_min_step）`；
+        - `n`：取前几名，必须是 `>= 1` 的整数（`bool` 不算），否则 `n 必须是 >= 1 的整数，得到 ...`；`n` 大于点数时
+          返回全部点的全排序（不报错）；
+        - `maximize`：默认 `False` 越小越好（与 `best(minimize=True)` / `pareto` / `score` 同一默认方向），
+          `True` 越大越好；非 bool 报 `maximize 必须是 bool，得到 ...`；`metric` 非空字符串校验同口径
+          （`metric 必须是非空字符串，得到 ...`）；
+        - 取值口径：某点为 `None`（如全程无缺口的 `first_under_min_step`）报
+          `指标 '...' 在该点为 None（如无 kill 时 first_kill_step），无法比较`（与 `best` 逐字一致）；非数值报
+          `指标 '...' 不是数值: ...`；`NaN` 报 `指标 '...' 在该点为 NaN，无法排序`；
+        - 稳定排序：取值并列时保持原网格顺序；返回**新的** `MemcgGlobalWhatIfResult`：`points` 按**排名顺序**（最优
+          在前）复用原不可变点对象（跨点视图 / 透视 / 导出跟着按排名顺序只含这 N 个点）、`axis_names` 原样保留、
+          `axis_values` 按保留点收窄（仍按原顺序、不删轴）；原结果不被修改；
+        - 常与 `filter_grid` / `subset` / `slice_grid` 连用（先过滤再排序取头部）；子网格上 `find / values / best /
+          marginal / pivot / pivot_n / pareto / score / rows / 详情 / 跨点视图 / blocked_reason_pivot /
+          export_blocked_reason_pivot / subset / slice_grid / filter_grid / top_grid` 照常可用。实现委托
+          `whatif_query.top_points`（见 knowledge/04 4.29 节）。
+        """
+        ranked = top_points(
+            self.points, metric, n, maximize=maximize, metric_value=metric_value
+        )
+        kept = tuple(point for point, _value in ranked)
         narrowed = narrow_axis_values(self.axis_names, self.axis_values, kept)
         return MemcgGlobalWhatIfResult(
             axis_names=self.axis_names, axis_values=narrowed, points=kept

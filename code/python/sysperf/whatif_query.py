@@ -22,7 +22,12 @@ pareto / score / rows`。本模块把这些查询抽成不依赖具体 Point 类
 - `pareto`：多指标帕累托前沿（默认越小越好，`maximize` 里的指标越大越好；`a` 支配 `b` ⇔ 全部指标不差于 `b`
   且至少一项严格更优；指标向量完全相同的点只留网格里最先出现的）；
 - `score`：多指标 min–max 归一化加权评分（默认越小越好、`maximize` 越大越好、`max == min` → 0.0，
-  `score = round(Σ weight × norm, 6)`，按 score 升序稳定排序，返回 `[(point, score), ...]`）。
+  `score = round(Σ weight × norm, 6)`，按 score 升序稳定排序，返回 `[(point, score), ...]`）；
+- `rank_points` / `top_points`（7.44，闭合 7.43 报告遗留「`filter_grid` 无排序 Top-N」）：按单个数值指标稳定排序
+  （默认越小越好、`maximize=True` 越大越好、取值并列保持原顺序，返回 `[(point, float(指标值)), ...]`）与取前 `n` 名
+  （`n` 为 `>= 1` 的整数、`n` 大于点数时返回全部点的全排序）；`metric` 非空字符串 / `maximize` 必须 bool /
+  指标为 `None` 或 `NaN` / 非数值各有明确 `ValueError`，校验口径与 `best_point` / `numeric_metric` 对齐；
+  六个 what-if / 代价-收益结果类的 `top_grid(metric, n, *, maximize=False)` 一行委托本模块。
 
 所有函数只读 `point.params` 与 `metric_value(point, name)`，不要求具体 dataclass 类型：
 `lmkd_whatif.WhatIfResult` 与 `memcg_whatif.MemcgWhatIfResult` 的同名方法都是一行委托到本模块，
@@ -31,6 +36,7 @@ pareto / score / rows`。本模块把这些查询抽成不依赖具体 Point 类
 from __future__ import annotations
 
 import itertools
+import math
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 Canonicalizer = Callable[[str], str]
@@ -123,6 +129,80 @@ def best_point(
     if best is None:
         raise ValueError("points 不能为空")
     return best
+
+
+def _check_rank_args(metric: Any, maximize: Any) -> None:
+    """7.44：`rank_points` / `top_points` 的公共入参校验（`metric` 非空字符串 → `maximize` 必须是 bool）。"""
+    if not isinstance(metric, str) or not metric:
+        raise ValueError(f"metric 必须是非空字符串，得到 {metric!r}")
+    if not isinstance(maximize, bool):
+        raise ValueError(f"maximize 必须是 bool，得到 {maximize!r}")
+
+
+def check_top_n(n: Any) -> int:
+    """校验排序取前 N 的名次 `n`（7.44）：必须是 `>= 1` 的 `int`（`bool` 不算），否则
+    `ValueError("n 必须是 >= 1 的整数，得到 ...")`；合法时原样返回 `n`。"""
+    if isinstance(n, bool) or not isinstance(n, int) or n < 1:
+        raise ValueError(f"n 必须是 >= 1 的整数，得到 {n!r}")
+    return n
+
+
+def rank_points(
+    points: Sequence[Any],
+    metric: str,
+    *,
+    maximize: bool = False,
+    metric_value: MetricGetter,
+) -> List[Tuple[Any, float]]:
+    """按单个数值指标对点 / 行做全排序（7.44），返回 `[(point, 指标值), ...]`（指标值已转 float）。
+
+    - `metric` 必须是非空字符串（否则 `ValueError("metric 必须是非空字符串，得到 ...")`）；`maximize` 必须是 bool
+      （否则 `ValueError("maximize 必须是 bool，得到 ...")`）；
+    - 默认 `maximize=False` 越小越好（与 `best_point(minimize=True)` / `pareto` / `score` 同一默认方向），
+      `maximize=True` 越大越好；
+    - 指标取值与 `values()` 同口径（调用方的 `metric_value`）：某点为 `None` 报
+      `指标 '...' 在该点为 None（如无 kill 时 first_kill_step），无法比较`（与 `best_point` 逐字一致）；非数值
+      （bool / str / list 等）报 `指标 '...' 不是数值: ...`（`numeric_metric`）；`NaN` 报
+      `指标 '...' 在该点为 NaN，无法排序`；
+    - 稳定排序：取值并列时保持 `points` 里的先后顺序；点 / 行对象直接复用，不改入参；`points` 为空报
+      `ValueError("points 不能为空")`（与 `best_point` 同文案）。
+    """
+    _check_rank_args(metric, maximize)
+    items = list(points)
+    if not items:
+        raise ValueError("points 不能为空")
+    scored: List[Tuple[int, Any, float]] = []
+    for index, point in enumerate(items):
+        value = metric_value(point, metric)
+        if value is None:
+            raise ValueError(
+                f"指标 {metric!r} 在该点为 None（如无 kill 时 first_kill_step），无法比较"
+            )
+        num = numeric_metric(value, metric)
+        if math.isnan(num):
+            raise ValueError(f"指标 {metric!r} 在该点为 NaN，无法排序")
+        scored.append((index, point, num))
+    scored.sort(key=lambda item: (-item[2] if maximize else item[2], item[0]))
+    return [(point, num) for _index, point, num in scored]
+
+
+def top_points(
+    points: Sequence[Any],
+    metric: str,
+    n: int,
+    *,
+    maximize: bool = False,
+    metric_value: MetricGetter,
+) -> List[Tuple[Any, float]]:
+    """按单个数值指标取前 `n` 名（7.44），返回 `[(point, 指标值), ...]`（长度 `min(n, 点数)`）。
+
+    校验顺序：`metric` 非空字符串 → `maximize` 必须是 bool → `n` 是 `>= 1` 的 int（`check_top_n`，`bool` 不算）→
+    `points` 不能为空；排序与报错口径同 `rank_points`（并列保持原顺序、`None` / 非数值 / `NaN` / 未知指标原样抛）。
+    `n` 大于点数时返回全部点的全排序（不报错）；点 / 行对象直接复用，不改入参。
+    """
+    _check_rank_args(metric, maximize)
+    check_top_n(n)
+    return rank_points(points, metric, maximize=maximize, metric_value=metric_value)[:n]
 
 
 def marginal(
