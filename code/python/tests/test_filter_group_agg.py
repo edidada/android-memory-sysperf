@@ -572,18 +572,17 @@ def test_group_agg_pure_layer():
         _val_err(lambda: _gba("avg_by", "g", MetricAggregate("avg", "kills")))
         == "聚合函数的输入不能再嵌套聚合函数，得到 avg(kills)"
     )
-    assert (
-        _val_err(lambda: _gba("avg_by", "g", _gbw("wsum_by", "g", "kills", "steps")))
-        == "聚合函数的输入不能再嵌套聚合函数，得到 wsum_by(g, kills, steps)"
+    # 7.64：分组节点（含分组加权）可作聚合输入再聚合（标量聚合仍被拒）
+    assert _gba("avg_by", "g", _gbw("wsum_by", "g", "kills", "steps")).metric == _gbw(
+        "wsum_by", "g", "kills", "steps"
     )
     assert (
         _val_err(lambda: _gba("avg_by", "g", MetricCall("abs", MetricQuantile("kills", 50))))
         == "聚合函数的输入不能再嵌套聚合函数，得到 abs(quantile(kills, 50))"
     )
-    assert (
-        _val_err(lambda: _gba("avg_by", "g", MetricBinary("-", "kills", _gba("sum_by", "g", "kills"))))
-        == "聚合函数的输入不能再嵌套聚合函数，得到 (kills - sum_by(g, kills))"
-    )
+    assert _gba(
+        "avg_by", "g", MetricBinary("-", "kills", _gba("sum_by", "g", "kills"))
+    ).metric == MetricBinary("-", "kills", _gba("sum_by", "g", "kills"))
     assert (
         _val_err(lambda: _gba("count_by", "g", MetricBinary("+", "kills", 1)))
         == "分组聚合函数 'count_by' 只接受指标名，不支持表达式输入，得到 (kills + 1)"
@@ -592,9 +591,10 @@ def test_group_agg_pure_layer():
         _val_err(lambda: _gba("count_by", "g", MetricCall("abs", "kills")))
         == "分组聚合函数 'count_by' 只接受指标名，不支持表达式输入，得到 abs(kills)"
     )
+    # 7.64：分组节点通过输入校验后，count_by 仍只收指标名
     assert (
         _val_err(lambda: _gba("count_by", "g", _gba("sum_by", "g", "kills")))
-        == "聚合函数的输入不能再嵌套聚合函数，得到 sum_by(g, kills)"
+        == "分组聚合函数 'count_by' 只接受指标名，不支持表达式输入，得到 sum_by(g, kills)"
     )
     assert _gba("count_by", "g", "kills").metric == "kills"
     assert _gba("avg_by", "g", F).metric == F
@@ -649,18 +649,14 @@ def test_group_agg_pure_layer():
         == "分组加权聚合的权重不能再嵌套聚合函数，得到 avg_by(h, steps)"
     )
 
-    # 6) 反向：聚合输入里含分组节点同样被拒；可作算术操作数；不能直接当条件
+    # 6) 7.64：分组节点（含表达式里的）可作任意聚合输入再聚合；可作算术操作数；不能直接当条件
+    assert MetricAggregate("avg", G).metric is G
+    assert MetricQuantile(W, 50).metric is W
+    assert MetricAggregate("avg", MetricCall("abs", G)).metric == MetricCall("abs", G)
+    assert MetricGroupQuantile("h", G, 50).metric is G
     assert (
-        _val_err(lambda: MetricAggregate("avg", G))
-        == "聚合函数的输入不能再嵌套聚合函数，得到 avg_by(g, kills)"
-    )
-    assert (
-        _val_err(lambda: MetricQuantile(W, 50))
-        == "聚合函数的输入不能再嵌套聚合函数，得到 wavg_by(g, kills, steps)"
-    )
-    assert (
-        _val_err(lambda: MetricAggregate("avg", MetricCall("abs", G)))
-        == "聚合函数的输入不能再嵌套聚合函数，得到 abs(avg_by(g, kills))"
+        _val_err(lambda: MetricAggregate("avg", MetricAggregate("avg", "kills")))
+        == "聚合函数的输入不能再嵌套聚合函数，得到 avg(kills)"
     )
     assert MetricBinary("+", G, 1).left == G
     assert MetricCall("round", G).args == (G,)

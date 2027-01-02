@@ -446,12 +446,11 @@ def test_group_weighted_quantile_pure_layer():
     assert _val_err(lambda: _wq("g", MetricAggregate("avg", "kills"), "steps", 50)) == (
         "聚合函数的输入不能再嵌套聚合函数，得到 avg(kills)"
     )
-    assert _val_err(lambda: _wq("g", MetricGroupQuantile("g", "kills", 50), "steps", 50)) == (
-        "聚合函数的输入不能再嵌套聚合函数，得到 quantile_by(g, kills, 50)"
+    # 7.64：分组节点可作聚合输入再聚合
+    assert _wq("g", MetricGroupQuantile("g", "kills", 50), "steps", 50).metric == MetricGroupQuantile(
+        "g", "kills", 50
     )
-    assert _val_err(lambda: _wq("g", node, "steps", 50)) == (
-        "聚合函数的输入不能再嵌套聚合函数，得到 wquantile_by(g, kills, steps, 50)"
-    )
+    assert _wq("g", node, "steps", 50).metric is node
     # 权重：7.47 旧文案
     assert _val_err(lambda: _wq("g", "kills", None, 50)) == (
         "算术表达式操作数必须是指标名、数值或 MetricBinary 节点，得到 None"
@@ -503,25 +502,17 @@ def test_group_weighted_quantile_pure_layer():
     )
     assert _val_err(lambda: _wq("g", "kills", "steps", 0)) == "分位 q 必须是 1 ~ 100 的整数，得到 0"
 
-    # 4) 反向嵌套被拒
-    assert _val_err(lambda: MetricAggregate("avg", node)) == (
-        "聚合函数的输入不能再嵌套聚合函数，得到 wquantile_by(g, kills, steps, 50)"
-    )
-    assert _val_err(lambda: MetricQuantile(node, 50)) == (
-        "聚合函数的输入不能再嵌套聚合函数，得到 wquantile_by(g, kills, steps, 50)"
-    )
+    # 4) 7.64：分组节点可作任意聚合输入再聚合；权重仍拒任何聚合（含分组加权分位）
+    assert MetricAggregate("avg", node).metric is node
+    assert MetricQuantile(node, 50).metric is node
     assert _val_err(lambda: MetricWeighted("wavg", "kills", node)) == (
         "加权聚合的权重不能再嵌套聚合函数，得到 wquantile_by(g, kills, steps, 50)"
     )
-    assert _val_err(lambda: MetricGroupAggregate("avg_by", "h", node)) == (
-        "聚合函数的输入不能再嵌套聚合函数，得到 wquantile_by(g, kills, steps, 50)"
-    )
+    assert MetricGroupAggregate("avg_by", "h", node).metric is node
     assert _val_err(lambda: MetricGroupWeighted("wavg_by", "h", "kills", node)) == (
         "分组加权聚合的权重不能再嵌套聚合函数，得到 wquantile_by(g, kills, steps, 50)"
     )
-    assert _val_err(lambda: MetricGroupQuantile("h", node, 50)) == (
-        "聚合函数的输入不能再嵌套聚合函数，得到 wquantile_by(g, kills, steps, 50)"
-    )
+    assert MetricGroupQuantile("h", node, 50).metric is node
 
     # 5) 可作算术操作数；直接当条件被拒
     assert MetricBinary("+", node, 1).left is node

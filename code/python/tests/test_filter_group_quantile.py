@@ -545,35 +545,18 @@ def test_group_quantile_pure_layer():
             == f"分位 q 必须是 1 ~ 100 的整数，得到 {shown}"
         )
 
-    # 4) 嵌套边界：直接传入 / 表达式中出现聚合都被拒
+    # 4) 嵌套边界：7.64 起分组节点（自变量或表达式中）可作任意聚合输入再聚合；权重与标量聚合仍被拒
     inner = _gbq("h", "kills", 50)
+    assert _gbq("g", inner, 50).metric is inner
+    assert MetricAggregate("avg", node).metric is node
+    assert MetricQuantile(node, 50).metric is node
+    assert MetricWeighted("wavg", node, "steps").metric is node
+    assert MetricGroupAggregate("avg_by", "h", node).metric is node
+    assert MetricGroupWeighted("wavg_by", "h", node, "steps").metric is node
+    assert _gbq("h", MetricBinary("+", node, 1), 50).metric == MetricBinary("+", node, 1)
     assert (
-        _val_err(lambda: _gbq("g", inner, 50))
-        == "聚合函数的输入不能再嵌套聚合函数，得到 quantile_by(h, kills, 50)"
-    )
-    assert (
-        _val_err(lambda: MetricAggregate("avg", node))
-        == "聚合函数的输入不能再嵌套聚合函数，得到 quantile_by(g, kills, 90)"
-    )
-    assert (
-        _val_err(lambda: MetricQuantile(node, 50))
-        == "聚合函数的输入不能再嵌套聚合函数，得到 quantile_by(g, kills, 90)"
-    )
-    assert (
-        _val_err(lambda: MetricWeighted("wavg", node, "steps"))
-        == "聚合函数的输入不能再嵌套聚合函数，得到 quantile_by(g, kills, 90)"
-    )
-    assert (
-        _val_err(lambda: MetricGroupAggregate("avg_by", "h", node))
-        == "聚合函数的输入不能再嵌套聚合函数，得到 quantile_by(g, kills, 90)"
-    )
-    assert (
-        _val_err(lambda: MetricGroupWeighted("wavg_by", "h", node, "steps"))
-        == "聚合函数的输入不能再嵌套聚合函数，得到 quantile_by(g, kills, 90)"
-    )
-    assert (
-        _val_err(lambda: _gbq("h", MetricBinary("+", node, 1), 50))
-        == "聚合函数的输入不能再嵌套聚合函数，得到 (quantile_by(g, kills, 90) + 1)"
+        _val_err(lambda: MetricAggregate("avg", MetricAggregate("avg", "kills")))
+        == "聚合函数的输入不能再嵌套聚合函数，得到 avg(kills)"
     )
     assert (
         _val_err(lambda: MetricWeighted("wavg", "kills", node))

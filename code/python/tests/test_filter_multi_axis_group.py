@@ -514,13 +514,11 @@ def test_multi_axis_group_pure_layer():
     assert _val_err(
         lambda: MetricGroupWeighted("wavg_by", ("g", "h"), "kills", MetricAggregate("sum", "steps"))
     ) == "分组加权聚合的权重不能再嵌套聚合函数，得到 sum(steps)"
-    # 嵌套：多轴节点同样不许嵌进别的聚合、也不收别的聚合做输入
-    assert _val_err(lambda: MetricGroupAggregate("avg_by", ("g", "h"), q2)) == (
-        "聚合函数的输入不能再嵌套聚合函数，得到 quantile_by((g, h), kills, 90)"
-    )
-    assert _val_err(lambda: MetricAggregate("avg", n2)) == (
-        "聚合函数的输入不能再嵌套聚合函数，得到 avg_by((g, h), kills)"
-    )
+    # 嵌套：7.64 起多轴节点可作别的聚合输入再聚合（多轴 → 多轴 / 单轴均可）；权重仍拒任何聚合
+    assert MetricGroupAggregate("avg_by", ("g", "h"), q2).metric is q2
+    assert MetricAggregate("avg", n2).metric is n2
+    assert MetricGroupQuantile(("g", "h"), n2, 50).metric is n2
+    assert MetricGroupQuantile("g", n2, 90).metric is n2
     assert _val_err(lambda: MetricGroupWeighted("wavg_by", ("g", "h"), "kills", n2)) == (
         "分组加权聚合的权重不能再嵌套聚合函数，得到 avg_by((g, h), kills)"
     )
