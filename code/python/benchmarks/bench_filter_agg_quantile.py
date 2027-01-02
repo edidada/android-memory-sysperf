@@ -707,7 +707,9 @@ def bench_quantile_reports() -> None:
 
 def bench_quantile_pure() -> None:
     """合成 3 点表 2000 轮 × 6 次 filter_by_metrics + 12 点表 compute_aggregates + describe_filter。"""
-    assert FILTER_AGG_FUNCS == ("min", "max", "sum", "avg", "count", "median", "p90", "std")
+    assert FILTER_AGG_FUNCS == (
+        "min", "max", "sum", "avg", "count", "median", "p90", "std", "p50", "p95", "std_s",
+    )
     points = _synth_points()
     a, b, c = points
     assert [p.summary["kills"] for p in points] == [4, 0, 2.5]

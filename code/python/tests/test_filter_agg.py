@@ -137,7 +137,7 @@ UNSUPPORTED_COMPARE = (
     "三元组 (metric, op, value) 或 {\"metric\", \"op\", \"value\"} 映射）"
 )
 
-AGG_OPTIONS = "'min', 'max', 'sum', 'avg', 'count', 'median', 'p90', 'std'"
+AGG_OPTIONS = "'min', 'max', 'sum', 'avg', 'count', 'median', 'p90', 'std', 'p50', 'p95', 'std_s'"
 OPERAND_TAIL = "算术表达式操作数必须是指标名、数值或 MetricBinary 节点，得到 "
 NO_CONTEXT = "（请通过 filter_by_metrics / compute_aggregates 使用）"
 AVG_KILLS = 6.5 / 3
@@ -473,7 +473,9 @@ def _synth_getter(point, metric):
 def test_agg_filter_pure_layer():
     """走查 GZ：跨点聚合节点 MetricAggregate 的构造、聚合求值、归一、描述与过滤纯层行为。"""
     # 1) 常量与六个模块导出同一对象
-    assert FILTER_AGG_FUNCS == ("min", "max", "sum", "avg", "count", "median", "p90", "std")
+    assert FILTER_AGG_FUNCS == (
+        "min", "max", "sum", "avg", "count", "median", "p90", "std", "p50", "p95", "std_s",
+    )
     assert FILTER_FUNC_NAMES == ("abs", "round", "floor", "ceil", "sqrt", "min", "max", "clamp")
     assert FILTER_FUNC_ARITY["clamp"] == 3
     assert FILTER_ARITH_OPS == ("+", "-", "*", "/", "%", "**")

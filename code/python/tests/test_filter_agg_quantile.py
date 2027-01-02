@@ -119,7 +119,7 @@ TIMEOUT = "link.lmkd.kill_timeout_ms"
 LOW = "link.low_kb"
 PROTECT = "link.protect_low"
 
-AGG_OPTIONS = "'min', 'max', 'sum', 'avg', 'count', 'median', 'p90', 'std'"
+AGG_OPTIONS = "'min', 'max', 'sum', 'avg', 'count', 'median', 'p90', 'std', 'p50', 'p95', 'std_s'"
 NO_CONTEXT = "（请通过 filter_by_metrics / compute_aggregates 使用）"
 MEDIAN_KILLS_3 = 2.5  # 合成 3 点 kills [4, 0, 2.5] 排序后 [0, 2.5, 4] 的中位数
 P90_KILLS_3 = 4.0  # n = 3 → rank = (270 + 99) // 100 = 3 → 最大值
@@ -471,7 +471,7 @@ def test_quantile_agg_pure_layer():
     """走查 HJ：`median` / `p90` / `std` 的构造、聚合求值、归一、描述与过滤纯层行为。"""
     # 1) 常量与六个模块导出同一对象
     assert FILTER_AGG_FUNCS == (
-        "min", "max", "sum", "avg", "count", "median", "p90", "std",
+        "min", "max", "sum", "avg", "count", "median", "p90", "std", "p50", "p95", "std_s",
     )
     assert FILTER_FUNC_NAMES == ("abs", "round", "floor", "ceil", "sqrt", "min", "max", "clamp")
     assert FILTER_ARITH_OPS == ("+", "-", "*", "/", "%", "**")
@@ -519,7 +519,7 @@ def test_quantile_agg_pure_layer():
     assert _val_err(lambda: MetricAggregate("mode", "")) == f"未知聚合函数 'mode'{unknown_tail}"
     assert _val_err(lambda: MetricAggregate("P90", "kills")) == f"未知聚合函数 'P90'{unknown_tail}"
     assert _val_err(lambda: MetricAggregate("Median", "kills")) == f"未知聚合函数 'Median'{unknown_tail}"
-    assert _val_err(lambda: MetricAggregate("p95", "kills")) == f"未知聚合函数 'p95'{unknown_tail}"
+    assert _val_err(lambda: MetricAggregate("p99", "kills")) == f"未知聚合函数 'p99'{unknown_tail}"
     assert _val_err(lambda: MetricAggregate("median ", "kills")) == f"未知聚合函数 'median '{unknown_tail}"
     assert _val_err(lambda: MetricAggregate(None, "kills")) == f"未知聚合函数 None{unknown_tail}"
     assert _val_err(lambda: MetricAggregate(["p90"], "kills")) == f"未知聚合函数 ['p90']{unknown_tail}"

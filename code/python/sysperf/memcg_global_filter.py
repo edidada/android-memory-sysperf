@@ -160,6 +160,21 @@
 - 旧契约：构造期「未知聚合函数 'mode'（可选: 'min', 'max', 'sum', 'avg', 'count', 'median', 'p90', 'std'）」可选列表演进
   （旧测试拿 `'median'` 当未知示例的断言同步改成 `'mode'`）；`count` 仍只数非 `None` 点数；`FilterAggregate` 节点字段 /
   `==` / `hash` / 描述 `名(指标)` / 归一 / 六个 `filter_grid` 一行不改。
+
+7.52 补齐聚合的口径族（闭合 7.51 报告 §6 遗留「聚合仍缺 `p50` / `p95` 与样本标准差（除以 n − 1），通用分位只有 `p90` 一个最近秩特例」）：
+- `FILTER_AGG_FUNCS = ("min", "max", "sum", "avg", "count", "median", "p90", "std", "p50", "p95", "std_s")`（顺序即报错可选列表）；
+- `p50` / `p90` / `p95`（最近秩整数分位，`_AGG_PERCENTILES = {"p50": 50, "p90": 90, "p95": 95}`）统一走新增的公开纯函数
+  `nearest_rank_percentile(numbers, q)`：`rank = (q * n + 99) // 100`（= `ceil(q * n / 100)`，1 起计）取升序后第 `rank - 1` 个，
+  恒返回 `float`；`p50` 即下中位数（偶数个取较小的中间数，`[2, 4, 4, 4, 5, 5, 7, 9] → 4.0`，与 `median` 的 `4.5` 不同）、
+  `p95` 在 `n <= 19` 时等于最大值（`n == 20` 取第 19 小、`n == 21` 取第 20 小）；
+- `std_s`（样本标准差）：`sqrt(Σ(x − mean)² / (n − 1))`（贝塞尔校正；`[2, 4, 4, 4, 5, 5, 7, 9] → sqrt(32 / 7)`），数值个数只有 1 个时报
+  `聚合函数 'std_s' 的指标 'v' 只有 1 个数值，样本标准差至少需要 2 个数值（除以 n - 1）`（空候选集仍走「没有任何数值（共 N 个点）」文案）；
+- `nearest_rank_percentile(numbers, q)`（公开纯函数，通用分位 `quantile(x, q)` 的最近秩版）：`q` 必须为 1 ~ 100 的整数（`bool` 不算，
+  否则报 `分位 q 必须是 1 ~ 100 的整数，得到 ...`）；`numbers` 接受任意可迭代的数值序列（`int` / `float`；`bool` / 非数值 / `NaN` 报
+  `分位序列里的取值 ... 不是数值`，空序列报 `分位序列不能为空`）；不改入参、返回 `float`；
+- 旧契约：构造期「未知聚合函数 'mode'（可选: 'min', 'max', 'sum', 'avg', 'count', 'median', 'p90', 'std', 'p50', 'p95', 'std_s'）」
+  可选列表演进（旧测试拿 `'p95'` 当未知示例的断言同步改成 `'p99'`）；取值口径（跳过 `None`、`bool` / 非数值 / `NaN` 文案、无任何数值文案）、
+  节点字段 / `==` / `hash` / 描述 `名(指标)` / 归一 / `compute_aggregates` 单趟去重 / 六个 `filter_grid` 一行不改。
 """
 from __future__ import annotations
 
@@ -195,8 +210,11 @@ FILTER_FUNC_ARITY = {
 FILTER_FUNC_NAMES = tuple(FILTER_FUNC_ARITY)
 """7.48：标量函数名（按 `FILTER_FUNC_ARITY` 定义顺序，报错可选列表用）。"""
 
-FILTER_AGG_FUNCS = ("min", "max", "sum", "avg", "count", "median", "p90", "std")
-"""7.49：过滤表达式跨点聚合子表达式的聚合函数（顺序即报错可选列表），用于 `MetricAggregate`；7.51 追加 `median`（中位数）/ `p90`（90 分位，最近秩）/ `std`（总体标准差）。"""
+FILTER_AGG_FUNCS = ("min", "max", "sum", "avg", "count", "median", "p90", "std", "p50", "p95", "std_s")
+"""7.49：过滤表达式跨点聚合子表达式的聚合函数（顺序即报错可选列表），用于 `MetricAggregate`；7.51 追加 `median`（中位数）/ `p90`（90 分位，最近秩）/ `std`（总体标准差）；7.52 追加 `p50`（50 分位，下中位数）/ `p95`（95 分位）/ `std_s`（样本标准差，除以 n − 1）。"""
+
+_AGG_PERCENTILES: Dict[str, int] = {"p50": 50, "p90": 90, "p95": 95}
+"""7.52：最近秩整数分位聚合函数名 → 分位 q（1 ~ 100 的整数），统一由 `nearest_rank_percentile` 求值。"""
 
 FILTER_MAX_DEPTH = 32
 """7.43：原始写法（映射 / 序列）的逻辑嵌套层数上限，超过报 `指标条件嵌套超过最大深度 32`。"""
@@ -796,18 +814,20 @@ class MetricCall:
 class MetricAggregate:
     """跨点聚合子表达式节点（7.49）：`name(metric)`，`name` ∈ `FILTER_AGG_FUNCS`。
 
-    - `name`：聚合函数名 `min / max / sum / avg / count / median / p90 / std`（大小写敏感；未知或非 `str` 报
-      `未知聚合函数 'mode'（可选: 'min', 'max', 'sum', 'avg', 'count', 'median', 'p90', 'std'）`）；
+    - `name`：聚合函数名 `min / max / sum / avg / count / median / p90 / std / p50 / p95 / std_s`（大小写敏感；未知或非 `str` 报
+      `未知聚合函数 'mode'（可选: 'min', 'max', 'sum', 'avg', 'count', 'median', 'p90', 'std', 'p50', 'p95', 'std_s'）`）；
     - `metric`：被聚合的指标名（非空字符串；报 `聚合函数的指标名必须是非空字符串，得到 ...`），构造期只校验函数名
       （先）与指标名（后），不校验指标是否存在（由 `metric_getter` 判定）；
     - 语义（求值见 `compute_aggregates` / `_aggregate_value`）：聚合基准是调用时的**候选点集**（`filter_by_metrics`
       收到的全部点；what-if 侧 `criteria` 先经 `subset()` 收窄、整机联动报告侧 `criteria` 先经 `slice_grid()` 收窄后的
       子集）；每个不同的 `MetricAggregate` 节点在逐点过滤前只求值一次（不随过滤迭代收敛）：`min / max / sum / avg /
-      median / p90 / std` 跳过取值为 `None` 的点，`bool` / 非数值 / `NaN` 报与 `_arith_value` 相同的 7.47 文案，一个
+      median / p90 / std / p50 / p95 / std_s` 跳过取值为 `None` 的点，`bool` / 非数值 / `NaN` 报与 `_arith_value` 相同的 7.47 文案，一个
       数值都没有报 `聚合函数 'avg' 的指标 'nil' 在候选点集里没有任何数值（共 3 个点）`；`count` 统计取值不为 `None`
       的点数（不要求数值，`bool` / 字符串照数），空候选集为 `0.0`；7.51 追加的三个口径：`median` 升序排序后奇数取正中 /
       偶数取中间两数平均（`(a + b) / 2.0`），`p90` 最近秩 `rank = (90 * n + 99) // 100`（1 起计，`n <= 10` 即最大值），
-      `std` 为总体标准差 `sqrt(Σ(x − mean)² / n)`（`n == 1` 为 `0.0`）；
+      `std` 为总体标准差 `sqrt(Σ(x − mean)² / n)`（`n == 1` 为 `0.0`）；7.52 追加的三个口径：`p50` / `p95` 同走最近秩
+      `nearest_rank_percentile`（`p50` 偶数个取较小的中间数即下中位数、`p95` 在 `n <= 19` 时即最大值），`std_s` 为样本标准差
+      `sqrt(Σ(x − mean)² / (n − 1))`（只有 1 个数值时报 `聚合函数 'std_s' 的指标 'v' 只有 1 个数值，样本标准差至少需要 2 个数值（除以 n - 1）`）；
     - `MetricAggregate` 只是数值操作数，**不能直接当过滤条件**（`normalize_filter` 报
       `聚合节点 avg(kills) 不能直接作为过滤条件，请用 MetricCompare 比较`），请放进 `MetricCompare` 的一侧。
     """
@@ -1006,6 +1026,32 @@ def _call_value(
     return min(max(value, low), high)
 
 
+def nearest_rank_percentile(numbers: Iterable[Any], q: int) -> float:
+    """最近秩分位（7.52）：对数值序列 `numbers` 求第 `q` 百分位（通用 `quantile(x, q)` 的最近秩版，供 `p50 / p90 / p95` 聚合共用）。
+
+    - `q`：1 ~ 100 的整数（`bool` 不算），否则报 `分位 q 必须是 1 ~ 100 的整数，得到 ...`；
+    - `numbers`：任意可迭代的数值序列（`int` / `float`；`bool` / 非数值 / `NaN` 报 `分位序列里的取值 ... 不是数值`，
+      空序列报 `分位序列不能为空`），不改入参；
+    - 算法：把数值 `float` 化后升序排序，`rank = (q * n + 99) // 100`（整数运算 = `ceil(q * n / 100)`，1 起计，避开
+      `q / 100 * n` 的浮点误差），返回 `ordered[rank - 1]`（`float`）；`q == 50` 在偶数个时取较小的中间数（下中位数，
+      与 `median` 的中间两数平均不同）、`q == 90` 即 `p90`、`q == 95` 在 `n <= 19` 时等于最大值（`n == 20` 取第 19 小）。
+    """
+    if isinstance(q, bool) or not isinstance(q, int) or q < 1 or q > 100:
+        raise ValueError(f"分位 q 必须是 1 ~ 100 的整数，得到 {q!r}")
+    values: List[float] = []
+    for item in numbers:
+        if isinstance(item, bool) or not isinstance(item, (int, float)):
+            raise ValueError(f"分位序列里的取值 {item!r} 不是数值")
+        if isinstance(item, float) and math.isnan(item):
+            raise ValueError(f"分位序列里的取值 {item!r} 不是数值")
+        values.append(float(item))
+    if not values:
+        raise ValueError("分位序列不能为空")
+    ordered = sorted(values)
+    rank = (q * len(ordered) + 99) // 100
+    return ordered[rank - 1]
+
+
 def _aggregate_value(
     node: MetricAggregate,
     points: Sequence[Any],
@@ -1015,14 +1061,18 @@ def _aggregate_value(
 
     - `count`：统计 `metric_getter(point, node.metric)` 不为 `None` 的点数（不要求数值），任何取值报错原样抛出，
       空候选集返回 `0.0`；
-    - `min / max / sum / avg / median / p90 / std`：跳过取值为 `None` 的点；`bool` / 非数值 / `NaN` 报与 `_arith_value`
+    - `min / max / sum / avg / median / p90 / std / p50 / p95 / std_s`：跳过取值为 `None` 的点；`bool` / 非数值 / `NaN` 报与 `_arith_value`
       相同的 7.47 文案（`指标 'flag' 的取值 True 是 bool，不能用算术表达式` / `指标 'text' 的取值 'x' 不是数值，不能用算术表达式` /
       `指标 'nan' 在该点为 NaN，不能用于算术表达式`）；一个数值都没有报
       `聚合函数 'avg' 的指标 'nil' 在候选点集里没有任何数值（共 3 个点）`（用 `node.name`）；`avg` = `sum / 个数`；
     - 7.51 追加：`median` 升序排序（不改 `numbers`）后奇数个取正中 `ordered[n // 2]`、偶数个取
       `(ordered[n // 2 - 1] + ordered[n // 2]) / 2.0`；`p90` 最近秩：`rank = (90 * n + 99) // 100`（整数运算 =
       `ceil(90 * n / 100)`）、取 `ordered[rank - 1]`（`n <= 10` 时 `rank == n` 即最大值）；`std` 总体标准差：
-      `mean = total / n`、`math.sqrt(sum((x - mean) ** 2 for x in numbers) / n)`（按候选点顺序两趟累加，`n == 1` 为 `0.0`）。
+      `mean = total / n`、`math.sqrt(sum((x - mean) ** 2 for x in numbers) / n)`（按候选点顺序两趟累加，`n == 1` 为 `0.0`）；
+    - 7.52 追加：`p50` / `p95` 与 `p90` 同属 `_AGG_PERCENTILES`，统一调用 `nearest_rank_percentile(numbers, q)`
+      （`p50` 偶数个取较小的中间数、`p95` 在 `n <= 19` 时即最大值）；`std_s` 样本标准差：`mean = total / n`、
+      `math.sqrt(sum((x - mean) ** 2 for x in numbers) / (n - 1))`，数值个数只有 1 个时报
+      `聚合函数 'std_s' 的指标 'v' 只有 1 个数值，样本标准差至少需要 2 个数值（除以 n - 1）`。
     """
     if node.name == "count":
         count = 0
@@ -1058,24 +1108,29 @@ def _aggregate_value(
     if node.name == "max":
         return max(numbers)
     total = sum(numbers)
+    n = len(numbers)
     if node.name == "sum":
         return total
     if node.name == "avg":
-        return total / len(numbers)
+        return total / n
     if node.name == "median":
         ordered = sorted(numbers)
-        n = len(ordered)
         mid = n // 2
         if n % 2 == 1:
             return ordered[mid]
         return (ordered[mid - 1] + ordered[mid]) / 2.0
-    if node.name == "p90":
-        ordered = sorted(numbers)
-        n = len(ordered)
-        rank = (90 * n + 99) // 100
-        return ordered[rank - 1]
-    mean = total / len(numbers)
-    return math.sqrt(sum((x - mean) ** 2 for x in numbers) / len(numbers))
+    percentile_q = _AGG_PERCENTILES.get(node.name)
+    if percentile_q is not None:
+        return nearest_rank_percentile(numbers, percentile_q)
+    mean = total / n
+    if node.name == "std_s":
+        if n < 2:
+            raise ValueError(
+                f"聚合函数 {node.name!r} 的指标 {node.metric!r} 只有 {n} 个数值，"
+                "样本标准差至少需要 2 个数值（除以 n - 1）"
+            )
+        return math.sqrt(sum((x - mean) ** 2 for x in numbers) / (n - 1))
+    return math.sqrt(sum((x - mean) ** 2 for x in numbers) / n)
 
 
 def _collect_arith_aggregates(operand: Any, out: List[MetricAggregate]) -> None:
