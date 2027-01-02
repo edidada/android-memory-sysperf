@@ -45,7 +45,7 @@
   `lmkd_blocked_steps >= q90` → 后两点、`> q50` → 后两点、`>= q50` → 点 1 / 2 / 3、`<= q25` → 仅 (800, 0)、
   `lmkd_kills >= quantile(lmkd_kills, 25) + 1` → 前两点、criteria 子集 `kills >= q75`（2.0）→ 仅 (800, 1000)、`>= q25`（1.0）→ 全 2 点、
   空结果 / `first_under_min_step` 的 `None` 报错 / 未知指标 / `[]` / 原网格不变；DI 3 行报告 `lmkd_kills >= q50` → 行 0 / 1、
-  `> q50` 空、`<= q25` → 行 2、`lmkd_blocked_steps >= q75` → 行 2、`>= q50` → 行 1 / 2、`<= q25` → 行 0、链式 `>= q50` → 仅行 1、
+  `> q50` 空、`<= q25` → 行 2、`lmkd_blocked_steps >= q75` → 行 2、`>= q50` → 行 1 / 2、`<= q25` → 行 0、链式 `>= q75` → 仅行 1、
   链式单行 `>= q75` → 行 1 仍在、链式空结果文案、原报告空结果 / 未知指标 / `first_under_min_step` / `[]`、原报告不变。
 """
 import math
@@ -1607,10 +1607,10 @@ def test_quantile_node_filter_on_global_whatif_and_report():
     assert [r.lmkd_blocked_steps for r in blocked_zero.rows] == [0]
     assert [r.lmkd_kills for r in blocked_zero.rows] == [2]
 
-    # 10) 链式：行 1 / 2 子报告（kills [2, 1]）上 lmkd_kills >= q50（2.0）→ 仅行 1；
+    # 10) 链式：行 1 / 2 子报告（kills [2, 1]，排序 [1, 2]）上 lmkd_kills >= q75（rank 2 → 2.0）→ 仅行 1；
     #     该单行子报告（blocked [2]）上 lmkd_blocked_steps >= q75（rank 1 → 2.0）→ 行 1 仍在
     chained = blocked_ge_rows.filter_grid(
-        MetricCompare("lmkd_kills", ">=", MetricQuantile("lmkd_kills", 50))
+        MetricCompare("lmkd_kills", ">=", MetricQuantile("lmkd_kills", 75))
     )
     assert chained is not blocked_ge_rows
     assert len(chained) == 1
