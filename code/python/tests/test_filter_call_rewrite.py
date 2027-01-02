@@ -948,7 +948,7 @@ def test_call_rewrite_on_cost_benefit_reports():
     assert got_row7.compress_ms_per_mb == (5.12,)
     assert [r.compress_ms for r in got_row7.rows] == [4.5]
     for where in (
-        MetricCompare(MetricCall("ceil", MetricCall("total_reclaimed_kb")), ">=", 1_100),
+        MetricCompare(MetricCall("ceil", "total_reclaimed_kb"), ">=", 1_100),
         MetricCompare(MetricCall("min", MetricNeg("total_reclaimed_kb"), MetricNeg("total_reclaimed_kb")), "<=", -1_100),
     ):
         got = mq.filter_grid(where)
@@ -985,7 +985,7 @@ def test_call_rewrite_on_cost_benefit_reports():
         MetricCompare(MetricCall("abs", MetricNeg("compress_ms")), ">=", 3.0)
     ) == "abs(compress_ms) >= 3.0"
     assert describe_filter(
-        MetricCompare(MetricCall("ceil", MetricCall("total_reclaimed_kb")), ">=", 1_100)
+        MetricCompare(MetricCall("ceil", "total_reclaimed_kb"), ">=", 1_100)
     ) == "ceil(total_reclaimed_kb) >= 1100"
     # 空结果文案回显化简后的条件
     assert _val_err(
