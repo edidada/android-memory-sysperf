@@ -445,24 +445,24 @@ def test_rank_top_points_pure_layer():
     for bad_metric in ("", None, 5, ["m"]):
         assert (
             _val_err(lambda bm=bad_metric: rank_points(pts, bm, metric_value=getter))
-            == f"metric 必须是非空字符串，得到 {bm!r}"
+            == f"metric 必须是非空字符串，得到 {bad_metric!r}"
         )
         assert (
             _val_err(lambda bm=bad_metric: top_points(pts, bm, 1, metric_value=getter))
-            == f"metric 必须是非空字符串，得到 {bm!r}"
+            == f"metric 必须是非空字符串，得到 {bad_metric!r}"
         )
     for bad_max in ("yes", 1, 0, None, (True,)):
         assert (
             _val_err(
                 lambda bm=bad_max: rank_points(pts, "m", maximize=bm, metric_value=getter)
             )
-            == f"maximize 必须是 bool，得到 {bm!r}"
+            == f"maximize 必须是 bool，得到 {bad_max!r}"
         )
         assert (
             _val_err(
                 lambda bm=bad_max: top_points(pts, "m", 1, maximize=bm, metric_value=getter)
             )
-            == f"maximize 必须是 bool，得到 {bm!r}"
+            == f"maximize 必须是 bool，得到 {bad_max!r}"
         )
 
     # ---- 校验顺序：metric → maximize → n → points 非空 ----
@@ -800,7 +800,7 @@ def test_top_grid_on_cost_benefit_report_walkthrough_g():
     assert low.grid.axis_values == {SOME: (6.0,), SWAP_COST_CB: (0.0, 2.56)}
     assert [r.peak_some for r in low.rows] == [23.0, 26.0]
     assert [r.compress_ms for r in low.rows] == [6.0, 6.0]
-    assert low.grid.values("peak_some") == [23.0, 26.0]
+    assert low.grid.values("backpressure_steps") == [2, 2]
 
     # 2) peak_some 降序前 2：D (33.0) → C (30.0)，some 轴收窄到 (20.0,)，行按排名顺序 [D, C]
     high = cb.top_grid("peak_some", 2, maximize=True)
@@ -918,7 +918,7 @@ def test_top_grid_on_memcg_cost_benefit_report_walkthrough_q():
         "memcg.zram_limit_kb": (0, 1_000),
         "memcg.compress_ms_per_mb": (0.0, 5.12),
     }
-    assert top3.grid.values("compress_ms") == [4.5, 3.0, 0.0]
+    assert top3.grid.values("free_floor_kb") == [3_350, 3_200, 2_700]
 
     # 2) free_floor_kb 降序前 2：行 6 / 7 并列 3 350（保原序），high / zram 都收窄到 (1 000,)
     best_floor = mq.top_grid("free_floor_kb", 2, maximize=True)
