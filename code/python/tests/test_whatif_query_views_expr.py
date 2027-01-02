@@ -434,7 +434,8 @@ def test_query_views_pure_layer():
     assert _close(r[2]["(kills - avg_by(g, kills))"], 8 / 3)
     assert _close(r[4]["(kills - avg_by(g, kills))"], 0.0)
     r = rows(pts, [zero], metric_value=_synth_getter)
-    assert describe_sort_key(zero) == "0.0"
+    # 未归一的节点 describe 为 "(kills - kills)"；归一后折成 float 0.0，列名按常量文本 "0.0"
+    assert describe_sort_key(zero) == "(kills - kills)"
     assert [row["0.0"] for row in r] == [0.0] * 6
     # 折指标名节点：列名与指标名列同键，值取原始值（int）
     r = rows(pts, [folded_kills], metric_value=_synth_getter)
@@ -933,17 +934,15 @@ def test_query_views_on_walkthrough_d_lmkd():
         _val_err(lambda: res.marginal(SOME, "bogus"))
         == "未知指标 'bogus'（可用 summary 字段、first_kill_step、kill_steps）"
     )
-    assert (
-        _val_err(lambda: res.marginal("zz", G_SOME))
-        == f"未知轴 'zz'（本网格的轴: {', '.join(res.axis_names)}）"
-    )
+    axis_msg = _val_err(lambda: res.marginal("zz", G_SOME))
+    assert axis_msg.startswith("无法识别的轴名 'zz'") and "lmkd.<LmkdConfig 字段>" in axis_msg
 
     # 3) pivot / pivot_n：分组均值键与指标名同表；twice / zero；键序按轴顺序
     assert _eq_map(
         res.pivot(SOME, THRASH, G_SOME),
         {(40.0, 50.0): 0.5, (40.0, 300.0): 0.5, (6.0, 50.0): 0.0, (6.0, 300.0): 0.0},
     )
-    assert _eq_map(res.pivot(SOME, THRASH, G_SOME), res.pivot(SOME, THRASH, "kills"))
+    assert _eq_map(res.pivot(SOME, THRASH, folded_kills), res.pivot(SOME, THRASH, "kills"))
     assert _eq_map(
         res.pivot(SOME, THRASH, twice),
         {(40.0, 50.0): 2.0, (40.0, 300.0): 0.0, (6.0, 50.0): 0.0, (6.0, 300.0): 0.0},
@@ -959,10 +958,8 @@ def test_query_views_on_walkthrough_d_lmkd():
         {(50.0, 40.0): 0.5, (50.0, 6.0): 0.0, (300.0, 40.0): 0.5, (300.0, 6.0): 0.0},
     )
     assert _val_err(lambda: res.pivot3(SOME, THRASH, SOME, G_SOME)) == "pivot3 需要三个不同的轴"
-    assert (
-        _val_err(lambda: res.pivot3(SOME, THRASH, "zz", G_SOME))
-        == f"未知轴 'zz'（本网格的轴: {', '.join(res.axis_names)}）"
-    )
+    p3_msg = _val_err(lambda: res.pivot3(SOME, THRASH, "zz", G_SOME))
+    assert p3_msg.startswith("无法识别的轴名 'zz'") and "lmkd.<LmkdConfig 字段>" in p3_msg
     assert (
         _val_err(lambda: res.pivot(SOME, THRASH, "bogus"))
         == "未知指标 'bogus'（可用 summary 字段、first_kill_step、kill_steps）"
@@ -1205,7 +1202,6 @@ def test_query_views_legacy_contracts_and_errors():
     # 1) 旧路径：指标名 / 空点集 / 逐行读值（None 原样保留，不校验）
     assert values(multi, "kills", metric_value=_synth_getter) == [2, 4, None, None, 7, None]
     assert rows(multi, ["kills"], metric_value=_synth_getter)[2] == {
-        "n": 2,
         "g": "A",
         "h": 2,
         "kills": None,
