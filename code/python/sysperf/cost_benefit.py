@@ -388,7 +388,11 @@ class CostBenefitReport:
         `sort_key_values` 在整个网格点上求逐点数值列（`axis_getter = point_axis(grid 点, 轴)`）；`maximize` 可直接传单个节点；
         返回前沿里的原 `row` 对象，保持行顺序。
         """
-        pairs = list(zip(self.rows, self.grid.points))
+        pairs = (
+            [(row, None) for row in self.rows]
+            if self.grid is None
+            else list(zip(self.rows, self.grid.points))
+        )
         front = pareto_query(
             pairs,
             metrics,
@@ -432,7 +436,11 @@ class CostBenefitReport:
         `(行, grid 点)` 对委托 `whatif_query.score`——权重校验 / 归一化 / 打分按归一后的键进行（重复键报 `weights 含有重复指标 ...`），
         表达式节点经 `sort_key_values` 在整个网格点上求逐点数值列（`axis_getter = point_axis(grid 点, 轴)`）；返回 `[(row, score)]`。
         """
-        pairs = list(zip(self.rows, self.grid.points))
+        pairs = (
+            [(row, None) for row in self.rows]
+            if self.grid is None
+            else list(zip(self.rows, self.grid.points))
+        )
         ranked = score_query(
             pairs,
             weights,

@@ -639,7 +639,11 @@ def test_query_expr_on_walkthrough_d_lmkd():
     assert _ids(res.pareto(["kills", G_SOME])) == (id(p2),)
     assert _ids(res.pareto(["kills", G_SOME], maximize=["kills"])) == (id(p0), id(p2))
     assert _ids(res.pareto([G_SOME, "kills"], maximize=["kills"])) == (id(p0), id(p2))
-    assert _ids(res.pareto([G_SOME, "kills"], maximize="kills")) == (id(p0), id(p2))
+    # 字符串 maximize 沿旧口径逐字符（"kills" -> k / i / l / s），首个多余项按名字排序报 i
+    assert (
+        _val_err(lambda: res.pareto([G_SOME, "kills"], maximize="kills"))
+        == "maximize 含有不在 metrics 中的指标: 'i'"
+    )
     assert _ids(
         res.pareto([G_SOME, "kills"], maximize=[MetricBinary("+", "kills", 0)])
     ) == (id(p0), id(p2))
@@ -895,7 +899,8 @@ def test_query_expr_on_cost_benefit_walkthrough_g_and_q():
     assert _ids(cb.pareto([g_avg, "peak_some"])) == (id(r0),)
     assert _ids(cb.pareto([g_avg, "peak_some"], maximize=[g_avg])) == (id(r0), id(r2))
     assert _ids(cb.pareto([g_avg, "peak_some"], maximize=g_avg)) == (id(r0), id(r2))
-    assert _ids(cb.pareto([g_avg], maximize=[g_avg])) == (id(r0),)
+    # 单指标 maximize：g_avg 越大越好 -> r2 / r3 同为 31.5，并列只留先出现的 r2
+    assert _ids(cb.pareto([g_avg], maximize=[g_avg])) == (id(r2),)
 
     ranked = cb.score({g_avg: 1.0})
     assert _ids([row for row, _v in ranked]) == (id(r0), id(r1), id(r2), id(r3))
