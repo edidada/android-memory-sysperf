@@ -493,6 +493,23 @@ median_by / p90_by / std_by / p50_by / p95_by / std_s_by`）与 `MetricGroupWeig
   `kills - kills` → `0.0` 时保持原节点不折 —— 谓词指标位不接受裸数值常量，求值期仍逐点得同一常量）；其它语法糖与 `MetricCompare` 行为不变；
 - 六个 `filter_grid` 一行不改即受益；`MetricWhere(node, "==", None)` 求值期得 `False`（`!= None` 得 `True`），节点含聚合但无 `aggregates` 上下文时
   按 `_arith_value` 旧文案报错（`聚合函数 avg(kills) 需要在候选点集上求值（请通过 filter_by_metrics / compute_aggregates 使用）`）；走查 KT ~ KW 见 knowledge/04 第 4.53 节。
+
+7.70 四个字符串语法糖节点指标位接纳表达式节点（闭合 7.68 / 7.69 报告 §6 遗留「字符串语法糖 `MetricContains / MetricStartswith / MetricEndswith / MetricRegex` 的指标位仍只收非空 `str`」）：
+- `_check_sugar_metric` 由「只收非空 `str`」改为「非空 `str` 或 `_is_metric_expr` 十类排序键表达式节点」，`_check_between_metric` 改为直接委托它
+  （五个语法糖指标位同一口径）；`MetricContains / MetricStartswith / MetricEndswith / MetricRegex` 的 `metric: str` → `Any`；
+  非法值仍报旧文案 `指标名必须是非空字符串，得到 ...`（`''` / `b'k'` / `5` / `None` / `MetricCompare(...)` 逐字不变），`text` / `pattern` 校验顺序与文案不变；
+- 三元组 `(node, "contains", "x")` / 映射 `{"metric": node, "op": "regex", "value": "^k"}` 经 `_is_triple_metric` 与 `_sugar_node` 自动转成对应节点
+  （`_is_triple_metric` / `_filter_from_triple` / `_filter_from_mapping` 一行不改）；
+- 常量折叠：`_fold_constants_expr` 四个字符串语法糖分支各调 `_fold_metric_slot(expr.metric)`，变了才重建（`MetricContains(m, text)` /
+  `MetricStartswith(m, text)` / `MetricEndswith(m, text)` / `MetricRegex(m, pattern)`），未变返回原对象 `is`；`MetricBinary("+", "name", 0)` /
+  `MetricNeg(MetricNeg("name"))` 折成 `"name"`（走 `str` 指标名旧求值口径），折成数值常量（`kills - kills` → `0.0`）保持原节点不折；
+- 聚合收集：`_collect_aggregates` 的 `(MetricWhere, MetricBetween)` 分支改为 `isinstance(node, MetricWhere) or _is_sugar_node(node)`，
+  四个字符串语法糖指标位里的聚合节点按后序收集（`str` 为 no-op）；
+- 描述：`_describe_node` 四个字符串语法糖分支的 `{node.metric}` 改为 `{_describe_arith(node.metric)}`（`str` 原样返回，旧输出逐字一致；
+  节点得 `(kills + 1) contains 'x'`、`-kills endswith 'x'`、`abs(kills) regex '^k'`）；
+- 求值：`_predicate_actual` / `sugar_matches` 一行不改 —— 表达式指标位经 `_arith_value` 求成 `float` 后走 `sugar_matches` 非字符串报错分支，
+  文案里的指标名走 `_metric_label`（`指标 (kills + 1) 的取值 2.0 不是字符串，不能用 contains`）；`str` 指标位口径与旧文案不变；
+- 六个 `filter_grid` 一行不改即受益；`normalize_where` 的平铺契约不变（不接受语法糖）。走查 LC ~ LG 见 knowledge/04 第 4.55 节。
 """
 from __future__ import annotations
 
@@ -572,7 +589,7 @@ def _unsupported_where(item: Any) -> str:
 
 
 def _is_metric_expr(metric: Any) -> bool:
-    """7.68：`MetricWhere` / `MetricBetween` 的指标位是否接纳该值为表达式节点 —— 十类排序键表达式节点（`SORT_KEY_NODE_TYPES`：
+    """7.68 / 7.70：`MetricWhere` / `MetricBetween` 与四个字符串语法糖节点的指标位是否接纳该值为表达式节点 —— 十类排序键表达式节点（`SORT_KEY_NODE_TYPES`：
     `MetricBinary` / `MetricCall` / `MetricNeg` / `MetricAggregate` / `MetricQuantile` / `MetricWeighted` / `MetricGroupAggregate` /
     `MetricGroupQuantile` / `MetricGroupWeightedQuantile` / `MetricGroupWeighted`，可任意嵌套）。`str` / `None` / 数值 / `bool` /
     过滤表达式节点（`MetricCompare` / `MetricBetween` / `MetricAll` 等）一律 `False`。"""
@@ -885,19 +902,22 @@ class MetricAny:
 
 
 def _check_sugar_metric(metric: Any) -> None:
-    if not isinstance(metric, str) or not metric:
-        raise ValueError(f"指标名必须是非空字符串，得到 {metric!r}")
-
-
-def _check_between_metric(metric: Any) -> None:
-    """7.68：`MetricBetween` / `between` 语法糖的指标位校验 —— 非空 `str` 或表达式节点（`_is_metric_expr`），
-    其它报旧文案 `指标名必须是非空字符串，得到 ...`（字符串语法糖仍走 `_check_sugar_metric`，只收非空 `str`）。"""
+    """7.45 / 7.70：五个语法糖节点（`MetricBetween` 与四个字符串语法糖 `MetricContains` / `MetricStartswith` /
+    `MetricEndswith` / `MetricRegex`）的指标位校验 —— 非空 `str` 或表达式节点（`_is_metric_expr` 十类排序键表达式节点，
+    可任意嵌套）；其它值报旧文案 `指标名必须是非空字符串，得到 ...`（`''` / `b'k'` / `5` / `None` / `MetricCompare(...)`
+    等逐字不变）。7.68 只放宽了 `MetricBetween`，7.70 起四个字符串语法糖与它同一口径。"""
     if isinstance(metric, str):
         if not metric:
             raise ValueError(f"指标名必须是非空字符串，得到 {metric!r}")
         return
     if not _is_metric_expr(metric):
         raise ValueError(f"指标名必须是非空字符串，得到 {metric!r}")
+
+
+def _check_between_metric(metric: Any) -> None:
+    """7.68：`MetricBetween` / `between` 语法糖的指标位校验（7.70 起直接委托 `_check_sugar_metric`：非空 `str` 或表达式节点，
+    其它报旧文案 `指标名必须是非空字符串，得到 ...`）。"""
+    _check_sugar_metric(metric)
 
 
 def _check_sugar_text(text: Any, op: str) -> None:
@@ -947,11 +967,13 @@ class MetricBetween:
 class MetricContains:
     """字符串包含语法糖节点（7.45）：指标取值为 `str` 且包含子串 `text`（区分大小写）。
 
+    `metric`：非空 `str` 指标名，或 7.70 起的排序键表达式节点（`_is_metric_expr` 十类，可任意嵌套；节点求值期经
+    `_predicate_actual` → `_arith_value` 得 `float`，交 `sugar_matches` 按非字符串报错，报错文案里的指标名走 `_metric_label`）；
     `text` 必须是非空 `str`（否则报 `语法糖条件 'contains' 的文本必须是非空字符串，得到 ...`）；
     求值见 `sugar_matches`：`None` → `False`、非字符串报错。
     """
 
-    metric: str
+    metric: Any
     text: str
 
     def __post_init__(self) -> None:
@@ -961,9 +983,9 @@ class MetricContains:
 
 @dataclass(frozen=True)
 class MetricStartswith:
-    """字符串前缀语法糖节点（7.45）：指标取值为 `str` 且以 `text` 开头（区分大小写，校验同 `MetricContains`）。"""
+    """字符串前缀语法糖节点（7.45）：指标取值为 `str` 且以 `text` 开头（区分大小写，校验同 `MetricContains`，7.70 起指标位也接纳排序键表达式节点）。"""
 
-    metric: str
+    metric: Any
     text: str
 
     def __post_init__(self) -> None:
@@ -973,9 +995,9 @@ class MetricStartswith:
 
 @dataclass(frozen=True)
 class MetricEndswith:
-    """字符串后缀语法糖节点（7.45）：指标取值为 `str` 且以 `text` 结尾（区分大小写，校验同 `MetricContains`）。"""
+    """字符串后缀语法糖节点（7.45）：指标取值为 `str` 且以 `text` 结尾（区分大小写，校验同 `MetricContains`，7.70 起指标位也接纳排序键表达式节点）。"""
 
-    metric: str
+    metric: Any
     text: str
 
     def __post_init__(self) -> None:
@@ -990,9 +1012,10 @@ class MetricRegex:
     `pattern` 必须是非空 `str`（报 `语法糖条件 'regex' 的模式必须是非空字符串，得到 ...`），构造期 `re.compile`
     （非法模式报 `语法糖条件 'regex' 的模式 '[' 无法编译: ...`）；编译结果缓存在非字段属性 `_compiled`
     （`eq` / `hash` 只看 `metric` 与 `pattern`）。求值见 `sugar_matches`：`None` → `False`、非字符串报错。
+    7.70 起 `metric` 也接纳排序键表达式节点（同 `MetricContains`）。
     """
 
-    metric: str
+    metric: Any
     pattern: str
 
     def __post_init__(self) -> None:
@@ -1024,6 +1047,7 @@ def _sugar_node(metric: Any, op: str, value: Any) -> Any:
     `between` 的 `value` 必须是 `(下界, 上界)` 二元组（tuple / list，长度 2，不能是 str / bytes），否则报
     `区间语法糖 (metric, 'between', value) 的 value 必须是 (下界, 上界) 二元组，得到 ...`；
     7.68：`between` 的指标位走 `_check_between_metric`（`str` 非空或表达式节点，先于 value 形态校验）；其余 op 仍先 `_check_sugar_metric`。
+    7.70 起 `_check_sugar_metric` 与 `_check_between_metric` 同口径（非空 `str` 或表达式节点），五个 op 的指标位全部接纳排序键表达式节点。
     未知 `op` 报 `未知的语法糖运算符 ...（可选: ...）`（正常不可达，调用方已判 `op in _SUGAR_OPS`）。
     """
     if op == "between":
@@ -1067,7 +1091,9 @@ def sugar_matches(actual: Any, node: Any) -> bool:
     - 其它节点报 `不支持的语法糖节点 ...`。
 
     7.68：`node.metric` 可以是表达式节点（`actual` 由 `_predicate_actual` 经 `_arith_value` 求成 `float`）；文案里的指标名走 `_metric_label`
-    （字符串仍是 `repr`，与旧文案逐字一致）。
+    （字符串仍是 `repr`，与旧文案逐字一致）。7.70 起四个字符串语法糖（`MetricContains` / `MetricStartswith` / `MetricEndswith` /
+    `MetricRegex`）的 `metric` 也接纳表达式节点：`actual` 为 `float` → 走下面的非字符串报错分支，文案里的指标名同样是
+    `_metric_label` 文本（如 `指标 (kills + 1) 的取值 2.0 不是字符串，不能用 contains`）。
     """
     if isinstance(node, MetricBetween):
         if actual is None:
@@ -2104,7 +2130,9 @@ def _fold_metric_slot(metric: Any) -> Any:
     折成 `str` 指标名或表达式节点（`_is_metric_expr`）时采纳（`kills * 1` → `"kills"`、`-(-kills)` → `"kills"`、`abs(kills * -1)` → `abs(kills)`、
     `avg(kills * 1)` → `avg(kills)`），折成数值常量（如 `kills - kills` → `0.0`、`kills * 0` → `0.0`、`kills ** 0` → `1.0`）时保持原节点不折叠 ——
     谓词指标位不接受裸数值常量（`MetricWhere(0.0, ...)` 仍报 `指标名必须是非空字符串，得到 0.0`），求值期逐点 `_arith_value` 仍得同一常量
-    （含操作数的报错语义：`kills` 为 `None` 仍报 `指标 'kills' 在该点为 None，不能用于算术表达式`）。"""
+    （含操作数的报错语义：`kills` 为 `None` 仍报 `指标 'kills' 在该点为 None，不能用于算术表达式`）。
+    7.70 起五个语法糖节点（`MetricBetween` + 四个字符串语法糖）的指标位都走本函数折叠（如 `MetricContains(MetricBinary("+", "name", 0), "x")`
+    折成 `MetricContains("name", "x")`）。"""
     if isinstance(metric, str):
         return metric
     folded = _fold_operand(metric)
@@ -2124,9 +2152,12 @@ def _fold_constants_expr(expr: Any) -> Any:
     `min(kills * -1, steps * -1) <= -8` → `-max(kills, steps) <= -8`、`round(floor(steps)) >= 5` → `floor(steps) >= 5`）。
     7.64 起嵌套聚合输入里的表达式同样折叠（`avg(avg_by(g, kills * 1)) >= 5` → `avg(avg_by(g, kills)) >= 5`），折叠结果仍是嵌套节点（不会退化成常量）。
 
-    - `None` / 其余语法糖节点（`MetricContains` / `MetricStartswith` / `MetricEndswith` / `MetricRegex`）→ 原样返回；
+    - `None` → 原样返回；
     - 7.68 起 `MetricWhere` / `MetricBetween`：指标位走 `_fold_metric_slot`（`str` 原样；节点 `_fold_operand` 折成 `str` 或表达式节点才采纳，
       折成数值常量保持原节点），变了才重建（`MetricWhere(m, op, value)` / `MetricBetween(m, low, high)`）；
+    - 7.70 起四个字符串语法糖 `MetricContains` / `MetricStartswith` / `MetricEndswith` / `MetricRegex` 的指标位同样走 `_fold_metric_slot`
+      （变为 `str` 指标名或折叠后的表达式节点才重建，如 `MetricBinary("+", "name", 0)` → `"name"`、`MetricNeg(MetricNeg("name"))` → `"name"`；
+      未变化返回原对象 `is`）；
     - `MetricCompare`：两侧走 `_fold_operand`（折成 `float` 或保留节点）；两侧都没变时返回原节点；
     - `MetricNot`：递归折 `child`，变了才重建 `MetricNot(child)`；`MetricAll` / `MetricAny`：逐个折孩子，都没变时返回原节点；
     - 其它（不应出现的类型）原样返回。
@@ -2139,8 +2170,18 @@ def _fold_constants_expr(expr: Any) -> Any:
     if isinstance(expr, MetricBetween):
         metric = _fold_metric_slot(expr.metric)
         return expr if metric is expr.metric else MetricBetween(metric, expr.low, expr.high)
-    if _is_sugar_node(expr):
-        return expr
+    if isinstance(expr, MetricContains):
+        metric = _fold_metric_slot(expr.metric)
+        return expr if metric is expr.metric else MetricContains(metric, expr.text)
+    if isinstance(expr, MetricStartswith):
+        metric = _fold_metric_slot(expr.metric)
+        return expr if metric is expr.metric else MetricStartswith(metric, expr.text)
+    if isinstance(expr, MetricEndswith):
+        metric = _fold_metric_slot(expr.metric)
+        return expr if metric is expr.metric else MetricEndswith(metric, expr.text)
+    if isinstance(expr, MetricRegex):
+        metric = _fold_metric_slot(expr.metric)
+        return expr if metric is expr.metric else MetricRegex(metric, expr.pattern)
     if isinstance(expr, MetricCompare):
         left = _fold_operand(expr.left)
         right = _fold_operand(expr.right)
@@ -2770,11 +2811,11 @@ def _collect_arith_aggregates(operand: Any, out: List[Any]) -> None:
 
 
 def _collect_aggregates(node: Any, out: List[Any]) -> None:
-    """收集归一后的过滤表达式里的全部七类聚合节点（`MetricAggregate` / `MetricQuantile` / `MetricWeighted` / `MetricGroupAggregate` / `MetricGroupWeighted` / `MetricGroupQuantile` / `MetricGroupWeightedQuantile`；`MetricCompare` 两侧 + 逻辑节点递归，7.49；7.53 起两类节点都收集；7.55 起含 `MetricWeighted`；7.56 起含两类分组节点；7.57 起含 `MetricGroupQuantile`；7.58 起含 `MetricGroupWeightedQuantile`；7.68 起 `MetricWhere` / `MetricBetween` 的指标位也经 `_collect_arith_aggregates` 收集，`str` 为 no-op）。"""
+    """收集归一后的过滤表达式里的全部七类聚合节点（`MetricAggregate` / `MetricQuantile` / `MetricWeighted` / `MetricGroupAggregate` / `MetricGroupWeighted` / `MetricGroupQuantile` / `MetricGroupWeightedQuantile`；`MetricCompare` 两侧 + 逻辑节点递归，7.49；7.53 起两类节点都收集；7.55 起含 `MetricWeighted`；7.56 起含两类分组节点；7.57 起含 `MetricGroupQuantile`；7.58 起含 `MetricGroupWeightedQuantile`；7.68 起 `MetricWhere` / `MetricBetween` 的指标位也经 `_collect_arith_aggregates` 收集，`str` 为 no-op；7.70 起四个字符串语法糖节点的指标位同样收集）。"""
     if isinstance(node, MetricCompare):
         _collect_arith_aggregates(node.left, out)
         _collect_arith_aggregates(node.right, out)
-    elif isinstance(node, (MetricWhere, MetricBetween)):
+    elif isinstance(node, MetricWhere) or _is_sugar_node(node):
         _collect_arith_aggregates(node.metric, out)
     elif isinstance(node, MetricNot):
         _collect_aggregates(node.child, out)
@@ -3374,6 +3415,11 @@ def normalize_filter(where: Any) -> Optional[Any]:
     归一后即节点写法，`between` 的 value 仍是 `(下界, 上界)` 二元组）；归一时 `MetricWhere` / `MetricBetween` 的指标位走 `_fold_metric_slot`
     自动折叠/化简（`(kills * 1, ">=", 1)` → `MetricWhere("kills", ">=", 1)`、`MetricWhere(MetricNeg(MetricNeg("kills")), ">=", 0)` → `MetricWhere("kills", ">=", 0)`、
     `MetricBetween(MetricBinary("-", "kills", "kills"), 0.0, 0.0)` 保持原节点不折成常量），`MetricCompare` / 逻辑节点口径不变。
+
+    7.70 起四个字符串语法糖的指标位同样接纳表达式节点：三元组 `(node, "contains", "x")` / 列表 / 映射 `{"metric": node, "op": "regex", "value": "^k"}`
+    归一回 `MetricContains(node, "x")` / `MetricRegex(node, "^k")`，并走同一 `_fold_metric_slot` 自动折叠（`(MetricBinary("+", "name", 0), "contains", "com")`
+    → `MetricContains("name", "com")`、`MetricNeg(MetricNeg("name"))` → `"name"`；折成数值常量保持原节点）；文本 / 正则校验顺序不变
+    （先指标位后文本 / 模式）；非节点非字符串的非法指标位三元组仍报旧文案 `指标条件元组必须是 (metric, op, value) 三元组，得到 ...`。
     """
     return _fold_constants_expr(_normalize_filter(where, 0))
 
@@ -3414,13 +3460,13 @@ def _describe_node(node: Any) -> str:
     if isinstance(node, MetricBetween):
         return f"{_describe_arith(node.metric)} between [{node.low!r}, {node.high!r}]"
     if isinstance(node, MetricContains):
-        return f"{node.metric} contains {node.text!r}"
+        return f"{_describe_arith(node.metric)} contains {node.text!r}"
     if isinstance(node, MetricStartswith):
-        return f"{node.metric} startswith {node.text!r}"
+        return f"{_describe_arith(node.metric)} startswith {node.text!r}"
     if isinstance(node, MetricEndswith):
-        return f"{node.metric} endswith {node.text!r}"
+        return f"{_describe_arith(node.metric)} endswith {node.text!r}"
     if isinstance(node, MetricRegex):
-        return f"{node.metric} regex {node.pattern!r}"
+        return f"{_describe_arith(node.metric)} regex {node.pattern!r}"
     if isinstance(node, MetricNot):
         return f"非({_describe_node(node.child)})"
     if isinstance(node, MetricAll):
@@ -3470,6 +3516,8 @@ def describe_filter(node: Any) -> str:
     - 平铺条件（叶子或叶子组成的 `MetricAll`）的输出与 `describe_where` 逐字符一致。
     - 7.68 `MetricWhere` / `MetricBetween` 的指标位是表达式节点时按 `_describe_arith` 描述（`(kills + 1) >= 2`、`(kills - 1) between [0, 2]`、
       `avg_by(g, kills) >= 4`）；字符串指标名输出与旧版逐字一致。
+    - 7.70 四个字符串语法糖节点的指标位是表达式节点时同样按 `_describe_arith` 描述（`(kills + 1) contains 'x'`、`(kills - 1) startswith 'x'`、
+      `-kills endswith 'x'`、`abs(kills) regex '^k'`）；字符串指标名输出与旧版逐字一致。
     """
     expr = normalize_filter(node)
     if expr is None:
@@ -3487,7 +3535,10 @@ def _predicate_actual(
     """7.68：叶子谓词（`MetricWhere` / 语法糖节点）在 `point` 上的「指标位取值」—— `metric` 是 `str` 指标名时走旧口径
     `metric_getter(point, metric)`（原始取值 `None` / `bool` / 字符串等照旧交 `metric_matches` / `sugar_matches` 处理、报错文案不变）；
     `metric` 是表达式节点时走 `_arith_value`（逐点求成 `float`，`aggregates` / `axis_getter` 透传；`None` / `bool` / 非数值 / `NaN` /
-    除零等按算术表达式文案报错，含聚合而 `aggregates` 为 `None` / 空时按 `_arith_value` 的聚合上下文文案报错）。"""
+    除零等按算术表达式文案报错，含聚合而 `aggregates` 为 `None` / 空时按 `_arith_value` 的聚合上下文文案报错）。
+    7.70 起四个字符串语法糖节点（`MetricContains` / `MetricStartswith` / `MetricEndswith` / `MetricRegex`）的表达式指标位
+    也走本函数，求成 `float` 后交 `sugar_matches` 按「不是字符串」报错（如 `指标 (kills + 1) 的取值 2.0 不是字符串，不能用 contains`）；
+    指标位折成 `str` 指标名时仍走旧 `metric_getter` 口径。"""
     if isinstance(node.metric, str):
         return metric_getter(point, node.metric)
     return _arith_value(node.metric, point, metric_getter, aggregates, axis_getter)
@@ -3563,6 +3614,10 @@ def filter_by_metrics(
     `MetricBetween(MetricBinary("-", "reclaimed_file_kb", "kills"), 599, 600)`）：`compute_aggregates` 经 `_collect_aggregates` 收集指标位里的聚合节点
     （`str` 指标位不变），求值时 `_predicate_actual` 以 `_arith_value` 逐点求成 `float` 后交 `metric_matches` / `sugar_matches`；候选点集与
     `axis_getter` 口径不变。
+
+    7.70 起四个字符串语法糖节点（`MetricContains` / `MetricStartswith` / `MetricEndswith` / `MetricRegex`）的指标位也可以是表达式节点：
+    聚合收集、求值（`_predicate_actual` → `_arith_value` → `sugar_matches`）、归一折叠、描述全链路与 `MetricWhere` / `MetricBetween` 同口径
+    （指标位折成 `str` 指标名时按旧 `metric_getter` 口径求值；仍是数值表达式时求成 `float`，`sugar_matches` 报「不是字符串」文案）。
     """
     expr = normalize_filter(where)
     if expr is None:

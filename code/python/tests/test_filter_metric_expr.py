@@ -17,7 +17,8 @@
   op / NaN / None / bool 阈值校验顺序不变，报错文案里的指标名对节点写成 `_describe_arith` 文本（`指标条件 (kills + 1) 的
   阈值不能是 NaN`、`比较运算符 '>=' 需要非 None 阈值（指标 (kills + 1) 得到 None）`、`bool 阈值 True 只支持 == / !=（指标
   (kills + 1) 用了 '>='）`）；`MetricBetween` 指标位走 `_check_between_metric`（`""` / `5` / `None` / `MetricCompare` 旧文案）
-  与 4 条区间文案；四个字符串语法糖节点仍只收非空 `str`（节点报 `指标名必须是非空字符串，得到 MetricBinary(...)`）；
+  与 4 条区间文案；四个字符串语法糖节点在 7.68 时仍只收非空 `str`（节点报 `指标名必须是非空字符串，得到 MetricBinary(...)`）——
+  7.70 起改为接纳表达式节点（见 `tests/test_filter_sugar_metric_expr.py`），本文件对应三处断言同步更新为折叠 / 求值报错口径；
 - KT 归一 / 描述 / 折叠：节点 / 三元组 / 等长 list / 映射 / `all` / `not` / 序列写法归一成同一棵树（`between` 的 value
   仍是二元组）；`between` 的 value 形态报错先于 / 后于指标位校验的顺序与旧版一致；`describe_filter` / `describe_where`
   对节点得 `(kills + 1) >= 2`、`(kills - 1) between [0, 2]`、`avg_by(g, kills) >= 4`，字符串指标名输出不变；`fold_constants`
@@ -36,7 +37,7 @@
   `backpressure_steps - avg_by(THRASH, backpressure_steps)`（`[1, 1, 1, 1]`，`>= 0` → P2 / P3）、指标位跨点聚合
   `reclaimed_file_kb - avg(reclaimed_file_kb) >= 0` → P2 / P3、`first_kill_step` 为 `None` 报算术文案、空结果文案
   `按指标条件 (backpressure_steps - avg_by(lmkd.thrashing_limit, backpressure_steps)) >= 2 过滤后没有任何点（当前网格共 4 个点）`、
-  字符串语法糖拒绝节点、未知运算符 / 未知指标、旧 `str` 条件不变、原网格不变；
+  字符串语法糖指标位 7.70 起接纳节点（节点求值报非字符串文案）、未知运算符 / 未知指标、旧 `str` 条件不变、原网格不变；
 - KW 整机联动 CP 2×2 `MemcgGlobalWhatIfResult.filter_grid`（`lmkd_kills [2, 2, 1, 1]`、`lmkd_blocked_steps [0, 2, 3, 3]`、
   `first_under_min_step [None, 1, 1, 1]`）：`lmkd_kills + lmkd_blocked_steps >= 4` → 后三点、
   `lmkd_blocked_steps - avg_by(MIN_ADJ, lmkd_blocked_steps) between [0, 0]`（`[-1, 1, 0, 0]`）→ `(850, 0)` / `(850, 1000)`、
@@ -401,12 +402,14 @@ def test_metric_expr_construction_and_validation():
     assert _val_err(lambda: MetricBetween(diff, 3, 1)) == "区间条件 (kills - 1) 的下界 3 不能大于上界 1"
     assert MetricBetween(diff, -1.5, 2.5).high == 2.5
 
-    # 7) 字符串语法糖的指标位仍只收非空 str
+    # 7) 四个字符串语法糖的指标位 7.70 起接纳表达式节点（非法值旧文案不变）
     for cls in (MetricContains, MetricStartswith, MetricEndswith, MetricRegex):
-        msg = _val_err(lambda cls=cls: cls(diff, "a"))
-        assert msg.startswith("指标名必须是非空字符串，得到 ") and "MetricBinary" in msg
+        assert cls(diff, "a").metric is diff
         assert _val_err(lambda cls=cls: cls("", "a")) == "指标名必须是非空字符串，得到 ''"
-        assert _val_err(lambda cls=cls: cls(G, "a")).startswith("指标名必须是非空字符串，得到 ")
+        assert _val_err(lambda cls=cls: cls(5, "a")) == "指标名必须是非空字符串，得到 5"
+        msg = _val_err(lambda cls=cls: cls(MetricCompare("kills", ">=", 1), "a"))
+        assert msg.startswith("指标名必须是非空字符串，得到 ") and "MetricCompare" in msg
+        assert cls(G, "a").metric is G
         assert cls("kills", "a").metric == "kills"
 
 
@@ -471,10 +474,13 @@ def test_metric_expr_normalize_describe_fold():
         _val_err(lambda: normalize_filter((diff, "between", (1, 2, 3))))
         == "区间语法糖 (metric, 'between', value) 的 value 必须是 (下界, 上界) 二元组，得到 (1, 2, 3)"
     )
-    msg = _val_err(lambda: normalize_filter((diff, "contains", "x")))
-    assert msg.startswith("指标名必须是非空字符串，得到 ") and "MetricBinary" in msg
-    msg = _val_err(lambda: normalize_filter({"metric": diff, "op": "regex", "value": "^k"}))
-    assert msg.startswith("指标名必须是非空字符串，得到 ") and "MetricBinary" in msg
+    # 7.70：字符串语法糖指标位接纳节点（kills - 1 不化简，保持节点），非法首元素仍报旧文案
+    assert normalize_filter((diff, "contains", "x")) == MetricContains(diff, "x")
+    assert normalize_filter({"metric": diff, "op": "regex", "value": "^k"}) == MetricRegex(diff, "^k")
+    assert (
+        _val_err(lambda: normalize_filter((5, "contains", "x")))
+        == "指标条件元组必须是 (metric, op, value) 三元组，得到 (5, 'contains', 'x')"
+    )
     assert (
         _val_err(lambda: normalize_filter((diff, "bogus", 1)))
         == "未知比较运算符 'bogus'（可选: '==', '!=', '<', '<=', '>', '>='）"
@@ -837,11 +843,19 @@ def test_metric_expr_on_walkthrough_d_lmkd_filter_grid():
         == "指标 'first_kill_step' 在该点为 None，不能用于算术表达式"
     )
 
-    # 10) 报错：字符串语法糖仍拒绝节点 / 未知运算符 / 未知指标
-    msg = _val_err(lambda: res.filter_grid((MetricBinary("+", "kills", 1), "contains", "x")))
-    assert msg.startswith("指标名必须是非空字符串，得到 ") and "MetricBinary" in msg
-    msg = _val_err(lambda: res.filter_grid({"metric": MetricBinary("+", "kills", 1), "op": "regex", "value": "^k"}))
-    assert msg.startswith("指标名必须是非空字符串，得到 ")
+    # 10) 报错：字符串语法糖指标位 7.70 起接纳节点，表达式求成 float 报「不是字符串」文案（指标位折成 str 名则走旧文案）/ 未知运算符 / 未知指标
+    assert (
+        _val_err(lambda: res.filter_grid((MetricBinary("+", "kills", 1), "contains", "x")))
+        == "指标 (kills + 1) 的取值 2.0 不是字符串，不能用 contains"
+    )
+    assert (
+        _val_err(lambda: res.filter_grid({"metric": MetricBinary("+", "kills", 1), "op": "regex", "value": "^k"}))
+        == "指标 (kills + 1) 的取值 2.0 不是字符串，不能用 regex"
+    )
+    assert (
+        _val_err(lambda: res.filter_grid((MetricBinary("+", "kills", 0), "contains", "x")))
+        == "指标 'kills' 的取值 1 不是字符串，不能用 contains"
+    )
     assert (
         _val_err(lambda: res.filter_grid((MetricBinary("+", "kills", 1), "bogus", 1)))
         == "未知比较运算符 'bogus'（可选: '==', '!=', '<', '<=', '>', '>='）"
@@ -955,9 +969,11 @@ def test_metric_expr_on_global_cp_filter_grid():
         id(pts[3]),
     )
 
-    # 8) 报错：字符串语法糖仍拒绝节点 / 未知指标
-    msg = _val_err(lambda: res.filter_grid((MetricBinary("+", "lmkd_kills", 1), "startswith", "x")))
-    assert msg.startswith("指标名必须是非空字符串，得到 ") and "MetricBinary" in msg
+    # 8) 报错：字符串语法糖指标位 7.70 起接纳节点（表达式求成 float 报非字符串文案）/ 未知指标
+    assert (
+        _val_err(lambda: res.filter_grid((MetricBinary("+", "lmkd_kills", 1), "startswith", "x")))
+        == "指标 (lmkd_kills + 1) 的取值 3.0 不是字符串，不能用 startswith"
+    )
     assert (
         _val_err(lambda: res.filter_grid(MetricWhere(MetricBinary("+", "nope", 1), ">=", 1)))
         == "未知指标 'nope'（可用扁平化 summary 字段、first_under_min_step）"
