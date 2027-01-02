@@ -805,7 +805,7 @@ def test_quantile_agg_pure_layer():
             )
         )
     ) == (id(b),)
-    # MetricAll：kills > median(kills)（> 2.5）且 free >= median(free)（>= 5.0）→ a / c
+    # MetricAll：kills > median(kills)（> 2.5）且 free >= median(free)（>= 5.0）→ a（c 的 kills 2.5 不满足 > 2.5）
     assert _ids(
         keep(
             MetricAll(
@@ -815,7 +815,7 @@ def test_quantile_agg_pure_layer():
                 ]
             )
         )
-    ) == (id(a), id(c))
+    ) == (id(a),)
     # count 口径不变
     assert _ids(keep(MetricCompare(MetricAggregate("count", "text"), "==", 3))) == (id(a), id(b), id(c))
     # 原表 3 点不变
