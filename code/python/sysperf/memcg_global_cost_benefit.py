@@ -65,6 +65,24 @@
   `[{ts_ms, kills, freed_kb_total, pids, points}]`（键序 `KILL_TIMELINE_KEYS`，`pids` 去重保序、`points` = 该 ts 上
   有击杀的网格点数）；没有任何击杀时 `{}` / `[]`；`_row_summary` / `PARETO_METRICS` / `OPTIONAL_AXES` /
   `detail_rows()` 与 7.29 ~ 7.32 的既有口径全部不变。
+- 7.34 跨点视图的子网格过滤与按点归属（闭合 7.33 报告遗留「无按参数过滤子网格视图 / 视图不记哪个点杀的」）——
+  报告新增两个方法：
+  - `subset(*, low_kb=None, protect_low=None, compress_ms_per_mb=None, swap_cost_some_per_mb=None,
+    zram_compress_ms_per_mb=None, zram_compress_incompressible_ms_per_mb=None, zram_compress_some_per_compress_ms=None,
+    group_compressibility=None, lmkd_min_adj=None, lmkd_kill_timeout_ms=None, lmkd_kill_heaviest=None)`：`None` = 不限制
+    该轴；非 `None` 的字段经 `REPORT_FIELD_AXES`（`group_compressibility` 另按 `compressibility_group` 拼
+    `group.<组名>.compressibility`）映射成底层网格轴名 → 委托 `self.grid.subset(grid_criteria)` 得到子网格 →
+    返回**新的** `MemcgGlobalCostBenefitReport`（`rows` 只留匹配 `wanted` 字段的行、`grid` = 子网格、各轴元组属性
+    收窄为子网格里出现过的取值（未扫的轴保持原空元组）；`compressibility_group` 不变；原报告不被修改）。
+    报错都是 `ValueError`：没有任何轴条件（`subset 至少需要一个轴条件`）、`group_compressibility` 过滤但本次扫描没指定
+    `compressibility_group`（`group_compressibility 过滤需要本次扫描指定了 compressibility_group`）、
+    过滤的轴本次没有扫（`本次扫描没有扫轴 '...'（已扫轴: ...）`）、取值不在该轴取值序列里 / 过滤后没有行（委托
+    `grid.subset`，文案同 4.19 的 `select_subgrid`）；`find / pareto / score / detail_rows / axis_names` 在子报告上
+    照常可用；
+  - `kill_attribution()`：逐条 LMKD 击杀的按点归属明细——按 `rows` 顺序 + 行内击杀顺序，每行
+    `{**_row_view(row).params, **kill_record_dict(kill)}`（键序 = 11 个行参数快照 → `KILL_RECORD_KEYS`），没有任何
+    击杀 → `[]`；每次返回全新的字典 / 列表；与 `grid.kill_attribution()`（点参数 → 击杀键）行数一致、行内容只差
+    参数键集合。
 
 注意 `PARETO_METRICS` 默认是 `under_min_peak_kb / compress_ms / swap_cost_some / zram_peak_kb / zram_compress_ms /
 zram_compress_cost_some`（全部越小越好；7.27 把非线性两本账补进默认前沿——未配置 `link.zram_compress` 时它们恒 0.0、
@@ -75,7 +93,7 @@ zram_compress_cost_some`（全部越小越好；7.27 把非线性两本账补进
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from .memcg import MemcgCharge, MemcgConfig, MemcgGroupConfig, MemcgMember
@@ -140,6 +158,21 @@ OPTIONAL_AXES: Tuple[str, ...] = (
     "lmkd_kill_timeout_ms",
     "lmkd_kill_heaviest",
 )
+
+# 7.34：`MemcgGlobalCostBenefitReport.subset()` 的报告字段名 → 底层网格轴名映射
+# （`group_compressibility` 不在表里：它按 `compressibility_group` 拼 `group.<组名>.compressibility`）
+REPORT_FIELD_AXES: Dict[str, str] = {
+    "low_kb": LOW_KB_AXIS,
+    "protect_low": PROTECT_LOW_AXIS,
+    "compress_ms_per_mb": COMPRESS_MS_AXIS,
+    "swap_cost_some_per_mb": SWAP_COST_SOME_AXIS,
+    "zram_compress_ms_per_mb": ZRAM_COMPRESS_MS_AXIS,
+    "zram_compress_incompressible_ms_per_mb": ZRAM_COMPRESS_INCOMPRESSIBLE_AXIS,
+    "zram_compress_some_per_compress_ms": ZRAM_COMPRESS_SOME_AXIS,
+    "lmkd_min_adj": LMKD_MIN_ADJ_AXIS,
+    "lmkd_kill_timeout_ms": LMKD_KILL_TIMEOUT_AXIS,
+    "lmkd_kill_heaviest": LMKD_KILL_HEAVIEST_AXIS,
+}
 
 
 @dataclass(frozen=True)
@@ -409,6 +442,101 @@ class MemcgGlobalCostBenefitReport:
         实现见 `memcg_global_whatif.aggregate_kill_timeline`。
         """
         return aggregate_kill_timeline(row.lmkd_kill_records for row in self.rows)
+
+    # ---------- 7.34：子网格过滤（按轴取值）与逐条击杀的按点归属 ----------
+    def subset(
+        self,
+        *,
+        low_kb: Optional[int] = None,
+        protect_low: Optional[bool] = None,
+        compress_ms_per_mb: Optional[float] = None,
+        swap_cost_some_per_mb: Optional[float] = None,
+        zram_compress_ms_per_mb: Optional[float] = None,
+        zram_compress_incompressible_ms_per_mb: Optional[float] = None,
+        zram_compress_some_per_compress_ms: Optional[float] = None,
+        group_compressibility: Optional[float] = None,
+        lmkd_min_adj: Optional[int] = None,
+        lmkd_kill_timeout_ms: Optional[int] = None,
+        lmkd_kill_heaviest: Optional[bool] = None,
+    ) -> "MemcgGlobalCostBenefitReport":
+        """按轴取值过滤出子报告（7.34，闭合 7.33 遗留「无按参数过滤子网格视图」）。
+
+        - 关键字取 `None` = 不限制该轴（与 `find` 同语义）；给了非 `None` 值才参与过滤（`protect_low=False`、
+          `lmkd_kill_heaviest=False`、`lmkd_kill_timeout_ms=0` 都算「给了」）；
+        - 字段名经 `REPORT_FIELD_AXES` 映射成底层网格轴名（`group_compressibility` → `group.<compressibility_group>.compressibility`，
+          要求本次扫描指定了 `compressibility_group`）→ 委托 `self.grid.subset(grid_criteria)`；
+        - 返回**新的** `MemcgGlobalCostBenefitReport`：`rows` 只留匹配 `wanted` 字段的行（原行对象不可变，直接复用）、
+          `grid` = 子网格、各轴元组属性收窄为子网格里实际出现过的取值（未扫的轴仍是原空元组）、
+          `compressibility_group` 不变；原报告不被修改；
+        - 报错都是 `ValueError`：没有任何轴条件（`subset 至少需要一个轴条件`）、没指定组却按 `group_compressibility`
+          过滤（`group_compressibility 过滤需要本次扫描指定了 compressibility_group`）、过滤的轴本次没扫
+          （`本次扫描没有扫轴 '...'（已扫轴: ...）`）、取值不在该轴取值序列里 / 过滤后没有任何行（委托 `grid.subset`，
+          文案见 `memcg_global_whatif.select_subgrid`）。
+        """
+        wanted: Dict[str, Any] = {}
+        for field_name, value in (
+            ("low_kb", low_kb),
+            ("protect_low", protect_low),
+            ("compress_ms_per_mb", compress_ms_per_mb),
+            ("swap_cost_some_per_mb", swap_cost_some_per_mb),
+            ("zram_compress_ms_per_mb", zram_compress_ms_per_mb),
+            ("zram_compress_incompressible_ms_per_mb", zram_compress_incompressible_ms_per_mb),
+            ("zram_compress_some_per_compress_ms", zram_compress_some_per_compress_ms),
+            ("group_compressibility", group_compressibility),
+            ("lmkd_min_adj", lmkd_min_adj),
+            ("lmkd_kill_timeout_ms", lmkd_kill_timeout_ms),
+            ("lmkd_kill_heaviest", lmkd_kill_heaviest),
+        ):
+            if value is not None:
+                wanted[field_name] = value
+        if not wanted:
+            raise ValueError("subset 至少需要一个轴条件")
+        grid_criteria: Dict[str, Any] = {}
+        for field_name, value in wanted.items():
+            if field_name == "group_compressibility":
+                if self.compressibility_group is None:
+                    raise ValueError(
+                        "group_compressibility 过滤需要本次扫描指定了 compressibility_group"
+                    )
+                axis = group_compressibility_axis(self.compressibility_group)
+            else:
+                axis = REPORT_FIELD_AXES[field_name]
+            if axis not in self.grid.axis_names:
+                raise ValueError(
+                    f"本次扫描没有扫轴 {axis!r}（已扫轴: {', '.join(self.grid.axis_names)}）"
+                )
+            grid_criteria[axis] = value
+        grid_sub = self.grid.subset(grid_criteria)
+        rows_sub = tuple(
+            row
+            for row in self.rows
+            if all(getattr(row, name) == value for name, value in wanted.items())
+        )
+        updates: Dict[str, Any] = {}
+        for field_name, axis in REPORT_FIELD_AXES.items():
+            if axis in grid_sub.axis_values:
+                updates[field_name] = grid_sub.axis_values[axis]
+        if self.compressibility_group is not None:
+            group_axis = group_compressibility_axis(self.compressibility_group)
+            if group_axis in grid_sub.axis_values:
+                updates["group_compressibility"] = grid_sub.axis_values[group_axis]
+        return replace(self, grid=grid_sub, rows=rows_sub, **updates)
+
+    def kill_attribution(self) -> List[Dict[str, Any]]:
+        """逐条 LMKD 击杀的按点归属明细（7.34，跨点视图补上「哪个点杀的」）。
+
+        按 `rows` 顺序 + 行内击杀顺序，每行 `{**_row_view(row).params, **kill_record_dict(kill)}`（键序 = 11 个
+        行参数快照 → `KILL_RECORD_KEYS`：`ts_ms / group / pid / name / oom_score_adj / freed_kb / reason`）；
+        没有任何击杀 → `[]`。每次调用都新建字典与列表，改返回值不影响 `rows` / `grid`。
+        """
+        out: List[Dict[str, Any]] = []
+        for row in self.rows:
+            params = _row_view(row).params
+            for kill in row.lmkd_kill_records:
+                detail: Dict[str, Any] = dict(params)
+                detail.update(kill_record_dict(kill))
+                out.append(detail)
+        return out
 
 
 def _row_from_point(

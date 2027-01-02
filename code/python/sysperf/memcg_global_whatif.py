@@ -72,8 +72,22 @@
     两个视图由模块级纯函数 `aggregate_kills_by_pid(point_kills)` / `aggregate_kill_timeline(point_kills)` 实现（入参是
     「每点一个击杀序列」的任意可迭代对象，便于单测与复用）；没有任何击杀时 `{}` / `[]`；每次都返回全新字典 / 列表；
     不改 `summary` / `_row_summary` / `pareto` / `score` 的标量口径，也不改 `detail_rows()`；
+  - **子网格过滤与按点归属（7.34，闭合 7.33 报告遗留「无按参数过滤子网格视图 / 跨点视图不记哪个点杀的」）**：
+    `MemcgGlobalWhatIfResult.subset(criteria=None, **kwargs)` 按轴取值过滤出**子网格**——返回新的
+    `MemcgGlobalWhatIfResult`（`axis_names` 原样保留、`axis_values` 收窄为该轴在子网格里实际出现过的取值（仍按原顺序）、
+    `points` 保持原网格顺序并复用不可变点对象；原结果不被修改）；`criteria`（`轴名 → 取值` 映射）与关键字参数都可
+    使用（如 `subset(**{"link.lmkd.min_adj": 800})`），轴名先经 `canonical_global_axis_name` 归一；报错都是 `ValueError`：
+    条件为空（`subset 至少需要一个轴条件`）、轴名无法解析 / 轴不属于本网格（`未知轴 ...`）、取值不在该轴取值序列里
+    （`轴 ... 的取值 ... 不在本网格里（可选: [...]）`）、过滤后没有任何点（`按条件 {...} 过滤后没有任何点`）。子网格上
+    `find / values / marginal / pivot / pivot3 / pivot_n / best / pareto / score / rows / killed_pids / blocked_reason_counts /
+    kill_records / detail_rows / kills_by_pid / kill_timeline / kill_attribution` 全部照常可用，`kills_by_pid()` /
+    `kill_timeline()` 自动只统计子网格里的点。`kill_attribution()` 给出逐条击杀的**按点归属明细**：把每个点的
+    `lmkd_kill_records` 摊成 `{**point.params, **kill_record_dict(kill)}` 行（键序 = 该点轴参数 → `KILL_RECORD_KEYS`
+    （`ts_ms / group / pid / name / oom_score_adj / freed_kb / reason`）），顺序 = `points` 顺序 + 点内击杀顺序；
+    没有击杀 → `[]`；每次返回全新的字典 / 列表；
 - `MemcgGlobalWhatIfResult` 提供 `find / values / best / marginal / pivot / pivot3 / pivot_n / pareto / score / rows`，
-  实现全部委托公共模块 `whatif_query.py`（与 `memcg_whatif` / `lmkd_whatif` 共用同一份实现，见 knowledge/12 7.15 节）。
+  实现全部委托公共模块 `whatif_query.py`（与 `memcg_whatif` / `lmkd_whatif` 共用同一份实现，见 knowledge/12 7.15 节）；
+  7.34 另加 `subset`（模块级 `select_subgrid`）与 `kill_attribution`。
 
 约束（都会抛 `ValueError`，信息里带出错的轴或组合）：
 - `axes` 不能为空；每个轴的取值不能为空；轴名归一后不能重复；总点数不能超过 `max_points`（默认 256）；
@@ -181,6 +195,17 @@ KILLS_BY_PID_KEYS = (
     "ts_ms",
 )
 KILL_TIMELINE_KEYS = ("ts_ms", "kills", "freed_kb_total", "pids", "points")
+
+# 7.34：`kill_record_dict` 的 7 个击杀记录键序（`kill_attribution()` 每行 = 该点轴参数 + 这 7 键）
+KILL_RECORD_KEYS = (
+    "ts_ms",
+    "group",
+    "pid",
+    "name",
+    "oom_score_adj",
+    "freed_kb",
+    "reason",
+)
 
 DEFAULT_MAX_POINTS = 256
 
@@ -446,6 +471,53 @@ def aggregate_kill_timeline(
     return out
 
 
+def select_subgrid(
+    points: Sequence[MemcgGlobalWhatIfPoint],
+    axis_names: Sequence[str],
+    axis_values: Mapping[str, Tuple[Any, ...]],
+    criteria: Mapping[str, Any],
+) -> Tuple[Tuple[MemcgGlobalWhatIfPoint, ...], Dict[str, Tuple[Any, ...]]]:
+    """按轴取值过滤网格点并收窄轴取值（7.34；`MemcgGlobalWhatIfResult.subset()` 的实现）。
+
+    - `criteria`：`轴名 → 取值`（轴名写法同 `parse_global_axis`，先经 `canonical_global_axis_name` 归一）；
+    - 返回 `(kept_points, narrowed_axis_values)`：`kept_points` 保持 `points` 原顺序（点对象不可变，直接复用）；
+      `narrowed_axis_values` 保留 `axis_names` 的全部轴（顺序不变），每个轴的取值元组收窄为「该轴在 `kept_points`
+      里实际出现过的取值」，仍按原 `axis_values` 顺序（被过滤的轴只剩选中的那一个取值）；
+    - 校验（都是 `ValueError`）：`criteria` 为空（`subset 至少需要一个轴条件`）；轴名无法解析（`parse_global_axis`
+      的 `无法识别的轴名 ...`）或不属于本网格（`未知轴 ...（本网格的轴: ...）`）；取值不在该轴取值序列里
+      （`轴 ... 的取值 ... 不在本网格里（可选: [...]）`）；过滤后没有任何点（`按条件 {...} 过滤后没有任何点`）。
+    """
+    if not criteria:
+        raise ValueError("subset 至少需要一个轴条件")
+    canon_criteria: Dict[str, Any] = {}
+    for raw_name, value in criteria.items():
+        canon = canonical_global_axis_name(raw_name)
+        if canon not in axis_names:
+            raise ValueError(
+                f"未知轴 {raw_name!r}（本网格的轴: {', '.join(axis_names)}）"
+            )
+        if value not in axis_values[canon]:
+            raise ValueError(
+                f"轴 {raw_name!r} 的取值 {value!r} 不在本网格里"
+                f"（可选: {list(axis_values[canon])!r}）"
+            )
+        canon_criteria[canon] = value
+    kept = tuple(
+        p
+        for p in points
+        if all(p.params.get(name) == value for name, value in canon_criteria.items())
+    )
+    if not kept:
+        raise ValueError(
+            f"按条件 {format_params(canon_criteria)} 过滤后没有任何点"
+        )
+    narrowed: Dict[str, Tuple[Any, ...]] = {}
+    for name in axis_names:
+        present = {p.params[name] for p in kept}
+        narrowed[name] = tuple(v for v in axis_values[name] if v in present)
+    return kept, narrowed
+
+
 @dataclass(frozen=True)
 class MemcgGlobalWhatIfPoint:
     """网格里的一个整机联动参数组合及其回放结果。
@@ -660,6 +732,49 @@ class MemcgGlobalWhatIfResult:
         实现见 `aggregate_kill_timeline`（每次新建列表与字典）。
         """
         return aggregate_kill_timeline(p.lmkd_kill_records for p in self.points)
+
+    # ---------- 7.34：子网格过滤（按轴取值）与逐条击杀的按点归属 ----------
+    def subset(
+        self,
+        criteria: Optional[Mapping[str, Any]] = None,
+        **kwargs: Any,
+    ) -> "MemcgGlobalWhatIfResult":
+        """按轴取值过滤出子网格（7.34，闭合 7.33 遗留「无按参数过滤子网格视图」）。
+
+        - `criteria`（`轴名 → 取值` 映射）与关键字参数都可用（关键字参数形式如
+          `subset(**{"link.lmkd.min_adj": 800})`）；两边给同一个轴时以关键字参数为准；
+        - 返回**新的** `MemcgGlobalWhatIfResult`：`axis_names` 原样保留；`axis_values` 收窄为该轴在子网格里实际
+          出现过的取值（仍按原 `axis_values` 顺序；被过滤的轴只剩选中的那一个取值）；`points` 保持原网格顺序
+          （点对象不可变，直接复用）；原结果对象不被修改；
+        - 报错都是 `ValueError`：没有任何轴条件（`subset 至少需要一个轴条件`）、轴名无法解析 / 轴不属于本网格
+          （`未知轴 ...`）、取值不在该轴取值序列里（`轴 ... 的取值 ... 不在本网格里（可选: [...]）`）、
+          过滤后没有任何点（`按条件 {...} 过滤后没有任何点`）。实现见模块级 `select_subgrid`。
+        """
+        merged: Dict[str, Any] = {}
+        if criteria is not None:
+            merged.update(criteria)
+        merged.update(kwargs)
+        kept, narrowed = select_subgrid(
+            self.points, self.axis_names, self.axis_values, merged
+        )
+        return MemcgGlobalWhatIfResult(
+            axis_names=self.axis_names, axis_values=narrowed, points=kept
+        )
+
+    def kill_attribution(self) -> List[Dict[str, Any]]:
+        """逐条 LMKD 击杀的按点归属明细（7.34，跨点视图补上「哪个点杀的」）。
+
+        返回按 `points` 顺序 + 点内击杀顺序的列表，每行 `{**point.params, **kill_record_dict(kill)}`（键序 =
+        该点的轴参数 → `KILL_RECORD_KEYS`：`ts_ms / group / pid / name / oom_score_adj / freed_kb / reason`）；
+        没有任何击杀 → `[]`。每次调用都新建字典与列表，改返回值不影响 `points` / 下一次调用。
+        """
+        out: List[Dict[str, Any]] = []
+        for point in self.points:
+            for kill in point.lmkd_kill_records:
+                row: Dict[str, Any] = dict(point.params)
+                row.update(kill_record_dict(kill))
+                out.append(row)
+        return out
 
 
 def run_memcg_global_grid(
