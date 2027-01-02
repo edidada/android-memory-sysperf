@@ -126,6 +126,13 @@
   列按 axes 顺序 product 展开且每个原因对每列补 0、单元格 = 该列所有点该原因次数合计、空阻断 → `{}`；口径与报错见
   `memcg_global_reason_pivot.py` 与 knowledge/04 4.23）；子报告 `subset() / slice_grid()` 的 `grid` 已是子网格，
   透视自动只含子网格的列与阻断；既有口径全部不变。
+- 7.39 阻断原因透视表导出（闭合 7.38 报告遗留「导出层不含 7.38 新增的透视」）——报告新增
+  `export_blocked_reason_pivot(axes, *, fmt="json", indent=2)`：委托 `self.grid.export_blocked_reason_pivot(axes,
+  fmt=fmt, indent=indent)`（`grid` 与 `rows` 1:1，行参数快照不影响透视口径），把 `report.blocked_reason_pivot(axes)`
+  的表按「原因序 × 列序」摊平成记录 `{"reason": 原因, <轴名>: 取值, ..., "count": 计数}` 导出为 JSON 记录数组（空表
+  `"[]\n"`、`indent` 默认 2）或 CSV（表头 `reason,<轴 1>,...,<轴 n>,count` + 每条记录一行，空表只剩表头）；表头与列名用
+  规范网格轴名，`axes` 校验 / 报错与 `blocked_reason_pivot` 一致，`fmt` / `indent` 校验同 7.36 `export`；
+  子报告 `subset() / slice_grid()` 上只含子网格的列与阻断；既有口径全部不变。
 
 注意 `PARETO_METRICS` 默认是 `under_min_peak_kb / compress_ms / swap_cost_some / zram_peak_kb / zram_compress_ms /
 zram_compress_cost_some`（全部越小越好；7.27 把非线性两本账补进默认前沿——未配置 `link.zram_compress` 时它们恒 0.0、
@@ -730,6 +737,24 @@ class MemcgGlobalCostBenefitReport:
         只读，每次调用都新建嵌套字典。
         """
         return self.grid.blocked_reason_pivot(axes)
+
+    # ---------- 7.39：阻断原因透视表的 JSON / CSV 导出 ----------
+    def export_blocked_reason_pivot(
+        self, axes: Sequence[str], *, fmt: str = "json", indent: Optional[int] = 2
+    ) -> str:
+        """把阻断原因透视表 `blocked_reason_pivot(axes)` 导出为 JSON / CSV 文本（7.39，闭合 7.38 报告遗留
+        「导出层只覆盖 5 张跨点视图，不含 7.38 新增的透视」）。
+
+        委托 `self.grid.export_blocked_reason_pivot(axes, fmt=fmt, indent=indent)`（`grid` 与 `rows` 1:1，子报告
+        `subset() / slice_grid()` 的 `grid` 已是子网格）：`axes` 是非空轴名序列，用 `report.axis_names` 的规范网格轴名；
+        透视表按「原因序 × 列序」摊平成记录 `{"reason": 原因, <轴名>: 取值, ..., "count": 计数}`：`fmt="json"` →
+        记录数组文本（`ensure_ascii=False`、末尾 `\n`、空透视表 `"[]\\n"`、`indent` 默认 2）；`fmt="csv"` → 表头
+        `reason,<轴 1>,...,<轴 n>,count` + 每条记录一行（`\n` 换行、最少引号、`None → ""`、`bool → true|false`、
+        tuple·list → `|` 连接，空透视表只剩表头）。只读、不写文件；每原因各列合计 == `report.blocked_reasons()[原因]["steps"]`；
+        `axes` 报错同 `blocked_reason_pivot`，`fmt` / `indent` 报错同 `export`。口径与报错见 `memcg_global_export.py`
+        与 knowledge/04 4.24。
+        """
+        return self.grid.export_blocked_reason_pivot(axes, fmt=fmt, indent=indent)
 
 
 def _row_from_point(

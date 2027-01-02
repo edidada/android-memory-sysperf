@@ -1,4 +1,4 @@
-"""整机联动跨点视图的 JSON / CSV 导出（7.36，闭合 7.35 遗留「跨点视图无 JSON / CSV 导出」）。
+"""整机联动跨点视图的 JSON / CSV 导出（7.36，闭合 7.35 遗留「跨点视图无 JSON / CSV 导出」；7.39 追加阻断原因透视表导出）。
 
 对应知识点：`knowledge/04-cgroup-v1-v2.md` 第 4.21 节（4.18 ~ 4.20 的 5 张跨点视图 + 7.34 的 `subset()` 子网格 / 子报告）。
 
@@ -38,6 +38,33 @@
   `export_all_views(result, fmt=...)` 一次导出 5 张视图（`{kind: text}`，键序 = `VIEW_KINDS`）；
   `export_result_view(result, kind, fmt=...)` 按同名方法取视图再导出（`MemcgGlobalWhatIfResult.export` /
   `MemcgGlobalCostBenefitReport.export` 委托它）。
+
+- 7.39 阻断原因透视表导出（闭合 7.38 报告遗留「导出层不含本轮新增的透视」）——`blocked_reason_pivot(axes)` 的返回值是
+  `原因 → {轴取值元组: 计数}` 的嵌套字典（键是元组，JSON 直接 dumps 会报 `TypeError`），本模块再补一层纯函数：
+  - `pivot_columns(axes)`：透视表列序 `("reason", *axes, "count")`；
+  - `pivot_records(axes, pivot)`：把透视表按「原因序（外层插入顺序）× 列序（内层插入顺序）」摊平成记录列表，
+    每条记录 `{"reason": 原因, <轴名>: 取值, ..., "count": 计数}`（键序 = `pivot_columns(axes)`；元组取值经
+    `_json_ready` 转 list，原生类型保留）；空透视表 → `[]`；不修改入参，每次返回全新列表与字典；
+  - `export_pivot_json(axes, pivot, *, indent=2)`：先校验 `indent`，再导出 JSON 记录数组文本（`ensure_ascii=False`、
+    末尾一个 `\n`、空透视表 `"[]\n"`）；
+  - `export_pivot_csv(axes, pivot)`：首行表头 `reason,<轴 1>,...,<轴 n>,count` + 每条记录一行（`\n` 换行、
+    最少引号；单元格编码沿用 `encode_cell`：`None → ""`、`bool → true|false`、tuple·list → `|` 连接），
+    空透视表只剩表头一行；
+  - `export_pivot(axes, pivot, *, fmt="json", indent=2)`：先校验 `fmt`（`EXPORT_FORMATS`，未知格式同 7.36 文案），
+    `fmt="csv"` → `export_pivot_csv`（忽略 `indent`），其余 → `export_pivot_json`；
+  - 校验（都是 `ValueError`）：
+    - `axes` 是字符串 / 字节：`axes 必须是轴名序列（如 ['link.lmkd.min_adj']），不能只传一个字符串 ...`；
+    - `axes` 是映射：`axes 必须是轴名序列（如 ['link.lmkd.min_adj']），不能传映射 ...`；
+    - `axes` 不可迭代 / 为空：`axes 必须是轴名序列（如 ['link.lmkd.min_adj']），得到 ...` / `透视表导出至少需要一个轴名`；
+    - 轴名不是非空字符串：`轴名必须是非空字符串，得到 ...`；轴名与保留列名冲突：`轴名 'reason' 与保留列名冲突（'reason' / 'count'）`；
+      轴名重复：`axes 不能包含重复轴名: '...'`；
+    - `pivot` 不是映射：`透视表必须是 原因 → {列: 计数} 映射，得到 ...`；某原因的行不是映射：
+      `透视表原因 '...' 的行必须是 列 → 计数 映射，得到 ...`；
+    - 列键不是元组：`透视表列键必须是元组（如 (800,) / (800, 0)），得到 ...`；列键长度与轴数不符：
+      `透视表列键 (800,) 的长度 1 与轴数 2 不符（需要 2 个轴）`；计数不是非负整数（含 bool / float / 负数）：
+      `透视表计数必须是非负整数，得到 ...`；
+    - `indent` 校验沿用 7.36 `_check_indent` 文案；
+  - 不写文件、不做文件 I/O（落盘由调用方决定）；`VIEW_KINDS / export_all_views` 不变（透视需要 `axes`，不进 5 视图清单）。
 
 所有数值都是教学模型的确定性回放结果，不是真机标定。
 """
@@ -85,6 +112,11 @@ BLOCKED_ATTRIBUTION_COLUMNS = ("reason", "blocked_steps")
 
 # CSV 里 list / tuple 单元格的分隔符（如 ts_ms "0|0|1000"、pids "101|102"）
 LIST_JOIN = "|"
+
+# 7.39：透视表导出的固定列名（首列原因、末列计数，中间是各轴取值列）
+PIVOT_REASON_COLUMN = "reason"
+PIVOT_COUNT_COLUMN = "count"
+_PIVOT_RESERVED_COLUMNS: Tuple[str, ...] = (PIVOT_REASON_COLUMN, PIVOT_COUNT_COLUMN)
 
 _FIXED_COLUMNS: Dict[str, Tuple[str, ...]] = {
     "kills_by_pid": KILLS_BY_PID_COLUMNS,
@@ -271,3 +303,117 @@ def export_all_views(
         kind: export_view(kind, result_view(result, kind), fmt=fmt, indent=indent)
         for kind in VIEW_KINDS
     }
+
+
+# ---------------------------------------------------------------------------
+# 7.39：阻断原因透视表（`blocked_reason_pivot(axes)` 的返回值）的 JSON / CSV 导出
+# ---------------------------------------------------------------------------
+
+
+def _pivot_axis_list(axes: Any) -> List[str]:
+    """校验并物化透视表轴名序列：字符串 / 字节 / 映射 / 不可迭代 / 空序列 / 非空字符串 / 保留列名 / 重复都报 `ValueError`。"""
+    if isinstance(axes, (str, bytes)):
+        raise ValueError(
+            f"axes 必须是轴名序列（如 ['link.lmkd.min_adj']），不能只传一个字符串 {axes!r}"
+        )
+    if isinstance(axes, Mapping):
+        raise ValueError(
+            f"axes 必须是轴名序列（如 ['link.lmkd.min_adj']），不能传映射 {axes!r}"
+        )
+    try:
+        axis_list = list(axes)
+    except TypeError:
+        raise ValueError(
+            f"axes 必须是轴名序列（如 ['link.lmkd.min_adj']），得到 {axes!r}"
+        ) from None
+    if not axis_list:
+        raise ValueError("透视表导出至少需要一个轴名")
+    seen: List[str] = []
+    for axis in axis_list:
+        if not isinstance(axis, str) or not axis:
+            raise ValueError(f"轴名必须是非空字符串，得到 {axis!r}")
+        if axis in _PIVOT_RESERVED_COLUMNS:
+            raise ValueError(
+                f"轴名 {axis!r} 与保留列名冲突（{PIVOT_REASON_COLUMN!r} / {PIVOT_COUNT_COLUMN!r}）"
+            )
+        if axis in seen:
+            raise ValueError(f"axes 不能包含重复轴名: {axis!r}")
+        seen.append(axis)
+    return axis_list
+
+
+def pivot_columns(axes: Sequence[str]) -> Tuple[str, ...]:
+    """透视表 CSV 表头 / 记录列序：`("reason", *axes, "count")`（7.39；`axes` 校验同 `pivot_records`）。"""
+    return (PIVOT_REASON_COLUMN, *_pivot_axis_list(axes), PIVOT_COUNT_COLUMN)
+
+
+def pivot_records(axes: Sequence[str], pivot: Any) -> List[Dict[str, Any]]:
+    """把阻断原因透视表 `原因 → {轴取值元组: 计数}` 摊平成记录列表（7.39）。
+
+    - 顺序 = 透视表外层（原因）插入顺序 × 内层（列键）插入顺序（对 `pivot_blocked_reasons` 的返回值就是
+      「原因首次出现先后 × product 列序」）；
+    - 每条记录键序 = `pivot_columns(axes)`：`reason → 各轴名 → count`，轴取值经 `_json_ready`（元组 → list）；
+    - 空透视表 → `[]`；不修改入参，每次返回全新列表与字典；
+    - 校验与报错见模块 docstring（都是 `ValueError`）。
+    """
+    axis_list = _pivot_axis_list(axes)
+    if not isinstance(pivot, Mapping):
+        raise ValueError(
+            f"透视表必须是 原因 → {{列: 计数}} 映射，得到 {type(pivot).__name__}"
+        )
+    records: List[Dict[str, Any]] = []
+    for reason, row in pivot.items():
+        if not isinstance(row, Mapping):
+            raise ValueError(
+                f"透视表原因 {reason!r} 的行必须是 列 → 计数 映射，得到 {type(row).__name__}"
+            )
+        for combo, count in row.items():
+            if not isinstance(combo, tuple):
+                raise ValueError(
+                    f"透视表列键必须是元组（如 (800,) / (800, 0)），得到 {combo!r}"
+                )
+            if len(combo) != len(axis_list):
+                raise ValueError(
+                    f"透视表列键 {combo!r} 的长度 {len(combo)} 与轴数 {len(axis_list)} 不符"
+                    f"（需要 {len(axis_list)} 个轴）"
+                )
+            if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+                raise ValueError(f"透视表计数必须是非负整数，得到 {count!r}")
+            record: Dict[str, Any] = {PIVOT_REASON_COLUMN: _json_ready(reason)}
+            for axis, value in zip(axis_list, combo):
+                record[axis] = _json_ready(value)
+            record[PIVOT_COUNT_COLUMN] = count
+            records.append(record)
+    return records
+
+
+def export_pivot_json(
+    axes: Sequence[str], pivot: Any, *, indent: Optional[int] = 2
+) -> str:
+    """把透视表导出为 JSON 记录数组文本（7.39：先校验 `indent`，`ensure_ascii=False`、末尾 `\\n`、空表 `"[]\\n"`）。"""
+    _check_indent(indent)
+    records = pivot_records(axes, pivot)
+    return json.dumps(records, ensure_ascii=False, indent=indent) + "\n"
+
+
+def export_pivot_csv(axes: Sequence[str], pivot: Any) -> str:
+    """把透视表导出为 CSV 文本（7.39：表头 `reason,<轴...>,count` + 每条记录一行、`\\n` 换行、最少引号、空表只剩表头）。"""
+    axis_list = _pivot_axis_list(axes)
+    records = pivot_records(axis_list, pivot)
+    columns = (PIVOT_REASON_COLUMN, *axis_list, PIVOT_COUNT_COLUMN)
+    buffer = io.StringIO()
+    writer = csv.writer(buffer, lineterminator="\n")
+    writer.writerow(list(columns))
+    for record in records:
+        writer.writerow([encode_cell(record.get(column)) for column in columns])
+    return buffer.getvalue()
+
+
+def export_pivot(
+    axes: Sequence[str], pivot: Any, *, fmt: str = "json", indent: Optional[int] = 2
+) -> str:
+    """按格式导出透视表（7.39）：先校验 `fmt`（`EXPORT_FORMATS`），`csv` → `export_pivot_csv`（忽略 `indent`），其余 → `export_pivot_json`。"""
+    _check_format(fmt)
+    if fmt == "csv":
+        return export_pivot_csv(axes, pivot)
+    return export_pivot_json(axes, pivot, indent=indent)

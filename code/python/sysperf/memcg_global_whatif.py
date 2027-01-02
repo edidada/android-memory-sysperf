@@ -122,12 +122,24 @@
     单元格 = 该原因在该列上所有点的阻断次数合计（`int`）。没有任何阻断 → `{}`；只读、每次新建嵌套字典；报错文案见
     `memcg_global_reason_pivot.py` docstring 与 knowledge/04 4.23；实现是 `memcg_global_reason_pivot.py` 的纯函数
     `pivot_blocked_reasons`（只依赖 `whatif_query.require_axis`，不 import whatif 避免循环依赖）；
+  - **阻断原因透视表的 JSON / CSV 导出（7.39，闭合 7.38 报告遗留「导出层不含 7.38 新增的透视」）**：
+    `MemcgGlobalWhatIfResult.export_blocked_reason_pivot(axes, *, fmt="json", indent=2)` 把 `blocked_reason_pivot(axes)` 的
+    透视表导出成文本——先把透视表按「原因序（外层插入顺序）× 列序（内层插入顺序）」摊平成记录
+    `{"reason": 原因, <轴名>: 取值, ..., "count": 计数}`（键序 = `("reason", *axes, "count")`、元组取值 → 列表）；
+    `fmt="json"` 为记录数组（原生类型保留、`ensure_ascii=False`、默认 2 空格缩进、末尾 `\n`，空透视表 `"[]\n"`）；
+    `fmt="csv"` 为首行表头 `reason,<轴 1>,...,<轴 n>,count` + 每条记录一行（`\n` 换行、最少引号、`None → ""`、
+    `bool → true|false`、tuple·list → `|` 连接，空透视表只剩表头）；`axes` 校验与报错沿用 `blocked_reason_pivot`
+    （单个字符串 / bytes / 映射 / 空序列 / 未知轴 / 无法解析轴 / 归一后重复），表头与列名用归一后的规范轴名
+    （`canonical_global_axis_name`）；实现是 `memcg_global_export.py` 的纯函数（`pivot_columns / pivot_records /
+    export_pivot_json / export_pivot_csv / export_pivot`），只读、不写文件、不碰模拟器；子网格 `subset() / slice_grid()`
+    上只含子网格的列与阻断，`lmkd=None` / 零阻断时导出空透视表文本；不改 5 视图 `export(kind)`；
 - `MemcgGlobalWhatIfResult` 提供 `find / values / best / marginal / pivot / pivot3 / pivot_n / pareto / score / rows`，
   实现全部委托公共模块 `whatif_query.py`（与 `memcg_whatif` / `lmkd_whatif` 共用同一份实现，见 knowledge/12 7.15 节）；
   7.34 另加 `subset`（模块级 `select_subgrid`）与 `kill_attribution`；7.35 另加 `blocked_reasons`（模块级
   `aggregate_blocked_reasons`）与 `blocked_reason_attribution`；7.36 另加 `export`（模块级 `memcg_global_export`）；
   7.37 另加 `slice_grid`（模块级 `memcg_global_slice.slice_points`）；7.38 另加 `blocked_reason_pivot`
-  （模块级 `memcg_global_reason_pivot.pivot_blocked_reasons`）。
+  （模块级 `memcg_global_reason_pivot.pivot_blocked_reasons`）；7.39 另加 `export_blocked_reason_pivot`
+  （模块级 `memcg_global_export.export_pivot`）。
 
 约束（都会抛 `ValueError`，信息里带出错的轴或组合）：
 - `axes` 不能为空；每个轴的取值不能为空；轴名归一后不能重复；总点数不能超过 `max_points`（默认 256）；
@@ -148,7 +160,7 @@ from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Seque
 
 from .memcg import MemcgCharge, MemcgConfig, MemcgGroupConfig, MemcgMember
 from .memcg_global import GlobalLinkConfig, GlobalLinkKill, LinkLmkdConfig, MemcgGlobalLink
-from .memcg_global_export import export_result_view
+from .memcg_global_export import export_pivot, export_result_view
 from .memcg_global_reason_pivot import pivot_blocked_reasons
 from .memcg_global_slice import slice_points
 from .memcg_whatif import flatten_memcg_summary
@@ -979,6 +991,33 @@ class MemcgGlobalWhatIfResult:
             axes,
             canonicalize=canonical_global_axis_name,
         )
+
+    # ---------- 7.39：阻断原因透视表的 JSON / CSV 导出 ----------
+    def export_blocked_reason_pivot(
+        self, axes: Sequence[str], *, fmt: str = "json", indent: Optional[int] = 2
+    ) -> str:
+        """把阻断原因透视表 `blocked_reason_pivot(axes)` 导出为 JSON / CSV 文本（7.39，闭合 7.38 报告遗留
+        「导出层只覆盖 5 张跨点视图，不含 7.38 新增的透视」）。
+
+        - `axes`：非空轴名序列（同 `blocked_reason_pivot`；校验与报错文案完全沿用：单个字符串 / bytes / 映射 / 空序列 /
+          未知轴 / 无法解析轴 / 归一后重复都是 `ValueError`）；表头与记录列名用归一后的规范轴名
+          （`canonical_global_axis_name`，如 `["link.lmkd.min_adj", "link.lmkd.kill_timeout_ms"]`）；
+        - 摊平口径：记录列表按「原因序（透视表外层插入顺序）× 列序（内层插入顺序）」展开，每条记录
+          `{"reason": 原因, <轴 1>: 取值, ..., "count": 计数}`（键序 = `("reason", *axes, "count")`；元组取值 → 列表）；
+        - `fmt="json"`（默认）：记录数组文本（`ensure_ascii=False`、末尾 `\n`，空透视表 `"[]\\n"`，`indent` 默认 2、
+          `None` → 单行紧凑）；`fmt="csv"`：首行表头 `reason,<轴 1>,...,<轴 n>,count` + 每条记录一行（`\n` 换行、
+          最少引号、`None → ""`、`bool → true|false`、tuple·list → `|` 连接，空透视表只剩表头）；
+        - 只读（不改点 / 结果对象）；子网格 `subset() / slice_grid()` 上只含子网格的列与阻断；每原因各列合计 ==
+          `blocked_reasons()[原因]["steps"]`；不改 5 视图 `export(kind)`；
+        - 报错：`fmt` 不是 `"json" / "csv"` → `未知导出格式 ...`；`indent` 非法 → `indent 必须是非负整数或 None，得到 ...`；
+          `axes` 相关 → 同 `blocked_reason_pivot`（先调 `blocked_reason_pivot` 校验并取表）。
+        实现委托模块级 `export_pivot`（见 `memcg_global_export.py` 与 knowledge/04 4.24）。
+        """
+        if not isinstance(axes, (str, bytes, Mapping)):
+            axes = list(axes)
+        table = self.blocked_reason_pivot(axes)
+        canon_axes = [canonical_global_axis_name(raw) for raw in axes]
+        return export_pivot(canon_axes, table, fmt=fmt, indent=indent)
 
 
 def run_memcg_global_grid(
