@@ -755,7 +755,7 @@ def test_export_validation_and_purity():
 
     # ---- indent 校验（非 None、bool、负 int、float 都不行）----
     with pytest.raises(ValueError, match=re.escape("indent 必须是非负整数或 None，得到 -1")):
-        export_json("kills_by_pid", {})
+        export_json("kills_by_pid", {}, indent=-1)
     with pytest.raises(ValueError, match=re.escape("indent 必须是非负整数或 None，得到 True")):
         res.export("kills_by_pid", indent=True)
     with pytest.raises(ValueError, match=re.escape("indent 必须是非负整数或 None，得到 1.5")):
