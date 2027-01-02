@@ -83,6 +83,8 @@ from .memcg_global_filter import (
     MetricCompare,
     MetricContains,
     MetricEndswith,
+    MetricGroupAggregate,
+    MetricGroupWeighted,
     MetricNeg,
     MetricNot,
     MetricQuantile,
@@ -96,6 +98,7 @@ from .memcg_global_filter import (
     describe_where,
     filter_by_metrics,
     narrow_axis_values,
+    point_axis,
 )
 from .reclaim_sim import SimConfig, SimProcess
 from .swapin import SwapInConfig
@@ -441,6 +444,7 @@ class CostBenefitReport:
             list(zip(self.rows, self.grid.points)),
             expr,
             metric_getter=lambda pair, name: _row_metric(pair[0], name),
+            axis_getter=lambda pair, axis: point_axis(pair[1], axis),
         )
         if not kept:
             raise ValueError(

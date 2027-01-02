@@ -167,6 +167,8 @@ from .memcg_global_filter import (
     MetricCompare,
     MetricContains,
     MetricEndswith,
+    MetricGroupAggregate,
+    MetricGroupWeighted,
     MetricNeg,
     MetricNot,
     MetricQuantile,
@@ -181,6 +183,7 @@ from .memcg_global_filter import (
     narrow_axis_values,
     normalize_filter,
     normalize_where,
+    point_axis,
 )
 from .memcg_global_whatif import (
     MemcgGlobalWhatIfPoint,
@@ -674,6 +677,7 @@ class MemcgGlobalCostBenefitReport:
             list(zip(base.rows, base.grid.points)),
             expr,
             metric_getter=lambda pair, name: _view_metric(_row_view(pair[0]), name),
+            axis_getter=lambda pair, axis: point_axis(pair[1], axis),
         )
         if not kept_pairs:
             raise ValueError(

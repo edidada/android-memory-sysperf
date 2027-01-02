@@ -54,6 +54,8 @@ from .memcg_global_filter import (
     MetricCompare,
     MetricContains,
     MetricEndswith,
+    MetricGroupAggregate,
+    MetricGroupWeighted,
     MetricNeg,
     MetricNot,
     MetricQuantile,
@@ -67,6 +69,7 @@ from .memcg_global_filter import (
     describe_where,
     filter_by_metrics,
     narrow_axis_values,
+    point_axis,
 )
 from .memcg_whatif import MemcgWhatIfPoint, MemcgWhatIfResult, canonical_axis_name, run_memcg_grid
 from .whatif_query import (
@@ -339,6 +342,7 @@ class MemcgCostBenefitReport:
             list(zip(self.rows, self.grid.points)),
             expr,
             metric_getter=lambda pair, name: _view_metric(_row_view(pair[0]), name),
+            axis_getter=lambda pair, axis: point_axis(pair[1], axis),
         )
         if not kept:
             raise ValueError(

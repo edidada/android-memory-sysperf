@@ -236,6 +236,36 @@
   `聚合节点 wavg(kills, steps) 不能直接作为过滤条件，请用 MetricCompare 比较`）；六个 `filter_grid` 一行不改即获得加权聚合，
   六个结果类模块（`cost_benefit` / `lmkd_whatif` / `memcg_cost_benefit` / `memcg_global_cost_benefit` / `memcg_global_whatif` /
   `memcg_whatif`）同样导出 `MetricWeighted`；走查 HZ ~ ID 见 knowledge/04 第 4.40 节。
+
+7.56 闭合 7.55 报告 §6 遗留第 1 条前半剩下的「按轴分组聚合」：给跨点聚合补「分区（group-by）窗口」口径 ——
+`MetricGroupAggregate(name, axis, metric)`（`name` ∈ `FILTER_GROUP_AGG_FUNCS`：`min_by / max_by / sum_by / avg_by / count_by /
+median_by / p90_by / std_by / p50_by / p95_by / std_s_by`）与 `MetricGroupWeighted(name, axis, metric, weight)`
+（`name` ∈ `FILTER_GROUP_WEIGHTED_FUNCS`：`wsum_by / wavg_by`）：
+
+- 语义：对候选点集按「点的 `axis` 取值（`point.params[axis]`，默认 `point_axis(point, axis)`，可用 `axis_getter` 覆盖）」分区，
+  同一组的点用与 `MetricAggregate` / `MetricWeighted` **完全相同**的归约口径（共用 `_reduce_aggregate` / `_weighted_point_value`）
+  求一个组值，逐点取值 = 该点所在组的组值（SQL `AVG(x) OVER (PARTITION BY axis)` 式窗口聚合）；候选点集为空时没有任何组，
+  分组聚合返回空表、不报错；分组后 `count_by` 数同组内取值不为 `None` 的点数（空组返回 `0.0`），`std_s_by` 在组内只有 1 个数值时报
+  `分组聚合 'std_s_by' 的指标 'v' 在轴 'g' = 'A' 这一组里只有 1 个数值，样本标准差至少需要 2 个数值（除以 n - 1）`；
+  组内一个数值都没有报 `分组聚合 'avg_by' 的指标 'nil' 在轴 'g' = 'A' 这一组里没有任何数值（共 2 个点）`；
+- 构造校验（`MetricGroupAggregate` = 函数名 → 轴名 → 指标输入 → `count_by` 只收指标名；`MetricGroupWeighted` = 函数名 → 轴名 →
+  指标输入 → 权重算术操作数 → 权重拒嵌套聚合）：未知函数名 `未知分组聚合函数 'avg'（可选: 'min_by', 'max_by', 'sum_by', 'avg_by',
+  'count_by', 'median_by', 'p90_by', 'std_by', 'p50_by', 'p95_by', 'std_s_by'）` / `未知分组加权聚合函数 'wavg'（可选: 'wsum_by',
+  'wavg_by'）`；空轴名 `分组轴名必须是非空字符串，得到 ''`；`count_by` 表达式 `分组聚合函数 'count_by' 只接受指标名，不支持表达式
+  输入，得到 abs(kills)`；权重嵌套 `分组加权聚合的权重不能再嵌套聚合函数，得到 sum(steps)`；
+- 求值：`_group_aggregate_value` / `_group_weighted_value` 按组返回 `{组值: float}` 表（键按首次出现顺序），
+  `compute_aggregates(expr, points, *, metric_getter, axis_getter=None)` 对每个不同分组节点求一次并放进 `aggregates[node]`；
+  `_arith_value(operand, point, metric_getter, aggregates=None, axis_getter=None)` 先经 `axis_getter` 取该点组值再查表；
+  `_eval_node` / `_compare_matches` / `_call_value` 逐层透传 `axis_getter`；`filter_by_metrics(..., axis_getter=None)` 默认
+  `point_axis`（读 `point.params[axis]`），报告类的 `filter_grid` 传 `axis_getter=lambda pair, axis: point_axis(pair[1], axis)`；
+  权重为负 `分组加权聚合 'wavg_by' 的权重不能为负，得到 -1.0`、`wavg_by` 组内 Σ 权重为 0 `分组加权聚合 'wavg_by' 的权重之和为 0，
+  无法求加权平均`；未知轴 `未知分组轴 'nope'（该点有轴: 'g'）`；无 `params` 的点 `点没有分组轴参数（params），无法按轴 'g' 分组（请通过
+  axis_getter 指定）`；不可哈希的轴取值 `分组轴 'g' 的取值 ['x'] 不是可哈希的标量，无法分组`；
+- 描述 `_describe_arith`：`avg_by(g, kills)`、`avg_by(g, (kills - reclaimed))`、`wavg_by(g, kills, steps)`；
+  `_normalize_filter` 拒直接当条件（`聚合节点 avg_by(g, kills) 不能直接作为过滤条件，请用 MetricCompare 比较`）；
+  `_contains_aggregate` / `_check_aggregate_input` / `_check_arith_operand` / `_collect_arith_aggregates` / `_collect_aggregates` /
+  `_arith_value` / `_describe_arith` / `_normalize_filter` 认两类分组节点；六个结果类模块同样导出 `MetricGroupAggregate` 与
+  `MetricGroupWeighted`，三个报告类另导出 `point_axis`；走查 IE ~ II 见 knowledge/04 第 4.41 节。
 """
 from __future__ import annotations
 
@@ -279,6 +309,24 @@ _AGG_PERCENTILES: Dict[str, int] = {"p50": 50, "p90": 90, "p95": 95}
 
 FILTER_WEIGHTED_FUNCS = ("wsum", "wavg")
 """7.55：过滤表达式跨点加权聚合子表达式的函数名（顺序即报错可选列表），用于 `MetricWeighted`：`wsum` = Σ(取值 × 权重)、`wavg` = Σ(取值 × 权重) / Σ 权重。"""
+
+FILTER_GROUP_AGG_FUNCS = (
+    "min_by",
+    "max_by",
+    "sum_by",
+    "avg_by",
+    "count_by",
+    "median_by",
+    "p90_by",
+    "std_by",
+    "p50_by",
+    "p95_by",
+    "std_s_by",
+)
+"""7.56：过滤表达式按轴分组聚合子表达式的函数名（顺序同 `FILTER_AGG_FUNCS`，报错可选列表用），用于 `MetricGroupAggregate`：`avg_by(axis, metric)` = 候选点集里与当前点 `axis` 取值相同的那一组点上求 `avg(metric)`。"""
+
+FILTER_GROUP_WEIGHTED_FUNCS = ("wsum_by", "wavg_by")
+"""7.56：过滤表达式按轴分组加权聚合子表达式的函数名（顺序同 `FILTER_WEIGHTED_FUNCS`），用于 `MetricGroupWeighted`：`wavg_by(axis, metric, weight)` = 同组点上求 `wavg(metric, weight)`。"""
 
 FILTER_MAX_DEPTH = 32
 """7.43：原始写法（映射 / 序列）的逻辑嵌套层数上限，超过报 `指标条件嵌套超过最大深度 32`。"""
@@ -787,10 +835,22 @@ def sugar_matches(actual: Any, node: Any) -> bool:
 
 
 def _check_arith_operand(value: Any) -> None:
-    """校验算术操作数（7.47；7.48 起 `MetricCall` 也算；7.49 起 `MetricAggregate` 也算；7.50 起 `MetricNeg` 也算；7.53 起 `MetricQuantile` 也算；7.55 起 `MetricWeighted` 也算）：
-    非空指标名 / 有限数值（`bool` 不算）/ `MetricBinary` / `MetricCall` / `MetricAggregate` / `MetricNeg` / `MetricQuantile` / `MetricWeighted` 节点，其它一律报错（文案沿用 7.47，
-    不列出 `MetricCall` / `MetricAggregate` / `MetricNeg` / `MetricQuantile` / `MetricWeighted`）。"""
-    if isinstance(value, (MetricBinary, MetricCall, MetricAggregate, MetricNeg, MetricQuantile, MetricWeighted)):
+    """校验算术操作数（7.47；7.48 起 `MetricCall` 也算；7.49 起 `MetricAggregate` 也算；7.50 起 `MetricNeg` 也算；7.53 起 `MetricQuantile` 也算；7.55 起 `MetricWeighted` 也算；7.56 起 `MetricGroupAggregate` / `MetricGroupWeighted` 也算）：
+    非空指标名 / 有限数值（`bool` 不算）/ `MetricBinary` / `MetricCall` / `MetricAggregate` / `MetricNeg` / `MetricQuantile` / `MetricWeighted` / `MetricGroupAggregate` / `MetricGroupWeighted` 节点，其它一律报错（文案沿用 7.47，
+    不列出 `MetricCall` / `MetricAggregate` / `MetricNeg` / `MetricQuantile` / `MetricWeighted` / 两类分组节点）。"""
+    if isinstance(
+        value,
+        (
+            MetricBinary,
+            MetricCall,
+            MetricAggregate,
+            MetricNeg,
+            MetricQuantile,
+            MetricWeighted,
+            MetricGroupAggregate,
+            MetricGroupWeighted,
+        ),
+    ):
         return
     if isinstance(value, str):
         if not value:
@@ -875,8 +935,8 @@ class MetricCall:
 
 
 def _contains_aggregate(node: Any) -> bool:
-    """7.54：聚合输入表达式里是否（递归）出现 `MetricAggregate` / `MetricQuantile`（聚合不能再嵌聚合）；7.55 起 `MetricWeighted` 也算。"""
-    if isinstance(node, (MetricAggregate, MetricQuantile, MetricWeighted)):
+    """7.54：聚合输入表达式里是否（递归）出现 `MetricAggregate` / `MetricQuantile`（聚合不能再嵌聚合）；7.55 起 `MetricWeighted` 也算；7.56 起 `MetricGroupAggregate` / `MetricGroupWeighted` 也算。"""
+    if isinstance(node, (MetricAggregate, MetricQuantile, MetricWeighted, MetricGroupAggregate, MetricGroupWeighted)):
         return True
     if isinstance(node, MetricBinary):
         return _contains_aggregate(node.left) or _contains_aggregate(node.right)
@@ -891,7 +951,7 @@ def _check_aggregate_input(value: Any) -> None:
     """7.54：校验聚合节点的输入 `value` —— 非空指标名，或逐点算术表达式（`MetricBinary` / `MetricCall` / `MetricNeg`）。
 
     - 非空 `str`：指标名（旧口径）；空串报 `聚合函数的指标名必须是非空字符串，得到 ''`；
-    - `MetricAggregate` / `MetricQuantile` / `MetricWeighted`（直接传入，7.55 起含加权聚合）：报 `聚合函数的输入不能再嵌套聚合函数，得到 sum(kills)`；
+    - `MetricAggregate` / `MetricQuantile` / `MetricWeighted`（直接传入，7.55 起含加权聚合；7.56 起含 `MetricGroupAggregate` / `MetricGroupWeighted`）：报 `聚合函数的输入不能再嵌套聚合函数，得到 sum(kills)`；
     - `MetricBinary` / `MetricCall` / `MetricNeg`：表达式里（递归）含聚合节点报同一条文案，否则放行；
     - 其它类型（`None` / 数值 / `bool` / 列表等）：沿用旧文案 `聚合函数的指标名必须是非空字符串，得到 ...`。
     """
@@ -899,7 +959,7 @@ def _check_aggregate_input(value: Any) -> None:
         if not value:
             raise ValueError(f"聚合函数的指标名必须是非空字符串，得到 {value!r}")
         return
-    if isinstance(value, (MetricAggregate, MetricQuantile, MetricWeighted)):
+    if isinstance(value, (MetricAggregate, MetricQuantile, MetricWeighted, MetricGroupAggregate, MetricGroupWeighted)):
         raise ValueError(
             f"聚合函数的输入不能再嵌套聚合函数，得到 {_describe_arith(value)}"
         )
@@ -1025,6 +1085,96 @@ class MetricWeighted:
 
 
 @dataclass(frozen=True)
+class MetricGroupAggregate:
+    """按轴分组聚合子表达式节点（7.56）：`name_by(axis, metric)`，`name_by` ∈ `FILTER_GROUP_AGG_FUNCS`。
+
+    - `name`：分组聚合函数名 `min_by / max_by / sum_by / avg_by / count_by / median_by / p90_by / std_by / p50_by / p95_by / std_s_by`
+      （大小写敏感；未知或非 `str` 报 `未知分组聚合函数 'avg'（可选: 'min_by', 'max_by', 'sum_by', 'avg_by', 'count_by',
+      'median_by', 'p90_by', 'std_by', 'p50_by', 'p95_by', 'std_s_by'）`），语义 = 把同名聚合（去掉 `_by`）作用在**同组**点上；
+    - `axis`：分组轴名（非空字符串，后校验；空串 / 非 `str` 报 `分组轴名必须是非空字符串，得到 ''`），默认经 `point_axis(point, axis)`
+      读 `point.params[axis]`，报告 / 自定义点表可经 `axis_getter(point, axis)` 覆盖；
+    - `metric`：被聚合的指标名 **或逐点算术表达式**（走 `_check_aggregate_input`，与 7.54 ~ 7.55 聚合输入同口径：非空指标名或
+      `MetricBinary` / `MetricCall` / `MetricNeg`，表达式里（递归）出现聚合节点报 `聚合函数的输入不能再嵌套聚合函数，得到 ...`，
+      其它类型报 `聚合函数的指标名必须是非空字符串，得到 ...`）；`count_by` 只接受指标名（表达式报
+      `分组聚合函数 'count_by' 只接受指标名，不支持表达式输入，得到 abs(kills)`，在输入校验之后）；不校验指标 / 轴是否存在
+      （分别由 `metric_getter` / `axis_getter` 判定）；
+    - 语义（求值见 `compute_aggregates` / `_group_aggregate_value`）：在调用时的**候选点集**上按 `axis_getter(point, axis)` 的取值分区
+      （保持首次出现顺序），每组用与 `MetricAggregate` 相同的归约口径（共用 `_reduce_aggregate`）求一个组值，得到
+      `{组值: float}` 表（键按组首次出现顺序）；逐点取值 = 该点所在组的组值（SQL `AVG(x) OVER (PARTITION BY axis)` 式窗口聚合）；
+      候选点集为空时没有任何组，表为 `{}`（不报错）；`count_by` 数同组内取值不为 `None` 的点数（空组 `0.0`）；组内一个数值都没有报
+      `分组聚合 'avg_by' 的指标 'nil' 在轴 'g' = 'A' 这一组里没有任何数值（共 2 个点）`（主语沿用 `_aggregate_subject`）；组内
+      `std_s_by` 只有 1 个数值报 `分组聚合 'std_s_by' 的指标 'v' 在轴 'g' = 'A' 这一组里只有 1 个数值，样本标准差至少需要 2 个数值（除以 n - 1）`；
+      组内 `bool` / 非数值 / `NaN` / 表达式遇 `None` 沿用 7.47 ~ 7.54 文案（不加分组前缀）；轴取值不可哈希报
+      `分组轴 'g' 的取值 ['x'] 不是可哈希的标量，无法分组`；
+    - 描述（`_describe_arith`）：`名(轴, 输入描述)`（如 `avg_by(group.bg.high_kb, kills)`、`sum_by(g, (kills - reclaimed))`）；
+    - `MetricGroupAggregate` 只是数值操作数，**不能直接当过滤条件**（`normalize_filter` 报
+      `聚合节点 avg_by(g, kills) 不能直接作为过滤条件，请用 MetricCompare 比较`），请放进 `MetricCompare` 的一侧。
+    """
+
+    name: str
+    axis: str
+    metric: Any
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.name, str) or self.name not in FILTER_GROUP_AGG_FUNCS:
+            raise ValueError(
+                "未知分组聚合函数 "
+                f"{self.name!r}（可选: {', '.join(repr(n) for n in FILTER_GROUP_AGG_FUNCS)}）"
+            )
+        if not isinstance(self.axis, str) or not self.axis:
+            raise ValueError(f"分组轴名必须是非空字符串，得到 {self.axis!r}")
+        _check_aggregate_input(self.metric)
+        if self.name == "count_by" and not isinstance(self.metric, str):
+            raise ValueError(
+                "分组聚合函数 'count_by' 只接受指标名，不支持表达式输入，"
+                f"得到 {_describe_arith(self.metric)}"
+            )
+
+
+@dataclass(frozen=True)
+class MetricGroupWeighted:
+    """按轴分组加权聚合子表达式节点（7.56）：`name_by(axis, metric, weight)`，`name_by` ∈ `FILTER_GROUP_WEIGHTED_FUNCS`。
+
+    - `name`：分组加权聚合函数名 `wsum_by`（同组 Σ(取值 × 权重)）/ `wavg_by`（同组 Σ(取值 × 权重) / Σ 权重），大小写敏感；
+      未知或非 `str` 报 `未知分组加权聚合函数 'wavg'（可选: 'wsum_by', 'wavg_by'）`；
+    - `axis`：分组轴名（非空字符串，后校验；报 `分组轴名必须是非空字符串，得到 ''`），口径同 `MetricGroupAggregate`；
+    - `metric`：被加权的取值 —— 非空指标名或逐点算术表达式（走 `_check_aggregate_input`，不能再嵌聚合）；
+    - `weight`：权重 —— 算术操作数（非空指标名 / 有限数值 / 逐点算术表达式，走 `_check_arith_operand`，报错文案沿用 7.47），
+      但**不能再嵌套聚合节点**（递归含 `MetricAggregate` / `MetricQuantile` / `MetricWeighted` / 两类分组节点报
+      `分组加权聚合的权重不能再嵌套聚合函数，得到 sum(steps)`）；构造顺序 = 函数名 → 轴名 → `metric` → `weight` 算术操作数 → 权重拒嵌套；
+    - 语义（求值见 `compute_aggregates` / `_group_weighted_value`）：按 `axis_getter(point, axis)` 的取值对候选点集分区，每组用与
+      `MetricWeighted` 相同的逐点口径（共用 `_weighted_point_value`：指标名取值 `None` 整点跳过、表达式取值与权重遇 `None` 报错
+      不跳过）求组值，返回 `{组值: float}` 表（键按组首次出现顺序）；逐点取值 = 所在组的组值；`name` 为 `wavg_by` 时组内权重 `< 0` 报
+      `分组加权聚合 'wavg_by' 的权重不能为负，得到 -1.0`，组内 Σ 权重为 0 报 `分组加权聚合 'wavg_by' 的权重之和为 0，无法求加权平均`，
+      `wsum_by` 组内权重全 0 返回 `0.0`；组内一个有效点都没有报
+      `分组聚合 'wavg_by' 的指标 'nil' 在轴 'g' = 'B' 这一组里没有任何数值（共 2 个点）`；候选点集为空时表为 `{}`（不报错）；
+    - 描述（`_describe_arith`）：`名(轴, 取值描述, 权重描述)`（如 `wavg_by(g, kills, steps)`）；
+    - `MetricGroupWeighted` 只是数值操作数，**不能直接当过滤条件**（`normalize_filter` 报
+      `聚合节点 wavg_by(g, kills, steps) 不能直接作为过滤条件，请用 MetricCompare 比较`），请放进 `MetricCompare` 的一侧。
+    """
+
+    name: str
+    axis: str
+    metric: Any
+    weight: Any
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.name, str) or self.name not in FILTER_GROUP_WEIGHTED_FUNCS:
+            raise ValueError(
+                "未知分组加权聚合函数 "
+                f"{self.name!r}（可选: {', '.join(repr(n) for n in FILTER_GROUP_WEIGHTED_FUNCS)}）"
+            )
+        if not isinstance(self.axis, str) or not self.axis:
+            raise ValueError(f"分组轴名必须是非空字符串，得到 {self.axis!r}")
+        _check_aggregate_input(self.metric)
+        _check_arith_operand(self.weight)
+        if _contains_aggregate(self.weight):
+            raise ValueError(
+                f"分组加权聚合的权重不能再嵌套聚合函数，得到 {_describe_arith(self.weight)}"
+            )
+
+
+@dataclass(frozen=True)
 class MetricNeg:
     """一元负号算术子表达式节点（7.50）：`-operand`。
 
@@ -1078,17 +1228,24 @@ def _arith_value(
     operand: Any,
     point: Any,
     metric_getter: Callable[[Any, str], Any],
-    aggregates: Optional[Mapping[Any, float]] = None,
+    aggregates: Optional[Mapping[Any, Any]] = None,
+    axis_getter: Optional[Callable[[Any, str], Any]] = None,
 ) -> float:
-    """求算术操作数在 `point` 上的数值（7.47；7.48 起支持 `MetricCall`；7.49 起支持 `MetricAggregate`；7.50 起支持 `MetricNeg`；7.53 起支持 `MetricQuantile`；7.55 起支持 `MetricWeighted`）。
+    """求算术操作数在 `point` 上的数值（7.47；7.48 起支持 `MetricCall`；7.49 起支持 `MetricAggregate`；7.50 起支持 `MetricNeg`；7.53 起支持 `MetricQuantile`；7.55 起支持 `MetricWeighted`；7.56 起支持 `MetricGroupAggregate` / `MetricGroupWeighted`）。
 
     - `MetricAggregate` / `MetricQuantile` / `MetricWeighted`：从 `aggregates`（候选点集上由 `compute_aggregates` 预先求出的 `节点 → float`）取值，
       不依赖 `point`；没有求值上下文（`aggregates is None` 或不含该节点）报
       `聚合函数 avg(kills) 需要在候选点集上求值（请通过 filter_by_metrics / compute_aggregates 使用）`（`MetricQuantile` 则是
       `聚合函数 quantile(kills, 90) 需要在候选点集上求值（...）`）；7.54 起这两个节点的输入可以是逐点表达式（`MetricBinary` /
       `MetricCall` / `MetricNeg`，不含聚合），由 `_collect_operand_numbers` 在每个候选点上调用本函数求值（`aggregates=None`）；
-    - `MetricCall`：交给 `_call_value`（实参先左后右求值，左侧报错优先，再按函数名计算；`aggregates` 逐层透传）；
-    - `MetricNeg`：先按 `operand` 求成 `float` 再取相反数（7.50；`aggregates` 逐层透传，`-avg(kills)` 先求聚合再取负）；
+    - `MetricGroupAggregate` / `MetricGroupWeighted`（7.56）：`aggregates[operand]` 是 `compute_aggregates` 预先求出的
+      `{轴取值: 组值}` 表；没有求值上下文（`aggregates is None` 或不含该节点）报 `分组聚合 avg_by(g, kills) 需要在候选点集上求值
+      （请通过 filter_by_metrics / compute_aggregates 使用）`，有表但没有 `axis_getter` 报 `分组聚合 avg_by(g, kills) 需要在带分组轴的
+      上下文里求值（请通过 filter_by_metrics / compute_aggregates 使用）`，再经 `axis_getter(point, operand.axis)` 取该点所在组的
+      组值（组不在表里报 `分组聚合 avg_by(g, kills) 的轴 'g' 取值 'Z' 不在候选点集里`）；`axis_getter` 由 `filter_by_metrics` /
+      `_eval_node` / `_compare_matches` / `_call_value` 逐层透传；
+    - `MetricCall`：交给 `_call_value`（实参先左后右求值，左侧报错优先，再按函数名计算；`aggregates` / `axis_getter` 逐层透传）；
+    - `MetricNeg`：先按 `operand` 求成 `float` 再取相反数（7.50；`aggregates` / `axis_getter` 逐层透传，`-avg(kills)` 先求聚合再取负）；
     - `MetricBinary`：先求左再求右（左操作数的报错优先），`/` 且右侧数值 == 0 报 `算术表达式除数不能为 0`；`%` 且右侧
       数值 == 0 报 `算术表达式取模的除数不能为 0`（结果符号跟随除数）；`**` 交给 `_power_value`（0 取负数次幂 /
       复数结果 / 溢出各有专属 `ValueError`）；
@@ -1097,6 +1254,25 @@ def _arith_value(
       `指标 '...' 的取值 'x' 不是数值，不能用算术表达式`；`NaN` → `指标 '...' 在该点为 NaN，不能用于算术表达式`；
     - 数值常量（构造期已校验有限）→ `float(operand)`。
     """
+    if isinstance(operand, (MetricGroupAggregate, MetricGroupWeighted)):
+        described = _describe_arith(operand)
+        if aggregates is None or operand not in aggregates:
+            raise ValueError(
+                f"分组聚合 {described} 需要在候选点集上求值"
+                "（请通过 filter_by_metrics / compute_aggregates 使用）"
+            )
+        if axis_getter is None:
+            raise ValueError(
+                f"分组聚合 {described} 需要在带分组轴的上下文里求值"
+                "（请通过 filter_by_metrics / compute_aggregates 使用）"
+            )
+        table = aggregates[operand]
+        key = axis_getter(point, operand.axis)
+        if key not in table:
+            raise ValueError(
+                f"分组聚合 {described} 的轴 {operand.axis!r} 取值 {key!r} 不在候选点集里"
+            )
+        return table[key]
     if isinstance(operand, (MetricAggregate, MetricQuantile, MetricWeighted)):
         if aggregates is None or operand not in aggregates:
             raise ValueError(
@@ -1105,12 +1281,12 @@ def _arith_value(
             )
         return aggregates[operand]
     if isinstance(operand, MetricCall):
-        return _call_value(operand, point, metric_getter, aggregates)
+        return _call_value(operand, point, metric_getter, aggregates, axis_getter)
     if isinstance(operand, MetricNeg):
-        return -_arith_value(operand.operand, point, metric_getter, aggregates)
+        return -_arith_value(operand.operand, point, metric_getter, aggregates, axis_getter)
     if isinstance(operand, MetricBinary):
-        left = _arith_value(operand.left, point, metric_getter, aggregates)
-        right = _arith_value(operand.right, point, metric_getter, aggregates)
+        left = _arith_value(operand.left, point, metric_getter, aggregates, axis_getter)
+        right = _arith_value(operand.right, point, metric_getter, aggregates, axis_getter)
         if operand.op == "+":
             return left + right
         if operand.op == "-":
@@ -1173,16 +1349,17 @@ def _call_value(
     call: MetricCall,
     point: Any,
     metric_getter: Callable[[Any, str], Any],
-    aggregates: Optional[Mapping[Any, float]] = None,
+    aggregates: Optional[Mapping[Any, Any]] = None,
+    axis_getter: Optional[Callable[[Any, str], Any]] = None,
 ) -> float:
-    """求标量函数子表达式 `MetricCall` 在 `point` 上的数值（7.48；7.49 起 `aggregates` 逐层透传给 `_arith_value`）。
+    """求标量函数子表达式 `MetricCall` 在 `point` 上的数值（7.48；7.49 起 `aggregates` 逐层透传给 `_arith_value`；7.56 起 `axis_getter` 也逐层透传）。
 
     实参先左后右递归 `_arith_value` 求成 `float`（左侧报错优先），再按 `call.name` 计算：`abs` / `round`（Python
     内置 round 的银行家舍入，`float(round(x))`）/ `floor` / `ceil` / `sqrt`（负数报
     `算术函数 'sqrt' 的参数不能为负，得到 ...`）/ `min` / `max` / `clamp`（`lo > hi` 报
     `算术函数 'clamp' 的下界 ... 不能大于上界 ...`）。
     """
-    values = [_arith_value(arg, point, metric_getter, aggregates) for arg in call.args]
+    values = [_arith_value(arg, point, metric_getter, aggregates, axis_getter) for arg in call.args]
     name = call.name
     if name == "abs":
         return abs(values[0])
@@ -1268,6 +1445,56 @@ def _aggregate_subject(metric: Any) -> str:
     return f"表达式 {_describe_arith(metric)}"
 
 
+def point_axis(point: Any, axis: str) -> Any:
+    """读取点在分组轴 `axis` 上的取值（7.56）：`filter_by_metrics` / `compute_aggregates` 的默认 `axis_getter`。
+
+    - 取 `point.params[axis]`（`params` 需是 `Mapping`，与 `narrow_axis_values` 读 `point.params[轴名]` 同口径）；
+    - 点没有 `params` 映射报 `点没有分组轴参数（params），无法按轴 'g' 分组（请通过 axis_getter 指定）`；
+    - `params` 里没有该轴报 `未知分组轴 'nope'（该点有轴: 'n', 'g', 'h'）`（按 `params` 键顺序列出）；
+    - 报告类（`cost_benefit` / `memcg_cost_benefit` / `memcg_global_cost_benefit`）的 `filter_grid` 把 `(行, 点)` 对传给
+      `filter_by_metrics`，以 `axis_getter=lambda pair, axis: point_axis(pair[1], axis)` 复用本函数读点上的轴取值。
+    """
+    params = getattr(point, "params", None)
+    if not isinstance(params, Mapping):
+        raise ValueError(
+            f"点没有分组轴参数（params），无法按轴 {axis!r} 分组（请通过 axis_getter 指定）"
+        )
+    if axis not in params:
+        available = ", ".join(repr(key) for key in params)
+        raise ValueError(f"未知分组轴 {axis!r}（该点有轴: {available}）")
+    return params[axis]
+
+
+def _group_label(axis: str, key: Any) -> str:
+    """7.56：分组聚合报错文案里的组标签 —— `轴 'g' = 'A' 这一组`。"""
+    return f"轴 {axis!r} = {key!r} 这一组"
+
+
+def _partition_by_axis(
+    points: Sequence[Any],
+    axis: str,
+    axis_getter: Callable[[Any, str], Any],
+) -> Dict[Any, List[Any]]:
+    """7.56：按 `axis_getter(point, axis)` 的取值把候选点集分区（字典保序：键按组首次出现顺序、组内按候选点顺序）。
+
+    轴取值不可哈希（如 `list` / `dict`）报 `分组轴 'g' 的取值 ['x'] 不是可哈希的标量，无法分组`。
+    """
+    groups: Dict[Any, List[Any]] = {}
+    for point in points:
+        key = axis_getter(point, axis)
+        try:
+            bucket = groups.get(key)
+            if bucket is None:
+                groups[key] = [point]
+            else:
+                bucket.append(point)
+        except TypeError:
+            raise ValueError(
+                f"分组轴 {axis!r} 的取值 {key!r} 不是可哈希的标量，无法分组"
+            ) from None
+    return groups
+
+
 def _collect_operand_numbers(
     value: Any,
     points: Sequence[Any],
@@ -1346,34 +1573,77 @@ def _aggregate_value(
             f"聚合函数 {node.name!r} 的{_aggregate_subject(node.metric)} 在候选点集里没有任何数值"
             f"（共 {len(points)} 个点）"
         )
-    if node.name == "min":
+    if node.name == "std_s" and len(numbers) < 2:
+        raise ValueError(
+            f"聚合函数 {node.name!r} 的{_aggregate_subject(node.metric)} 只有 {len(numbers)} 个数值，"
+            "样本标准差至少需要 2 个数值（除以 n - 1）"
+        )
+    return _reduce_aggregate(node.name, numbers)
+
+
+def _reduce_aggregate(name: str, numbers: Sequence[float]) -> float:
+    """对非空数值序列 `numbers` 按聚合函数名 `name`（`FILTER_AGG_FUNCS` 去掉 `count`）归约成 `float`（7.56 从 `_aggregate_value`
+    抽出，由 `_aggregate_value` 与 `_group_aggregate_value` 共用；口径与 7.49 ~ 7.52 逐字一致，调用方保证 `numbers` 非空且
+    `std_s` 至少 2 个数值）：
+
+    - `min` / `max` / `sum` / `avg`（= `sum / 个数`）；
+    - `median`：升序排序（不改 `numbers`）后奇数个取正中 `ordered[n // 2]`、偶数个取 `(ordered[n // 2 - 1] + ordered[n // 2]) / 2.0`；
+    - `p50` / `p90` / `p95`：`nearest_rank_percentile(numbers, q)`（`rank = (q * n + 99) // 100`）；
+    - `std` / `std_s`：`mean = total / n`、`math.sqrt(sum((x - mean) ** 2 for x in numbers) / n)`（总体）/ `... / (n - 1)`（样本）。
+    """
+    if name == "min":
         return min(numbers)
-    if node.name == "max":
+    if name == "max":
         return max(numbers)
     total = sum(numbers)
     n = len(numbers)
-    if node.name == "sum":
+    if name == "sum":
         return total
-    if node.name == "avg":
+    if name == "avg":
         return total / n
-    if node.name == "median":
+    if name == "median":
         ordered = sorted(numbers)
         mid = n // 2
         if n % 2 == 1:
             return ordered[mid]
         return (ordered[mid - 1] + ordered[mid]) / 2.0
-    percentile_q = _AGG_PERCENTILES.get(node.name)
+    percentile_q = _AGG_PERCENTILES.get(name)
     if percentile_q is not None:
         return nearest_rank_percentile(numbers, percentile_q)
     mean = total / n
-    if node.name == "std_s":
-        if n < 2:
-            raise ValueError(
-                f"聚合函数 {node.name!r} 的{_aggregate_subject(node.metric)} 只有 {n} 个数值，"
-                "样本标准差至少需要 2 个数值（除以 n - 1）"
-            )
+    if name == "std_s":
         return math.sqrt(sum((x - mean) ** 2 for x in numbers) / (n - 1))
     return math.sqrt(sum((x - mean) ** 2 for x in numbers) / n)
+
+
+def _weighted_point_value(
+    metric: Any,
+    point: Any,
+    metric_getter: Callable[[Any, str], Any],
+) -> Optional[float]:
+    """加权聚合的逐点取值（7.56 从 `_weighted_value` 抽出，由 `_weighted_value` 与 `_group_weighted_value` 共用）。
+
+    - `metric` 为指标名（`str`）：经 `metric_getter` 取值，`None` → 返回 `None`（调用方整点跳过、不求权重）；`bool` 报
+      `指标 'flag' 的取值 True 是 bool，不能用算术表达式`、非数值报 `指标 'text' 的取值 'x' 不是数值，不能用算术表达式`、
+      `NaN` 报 `指标 'nan' 在该点为 NaN，不能用于算术表达式`（7.47 文案逐字不变）；否则返回 `float(actual)`；
+    - `metric` 为逐点算术表达式：`_arith_value(metric, point, metric_getter)`（`aggregates=None`，遇 `None` 报错不跳过）。
+    """
+    if isinstance(metric, str):
+        actual = metric_getter(point, metric)
+        if actual is None:
+            return None
+        if isinstance(actual, bool):
+            raise ValueError(
+                f"指标 {metric!r} 的取值 {actual!r} 是 bool，不能用算术表达式"
+            )
+        if not isinstance(actual, (int, float)):
+            raise ValueError(
+                f"指标 {metric!r} 的取值 {actual!r} 不是数值，不能用算术表达式"
+            )
+        if isinstance(actual, float) and math.isnan(actual):
+            raise ValueError(f"指标 {metric!r} 在该点为 NaN，不能用于算术表达式")
+        return float(actual)
+    return _arith_value(metric, point, metric_getter)
 
 
 def _weighted_value(
@@ -1381,11 +1651,11 @@ def _weighted_value(
     points: Sequence[Any],
     metric_getter: Callable[[Any, str], Any],
 ) -> float:
-    """在候选点集 `points` 上求一个 `MetricWeighted` 的值（7.55，由 `compute_aggregates` 调用）。
+    """在候选点集 `points` 上求一个 `MetricWeighted` 的值（7.55，由 `compute_aggregates` 调用；7.56 起逐点取值抽到 `_weighted_point_value`）。
 
-    - 逐点先算取值：`node.metric` 为指标名（`str`）时经 `metric_getter` 取值，取值为 `None` 的整点被跳过（不求权重），
-      `bool` / 非数值 / `NaN` 沿用 7.47 文案（`指标 'flag' 的取值 True 是 bool，不能用算术表达式` 等）；`node.metric` 为逐点算术表达式时
-      逐点走 `_arith_value`（`aggregates=None`），遇 `None` 报错不跳过；
+    - 逐点先算取值（`_weighted_point_value`）：`node.metric` 为指标名（`str`）时经 `metric_getter` 取值，取值为 `None` 的整点被跳过
+      （不求权重），`bool` / 非数值 / `NaN` 沿用 7.47 文案（`指标 'flag' 的取值 True 是 bool，不能用算术表达式` 等）；
+      `node.metric` 为逐点算术表达式时逐点走 `_arith_value`（`aggregates=None`），遇 `None` 报错不跳过；
     - 再算权重：`_arith_value(node.weight, point, metric_getter)`（指标名权重遇 `None` / `bool` / 非数值 / `NaN` 一律报错不跳过）；
       权重为负报 `加权聚合 'wavg' 的权重不能为负，得到 -1.0`；
     - 一个有效点都没有报 `聚合函数 'wavg' 的指标 'nil' 在候选点集里没有任何数值（共 2 个点）`（主语沿用 `_aggregate_subject`）；
@@ -1396,23 +1666,9 @@ def _weighted_value(
     weight_total = 0.0
     count = 0
     for point in points:
-        if isinstance(node.metric, str):
-            actual = metric_getter(point, node.metric)
-            if actual is None:
-                continue
-            if isinstance(actual, bool):
-                raise ValueError(
-                    f"指标 {node.metric!r} 的取值 {actual!r} 是 bool，不能用算术表达式"
-                )
-            if not isinstance(actual, (int, float)):
-                raise ValueError(
-                    f"指标 {node.metric!r} 的取值 {actual!r} 不是数值，不能用算术表达式"
-                )
-            if isinstance(actual, float) and math.isnan(actual):
-                raise ValueError(f"指标 {node.metric!r} 在该点为 NaN，不能用于算术表达式")
-            value = float(actual)
-        else:
-            value = _arith_value(node.metric, point, metric_getter)
+        value = _weighted_point_value(node.metric, point, metric_getter)
+        if value is None:
+            continue
         weight = _arith_value(node.weight, point, metric_getter)
         if weight < 0:
             raise ValueError(f"加权聚合 {node.name!r} 的权重不能为负，得到 {weight!r}")
@@ -1431,10 +1687,100 @@ def _weighted_value(
     return weighted_sum / weight_total
 
 
+def _group_aggregate_value(
+    node: MetricGroupAggregate,
+    points: Sequence[Any],
+    metric_getter: Callable[[Any, str], Any],
+    axis_getter: Callable[[Any, str], Any],
+) -> Dict[Any, float]:
+    """在候选点集 `points` 上按轴分组求一个 `MetricGroupAggregate` 的组值表（7.56，由 `compute_aggregates` 调用）。
+
+    - 先经 `_partition_by_axis(points, node.axis, axis_getter)` 分区（键按组首次出现顺序、组内按候选点顺序）；候选点集为空时
+      没有任何组、返回 `{}`（不报错）；
+    - `count_by`：每组数取值不为 `None` 的点数（不要求数值，空组 `0.0`），任何取值错误原样抛出（走 `metric_getter` 一次 / 点）；
+    - 其余 `*_by`：每组按同名聚合（去掉 `_by`）口径，经 `_collect_operand_numbers` 收集组内数值（`None` 跳过、表达式遇 `None`
+      报错不跳过、`bool` / 非数值 / `NaN` 沿用 7.47 文案不加分组前缀），组内一个数值都没有报
+      `分组聚合 'avg_by' 的指标 'nil' 在轴 'g' = 'A' 这一组里没有任何数值（共 2 个点）`，`std_s_by` 组内只有 1 个数值报
+      `分组聚合 'std_s_by' 的指标 'v' 在轴 'g' = 'A' 这一组里只有 1 个数值，样本标准差至少需要 2 个数值（除以 n - 1）`，
+      否则交给 `_reduce_aggregate(name[:-3], numbers)`（与 `_aggregate_value` 共用同一归约函数，数值口径逐字一致）。
+    """
+    groups = _partition_by_axis(points, node.axis, axis_getter)
+    out: Dict[Any, float] = {}
+    base = node.name[: -len("_by")]
+    if base == "count":
+        for key, group_points in groups.items():
+            out[key] = float(
+                sum(1 for point in group_points if metric_getter(point, node.metric) is not None)
+            )
+        return out
+    for key, group_points in groups.items():
+        numbers = _collect_operand_numbers(node.metric, group_points, metric_getter)
+        if not numbers:
+            raise ValueError(
+                f"分组聚合 {node.name!r} 的{_aggregate_subject(node.metric)} 在{_group_label(node.axis, key)}里没有任何数值"
+                f"（共 {len(group_points)} 个点）"
+            )
+        if base == "std_s" and len(numbers) < 2:
+            raise ValueError(
+                f"分组聚合 {node.name!r} 的{_aggregate_subject(node.metric)} 在{_group_label(node.axis, key)}里只有 "
+                f"{len(numbers)} 个数值，样本标准差至少需要 2 个数值（除以 n - 1）"
+            )
+        out[key] = _reduce_aggregate(base, numbers)
+    return out
+
+
+def _group_weighted_value(
+    node: MetricGroupWeighted,
+    points: Sequence[Any],
+    metric_getter: Callable[[Any, str], Any],
+    axis_getter: Callable[[Any, str], Any],
+) -> Dict[Any, float]:
+    """在候选点集 `points` 上按轴分组求一个 `MetricGroupWeighted` 的组值表（7.56，由 `compute_aggregates` 调用）。
+
+    - 先经 `_partition_by_axis(points, node.axis, axis_getter)` 分区；候选点集为空时返回 `{}`（不报错）；
+    - 每组逐点沿用 `_weighted_value` 的口径：取值走 `_weighted_point_value`（指标名取值 `None` 的整点跳过、不求权重；表达式
+      取值遇 `None` 报错不跳过），权重走 `_arith_value(node.weight, point, metric_getter)`（遇 `None` / `bool` / 非数值 /
+      `NaN` 一律报错不跳过）；权重 `< 0` 报 `分组加权聚合 'wavg_by' 的权重不能为负，得到 -1.0`（`wsum_by` 报 `'wsum_by'` 文案）；
+    - 组内一个有效点都没有报 `分组聚合 'wavg_by' 的指标 'nil' 在轴 'g' = 'B' 这一组里没有任何数值（共 2 个点）`（主语沿用
+      `_aggregate_subject`）；`wsum_by` 返回组内 `Σ(取值 × 权重)`（权重全 0 为 `0.0`）；`wavg_by` 在组内 `Σ 权重 == 0` 报
+      `分组加权聚合 'wavg_by' 的权重之和为 0，无法求加权平均`，否则返回组内 `Σ(取值 × 权重) / Σ 权重`。
+    """
+    groups = _partition_by_axis(points, node.axis, axis_getter)
+    out: Dict[Any, float] = {}
+    for key, group_points in groups.items():
+        weighted_sum = 0.0
+        weight_total = 0.0
+        count = 0
+        for point in group_points:
+            value = _weighted_point_value(node.metric, point, metric_getter)
+            if value is None:
+                continue
+            weight = _arith_value(node.weight, point, metric_getter)
+            if weight < 0:
+                raise ValueError(
+                    f"分组加权聚合 {node.name!r} 的权重不能为负，得到 {weight!r}"
+                )
+            weighted_sum += value * weight
+            weight_total += weight
+            count += 1
+        if count == 0:
+            raise ValueError(
+                f"分组聚合 {node.name!r} 的{_aggregate_subject(node.metric)} 在{_group_label(node.axis, key)}里没有任何数值"
+                f"（共 {len(group_points)} 个点）"
+            )
+        if node.name == "wsum_by":
+            out[key] = weighted_sum
+            continue
+        if weight_total == 0.0:
+            raise ValueError(f"分组加权聚合 {node.name!r} 的权重之和为 0，无法求加权平均")
+        out[key] = weighted_sum / weight_total
+    return out
+
+
 def _collect_arith_aggregates(operand: Any, out: List[Any]) -> None:
-    """按先左后右顺序收集算术操作数里的 `MetricAggregate` / `MetricQuantile` / `MetricWeighted`（去重、保持首次出现的顺序，7.49；7.50 起递归进
-    `MetricNeg.operand`；7.53 起也收集 `MetricQuantile`；7.55 起也收集 `MetricWeighted`）。"""
-    if isinstance(operand, (MetricAggregate, MetricQuantile, MetricWeighted)):
+    """按先左后右顺序收集算术操作数里的 `MetricAggregate` / `MetricQuantile` / `MetricWeighted` / `MetricGroupAggregate` / `MetricGroupWeighted`（去重、保持首次出现的顺序，7.49；7.50 起递归进
+    `MetricNeg.operand`；7.53 起也收集 `MetricQuantile`；7.55 起也收集 `MetricWeighted`；7.56 起也收集两类分组节点）。"""
+    if isinstance(operand, (MetricAggregate, MetricQuantile, MetricWeighted, MetricGroupAggregate, MetricGroupWeighted)):
         if operand not in out:
             out.append(operand)
     elif isinstance(operand, MetricBinary):
@@ -1448,7 +1794,7 @@ def _collect_arith_aggregates(operand: Any, out: List[Any]) -> None:
 
 
 def _collect_aggregates(node: Any, out: List[Any]) -> None:
-    """收集归一后的过滤表达式里的全部 `MetricAggregate` / `MetricQuantile` / `MetricWeighted`（`MetricCompare` 两侧 + 逻辑节点递归，7.49；7.53 起两类节点都收集；7.55 起含 `MetricWeighted`）。"""
+    """收集归一后的过滤表达式里的全部五类聚合节点（`MetricAggregate` / `MetricQuantile` / `MetricWeighted` / `MetricGroupAggregate` / `MetricGroupWeighted`；`MetricCompare` 两侧 + 逻辑节点递归，7.49；7.53 起两类节点都收集；7.55 起含 `MetricWeighted`；7.56 起含两类分组节点）。"""
     if isinstance(node, MetricCompare):
         _collect_arith_aggregates(node.left, out)
         _collect_arith_aggregates(node.right, out)
@@ -1464,20 +1810,28 @@ def compute_aggregates(
     points: Iterable[Any],
     *,
     metric_getter: Callable[[Any, str], Any],
-) -> Dict[Any, float]:
-    """在候选点集 `points` 上预先求出过滤表达式 `expr` 里全部 `MetricAggregate` / `MetricQuantile` / `MetricWeighted` 节点的值（7.49；7.53 起含 `MetricQuantile`；7.55 起含 `MetricWeighted`，求值见 `_weighted_value`）。
+    axis_getter: Optional[Callable[[Any, str], Any]] = None,
+) -> Dict[Any, Any]:
+    """在候选点集 `points` 上预先求出过滤表达式 `expr` 里全部聚合节点（`MetricAggregate` / `MetricQuantile` / `MetricWeighted` /
+    `MetricGroupAggregate` / `MetricGroupWeighted`）的值（7.49；7.53 起含 `MetricQuantile`；7.55 起含 `MetricWeighted`，求值见 `_weighted_value`；
+    7.56 起含两类分组节点，求值见 `_group_aggregate_value` / `_group_weighted_value`）。
 
     - `expr` 先经 `normalize_filter` 归一（`None` / 空 → `{}`）；按表达式先左后右首次出现的顺序逐个求值
-      （某个聚合求值报错时，先出现的先报），返回 `节点 → float` 字典；返回的字典供 `filter_by_metrics` 逐点过滤时
-      透传（`_arith_value` / `_call_value` / `_compare_matches` / `_eval_node` 的 `aggregates` 参数）；
+      （某个聚合求值报错时，先出现的先报），返回 `节点 → float`（前三类）或 `节点 → {轴取值: float}`（两类分组节点）字典；
+      返回的字典供 `filter_by_metrics` 逐点过滤时透传（`_arith_value` / `_call_value` / `_compare_matches` / `_eval_node` 的
+      `aggregates` 参数）；分组节点的组值表键按组首次出现顺序，候选点集为空时表为 `{}`（不报错）；
     - `points` 可以是任意可迭代对象（内部先转成元组，只遍历一次聚合 + 一次过滤）；一个聚合都没有时直接返回 `{}`，
       不遍历 `points`；
+    - `axis_getter`：分组节点读轴取值用的 `(point, axis) -> 键` 函数，默认 `point_axis`（读 `point.params[axis]`）；
+      非分组节点时不调用；分组节点经 `_partition_by_axis` 分区（轴取值不可哈希报
+      `分组轴 'g' 的取值 ['x'] 不是可哈希的标量，无法分组`）；
     - 语义见 `MetricAggregate` / `_aggregate_value`（`None` 跳过、`count` 数非 `None` 点数、空数值集报
       `聚合函数 'avg' 的指标 'nil' 在候选点集里没有任何数值（共 3 个点）`）与 7.53 的 `MetricQuantile` / `_quantile_value`
       （同取值口径，空数值集报 `聚合函数 'quantile' 的指标 'nil' 在候选点集里没有任何数值（共 3 个点）`）；7.54 起两类节点的
       `metric` 可以是逐点算术表达式（`MetricBinary` / `MetricCall` / `MetricNeg`，不含聚合），取值经 `_collect_operand_numbers`
       逐点调用 `_arith_value`（`None` / `bool` / 非数值 / `NaN` 按算术表达式文案报错，不跳过点），空数值集文案主语为
-      `表达式 (kills - reclaimed)`。
+      `表达式 (kills - reclaimed)`；7.56 起分组节点与同名非分组节点共用 `_reduce_aggregate` / `_weighted_point_value`
+      （组内空数值集报 `分组聚合 'avg_by' 的指标 'nil' 在轴 'g' = 'A' 这一组里没有任何数值（共 2 个点）`）。
     """
     node = normalize_filter(expr)
     out: List[Any] = []
@@ -1486,27 +1840,32 @@ def compute_aggregates(
     if not out:
         return {}
     points_tuple = tuple(points)
-    return {
-        agg: (
-            _aggregate_value(agg, points_tuple, metric_getter)
-            if isinstance(agg, MetricAggregate)
-            else _quantile_value(agg, points_tuple, metric_getter)
-            if isinstance(agg, MetricQuantile)
-            else _weighted_value(agg, points_tuple, metric_getter)
-        )
-        for agg in out
-    }
+    get_axis = point_axis if axis_getter is None else axis_getter
+    aggregates: Dict[Any, Any] = {}
+    for agg in out:
+        if isinstance(agg, MetricAggregate):
+            aggregates[agg] = _aggregate_value(agg, points_tuple, metric_getter)
+        elif isinstance(agg, MetricQuantile):
+            aggregates[agg] = _quantile_value(agg, points_tuple, metric_getter)
+        elif isinstance(agg, MetricWeighted):
+            aggregates[agg] = _weighted_value(agg, points_tuple, metric_getter)
+        elif isinstance(agg, MetricGroupAggregate):
+            aggregates[agg] = _group_aggregate_value(agg, points_tuple, metric_getter, get_axis)
+        else:
+            aggregates[agg] = _group_weighted_value(agg, points_tuple, metric_getter, get_axis)
+    return aggregates
 
 
 def _compare_matches(
     node: MetricCompare,
     point: Any,
     metric_getter: Callable[[Any, str], Any],
-    aggregates: Optional[Mapping[Any, float]] = None,
+    aggregates: Optional[Mapping[Any, Any]] = None,
+    axis_getter: Optional[Callable[[Any, str], Any]] = None,
 ) -> bool:
-    """判定 `MetricCompare` 在 `point` 上是否成立（7.47；7.49 起 `aggregates` 逐层透传）：两侧各求成 `float` 后按 `op` 比较（先左后右）。"""
-    left = _arith_value(node.left, point, metric_getter, aggregates)
-    right = _arith_value(node.right, point, metric_getter, aggregates)
+    """判定 `MetricCompare` 在 `point` 上是否成立（7.47；7.49 起 `aggregates` 逐层透传；7.56 起 `axis_getter` 也逐层透传）：两侧各求成 `float` 后按 `op` 比较（先左后右）。"""
+    left = _arith_value(node.left, point, metric_getter, aggregates, axis_getter)
+    right = _arith_value(node.right, point, metric_getter, aggregates, axis_getter)
     if node.op == "==":
         return left == right
     if node.op == "!=":
@@ -1522,13 +1881,22 @@ def _compare_matches(
 
 def _describe_arith(node: Any) -> str:
     """算术操作数文案（7.47；7.48 起含 `MetricCall`；7.49 起含 `MetricAggregate`；7.50 起含 `MetricNeg`；7.53 起含 `MetricQuantile`；
-    7.54 起聚合节点的输入也按 `_describe_arith` 描述；7.55 起含 `MetricWeighted`）：指标名原样、数值用 `repr`、
+    7.54 起聚合节点的输入也按 `_describe_arith` 描述；7.55 起含 `MetricWeighted`；7.56 起含 `MetricGroupAggregate` / `MetricGroupWeighted`）：指标名原样、数值用 `repr`、
     `MetricBinary` → `(左 op 右)`（嵌套二元子式自己带括号）、`MetricCall` → `名(参1, 参2, ...)`（实参按 `_describe_arith`
     各自描述）、`MetricAggregate` → `名(输入描述)`（指标名 `avg(kills)`、`count(nil)`；表达式 `avg((kills - reclaimed))`）、
     `MetricNeg` → `-` + 内层描述（内层是
     `MetricNeg` 或负数值时加圆括号：`-(-kills)`、`-(-2.5)`，其余直接拼接：`-kills`、`-(kills + 1)`、`-abs(kills)`、`-avg(kills)`）、
     `MetricQuantile` → `quantile(输入描述, q)`（指标名 `quantile(kills, 90)`；表达式 `quantile((kills - reclaimed), 50)`、`quantile(-kills, 50)`）、
-    `MetricWeighted` → `名(取值描述, 权重描述)`（如 `wavg(kills, steps)`、`wsum((kills - reclaimed), steps)`）。"""
+    `MetricWeighted` → `名(取值描述, 权重描述)`（如 `wavg(kills, steps)`、`wsum((kills - reclaimed), steps)`）、
+    `MetricGroupAggregate` → `名(轴, 输入描述)`（轴名原样不加引号，如 `avg_by(group.bg.high_kb, kills)`、`sum_by(g, (kills - reclaimed))`）、
+    `MetricGroupWeighted` → `名(轴, 取值描述, 权重描述)`（如 `wavg_by(g, kills, steps)`、`wsum_by(g, (kills - reclaimed), (steps * 2))`）。"""
+    if isinstance(node, MetricGroupWeighted):
+        return (
+            f"{node.name}({node.axis}, {_describe_arith(node.metric)}, "
+            f"{_describe_arith(node.weight)})"
+        )
+    if isinstance(node, MetricGroupAggregate):
+        return f"{node.name}({node.axis}, {_describe_arith(node.metric)})"
     if isinstance(node, MetricWeighted):
         return f"{node.name}({_describe_arith(node.metric)}, {_describe_arith(node.weight)})"
     if isinstance(node, MetricAggregate):
@@ -1630,7 +1998,7 @@ def _normalize_filter(where: Any, depth: int) -> Optional[Any]:
         raise ValueError(
             f"算术节点 {_describe_arith(where)} 不能直接作为过滤条件，请用 MetricCompare 比较"
         )
-    if isinstance(where, (MetricAggregate, MetricQuantile, MetricWeighted)):
+    if isinstance(where, (MetricAggregate, MetricQuantile, MetricWeighted, MetricGroupAggregate, MetricGroupWeighted)):
         raise ValueError(
             f"聚合节点 {_describe_arith(where)} 不能直接作为过滤条件，请用 MetricCompare 比较"
         )
@@ -1695,6 +2063,11 @@ def normalize_filter(where: Any) -> Optional[Any]:
 
     7.55 起 `MetricWeighted`（跨点加权聚合）也同口径：直接传（或放进 `all` / `any` / `not`）报
     `聚合节点 wavg(kills, steps) 不能直接作为过滤条件，请用 MetricCompare 比较`。
+
+    7.56 起 `MetricGroupAggregate` / `MetricGroupWeighted`（按轴分组聚合 / 分组加权聚合）也同口径：直接传（或放进 `all` / `any` /
+    `not`）报 `聚合节点 avg_by(g, kills) 不能直接作为过滤条件，请用 MetricCompare 比较`（分组加权为
+    `聚合节点 wavg_by(g, kills, steps) 不能直接作为过滤条件，请用 MetricCompare 比较`）；外面套 `MetricNeg` 时走算术节点分支报
+    `算术节点 -avg_by(g, kills) 不能直接作为过滤条件，请用 MetricCompare 比较`。
     """
     return _normalize_filter(where, 0)
 
@@ -1709,7 +2082,8 @@ def check_filter_expr(where: Any) -> Any:
     7.49 起直接传 `MetricAggregate` 报 `聚合节点 ... 不能直接作为过滤条件，请用 MetricCompare 比较`；
     7.50 起直接传 `MetricNeg` 报 `算术节点 ... 不能直接作为过滤条件，请用 MetricCompare 比较`；
     7.53 起直接传 `MetricQuantile` 同样报 `聚合节点 ... 不能直接作为过滤条件，请用 MetricCompare 比较`；
-    7.55 起直接传 `MetricWeighted` 同样报 `聚合节点 ... 不能直接作为过滤条件，请用 MetricCompare 比较`。
+    7.55 起直接传 `MetricWeighted` 同样报 `聚合节点 ... 不能直接作为过滤条件，请用 MetricCompare 比较`；
+    7.56 起直接传 `MetricGroupAggregate` / `MetricGroupWeighted` 同样报 `聚合节点 ... 不能直接作为过滤条件，请用 MetricCompare 比较`。
     """
     expr = normalize_filter(where)
     if expr is None:
@@ -1769,6 +2143,8 @@ def describe_filter(node: Any) -> str:
       `(quantile(kills, 50) + quantile(kills, 95)) >= 7`）；
     - 7.55 `MetricWeighted`：`_describe_arith` 写成 `名(取值, 权重)`（如 `reclaimed_file_kb >= wavg(reclaimed_file_kb, backpressure_steps)`、
       `kills >= wsum(kills, (steps + 1))`）；
+    - 7.56 `MetricGroupAggregate` / `MetricGroupWeighted`：`_describe_arith` 写成 `名(轴, 取值)` / `名(轴, 取值, 权重)`（轴名原样不加引号，如
+      `kills >= avg_by(backpressure.some_threshold, kills)`、`free_kb >= wavg_by(group.bg.high_kb, free_kb, (throttled + 1))`）；
     - 平铺条件（叶子或叶子组成的 `MetricAll`）的输出与 `describe_where` 逐字符一致。
     """
     expr = normalize_filter(node)
@@ -1781,24 +2157,25 @@ def _eval_node(
     node: Any,
     point: Any,
     metric_getter: Callable[[Any, str], Any],
-    aggregates: Optional[Mapping[Any, float]] = None,
+    aggregates: Optional[Mapping[Any, Any]] = None,
+    axis_getter: Optional[Callable[[Any, str], Any]] = None,
 ) -> bool:
     if isinstance(node, MetricWhere):
         return metric_matches(metric_getter(point, node.metric), node)
     if _is_sugar_node(node):
         return sugar_matches(metric_getter(point, node.metric), node)
     if isinstance(node, MetricCompare):
-        return _compare_matches(node, point, metric_getter, aggregates)
+        return _compare_matches(node, point, metric_getter, aggregates, axis_getter)
     if isinstance(node, MetricNot):
-        return not _eval_node(node.child, point, metric_getter, aggregates)
+        return not _eval_node(node.child, point, metric_getter, aggregates, axis_getter)
     if isinstance(node, MetricAll):
         for child in node.children:
-            if not _eval_node(child, point, metric_getter, aggregates):
+            if not _eval_node(child, point, metric_getter, aggregates, axis_getter):
                 return False
         return True
     if isinstance(node, MetricAny):
         for child in node.children:
-            if _eval_node(child, point, metric_getter, aggregates):
+            if _eval_node(child, point, metric_getter, aggregates, axis_getter):
                 return True
         return False
     raise ValueError(_unsupported_where(node))
@@ -1809,8 +2186,9 @@ def filter_by_metrics(
     where: Any,
     *,
     metric_getter: Callable[[Any, str], Any],
+    axis_getter: Optional[Callable[[Any, str], Any]] = None,
 ) -> Tuple[Any, ...]:
-    """按指标条件 / 布尔表达式过滤点序列（7.41；7.43 支持 all / any / not 嵌套组合；7.49 支持跨点聚合子表达式）。
+    """按指标条件 / 布尔表达式过滤点序列（7.41；7.43 支持 all / any / not 嵌套组合；7.49 支持跨点聚合子表达式；7.56 支持按轴分组聚合）。
 
     `points` 任意可迭代对象（点 / 行的顺序即结果顺序，对象直接复用）；`where` 经 `normalize_filter` 统一
     （`None` / 空序列 → 全部保留且不求值）；`metric_getter(point, metric)` 返回该点的指标取值（未知指标由它
@@ -1821,16 +2199,27 @@ def filter_by_metrics(
     用 `compute_aggregates(expr, points, metric_getter=metric_getter)` 把每个不同的聚合节点求值一次（单趟，不随过滤
     迭代收敛；聚合求值先于逐点过滤，其报错先抛出），再把 `聚合节点 → float` 字典经 `_eval_node` → `_compare_matches`
     → `_arith_value` / `_call_value` 逐层透传；表达式里没有任何聚合节点时不遍历候选点集、行为与 7.47 / 7.48 逐字节一致。
-    7.53 起 `MetricQuantile` 与 `MetricAggregate` 同属这里的「聚合节点」（单趟求值一次、同一 `aggregates` 字典透传）。
+    7.53 起 `MetricQuantile` 与 `MetricAggregate` 同属这里的「聚合节点」（单趟求值一次、同一 `aggregates` 字典透传）；
+    7.55 起 `MetricWeighted` 同属「聚合节点」。
+
+    7.56 起 `MetricGroupAggregate` / `MetricGroupWeighted`（如 `kills >= avg_by(g, kills)`）同属「聚合节点」：`axis_getter`
+    （默认 `point_axis`，读 `point.params[axis]`）同时传给 `compute_aggregates`（按轴上把候选点集分区、每组求一个组值，
+    得到 `{轴取值: 组值}` 表）与 `_eval_node`（逐点经 `axis_getter(point, 轴名)` 取出该点所在组的组值再比较）；
+    `aggregates` 里分组节点的值是 `{键: float}` 表，非分组节点仍是 `float`（`_arith_value` 按节点类型分别取值）；
+    规则与 7.55 相同：分组节点只在当前候选点集（子网格 / 子报告）上**重新**分区求值，一次过滤里每个不同分组节点只算一次；
+    表达式里没有任何聚合节点时不调用 `axis_getter`。
     """
     expr = normalize_filter(where)
     if expr is None:
         return tuple(points)
     points_tuple = tuple(points)
-    aggregates = compute_aggregates(expr, points_tuple, metric_getter=metric_getter)
+    get_axis = point_axis if axis_getter is None else axis_getter
+    aggregates = compute_aggregates(
+        expr, points_tuple, metric_getter=metric_getter, axis_getter=get_axis
+    )
     kept: List[Any] = []
     for point in points_tuple:
-        if _eval_node(expr, point, metric_getter, aggregates):
+        if _eval_node(expr, point, metric_getter, aggregates, get_axis):
             kept.append(point)
     return tuple(kept)
 
