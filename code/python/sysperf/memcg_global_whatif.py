@@ -164,7 +164,12 @@ from .memcg_global_export import export_pivot, export_result_view
 from .memcg_global_filter import (
     MetricAll,
     MetricAny,
+    MetricBetween,
+    MetricContains,
+    MetricEndswith,
     MetricNot,
+    MetricRegex,
+    MetricStartswith,
     MetricWhere,
     describe_filter,
     describe_where,

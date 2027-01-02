@@ -55,7 +55,12 @@ from .lmkd_props import PROPERTY_SPECS
 from .memcg_global_filter import (
     MetricAll,
     MetricAny,
+    MetricBetween,
+    MetricContains,
+    MetricEndswith,
     MetricNot,
+    MetricRegex,
+    MetricStartswith,
     MetricWhere,
     check_filter_expr,
     check_filter_where,

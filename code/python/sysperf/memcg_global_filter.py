@@ -44,15 +44,42 @@
 - `describe_filter(node)`：叶子 `m op v`、`all` 用 ` 且 `、`any` 用 ` 或 `（复合孩子加圆括号）、`not` → `非(...)`、
   `None` → `（空）`；与 `describe_where` 对平铺条件输出逐字符一致；
 - `filter_by_metrics` 升级为按表达式求值：AND 遇到假、OR 遇到真即短路（不再求值后续分支的指标），结果保序复用。
+
+7.45 给过滤表达式加语法糖（闭合 7.44 报告 §6 遗留「`filter_grid` 仍缺正则 / 包含 / 区间语法糖」）：
+- 五个 frozen 节点：`MetricBetween(metric, low, high)`（闭区间 `low <= x <= high`，`low` / `high` 可为 `None` 表示该侧
+  不设界，但不能同时为 `None`；阈值 `bool` / 非数值 / `NaN` 或 `low > high` 构造期报 `ValueError`）、
+  `MetricContains(metric, text)`、`MetricStartswith(metric, text)`、`MetricEndswith(metric, text)`（文本必须是非空
+  `str`，区分大小写）、`MetricRegex(metric, pattern)`（非空 `str`，构造期 `re.compile`，非法模式报
+  `语法糖条件 'regex' 的模式 ... 无法编译: ...`，求值用 `re.search`，支持 `(?i)` 等内联标志）；
+- `FILTER_SUGAR_OPS = ("between", "contains", "startswith", "endswith", "regex")`；`FILTER_OPS` 6 个比较运算符、
+  `MetricWhere` 的校验与全部旧报错文案不变（`normalize_where` 平铺契约不接受语法糖，仍报
+  `未知比较运算符 'between'（可选: '==', '!=', '<', '<=', '>', '>='）`）；
+- 写法：三元组 `(metric, op, value)`（`between` 的 value 必须是 `(下界, 上界)` 二元组，否则报
+  `区间语法糖 (metric, 'between', value) 的 value 必须是 (下界, 上界) 二元组，得到 ...`）、映射
+  `{"metric", "op", "value"}`、或直接传节点；可放进 `{"all": [...]}` / `{"any": [...]}` / `{"not": ...}` 与序列
+  （隐式 AND）任意嵌套并展平，`normalize_filter` 对语法糖节点原样返回（幂等）；`_is_filter_item` 认识五个节点；
+- `sugar_matches(actual, node)`（`_eval_node` 新增分支调用）：`actual is None` → 一律 `False` 不报错；`MetricBetween`
+  对 `bool` 报 `指标 '...' 的取值 True 是 bool，不能用于 between 区间比较`、非数值报
+  `指标 '...' 的取值 'x' 不是数值，不能用 between`、`NaN` → `False`；文本 / 正则节点对非字符串报
+  `指标 '...' 的取值 5 不是字符串，不能用 contains`（`startswith` / `endswith` / `regex` 同）；
+- `describe_filter` / `_describe_node` 追加语法糖格式：`m between [lo, hi]`（`None` 边界照 `repr` 输出 `None`）、
+  `m contains 'x'` / `m startswith 'x'` / `m endswith 'x'` / `m regex '^x'`，在 `MetricAll` / `MetricAny` 里按叶子处理
+  （不加圆括号）；`_describe_operand` 把五个语法糖节点与 `MetricWhere` 一样视为叶子；
+- 六个 `filter_grid` 一行不改即获得语法糖（都经 `normalize_filter` / `check_filter_expr` + `filter_by_metrics`），
+  六个模块同样导出 `MetricBetween / MetricContains / MetricStartswith / MetricEndswith / MetricRegex`。
 """
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 FILTER_OPS = ("==", "!=", "<", "<=", ">", ">=")
 """`MetricWhere.op` 支持的 6 个比较运算符（顺序即报错提示里的可选列表）。"""
+
+FILTER_SUGAR_OPS = ("between", "contains", "startswith", "endswith", "regex")
+"""7.45：过滤表达式的语法糖运算符（闭区间 `between`、字符串 `contains / startswith / endswith`、正则 `regex`）；`FILTER_OPS` 的 6 个比较运算符不变。"""
 
 FILTER_LOGIC_KEYS = ("all", "any", "not")
 """7.43：布尔组合条件的映射写法关键字（`{"all": [...]}` AND / `{"any": [...]}` OR / `{"not": <条件>}` NOT）。"""
@@ -63,6 +90,7 @@ FILTER_MAX_DEPTH = 32
 _EQUALITY_OPS = ("==", "!=")
 _MAPPING_KEYS = frozenset({"metric", "op", "value"})
 _LOGIC_KEYS = frozenset(FILTER_LOGIC_KEYS)
+_SUGAR_OPS = frozenset(FILTER_SUGAR_OPS)
 
 
 def _unsupported_where(item: Any) -> str:
@@ -141,8 +169,10 @@ def _is_condition_item(item: Any) -> bool:
 
 
 def _is_filter_item(item: Any) -> bool:
-    """7.43：`item` 能否作为过滤表达式序列里的一个元素（叶子 / 节点 / 逻辑映射 / 三元组）。"""
+    """7.43：`item` 能否作为过滤表达式序列里的一个元素（叶子 / 节点 / 逻辑映射 / 三元组）；7.45 起五个语法糖节点也算。"""
     if isinstance(item, (MetricWhere, MetricNot, MetricAll, MetricAny, Mapping)):
+        return True
+    if _is_sugar_node(item):
         return True
     return isinstance(item, (tuple, list)) and len(item) == 3 and isinstance(item[0], str)
 
@@ -334,6 +364,237 @@ class MetricAny:
         object.__setattr__(self, "children", _normalize_children("any", self.children))
 
 
+# ---------------------------------------------------------------------------
+# 7.45：过滤表达式语法糖节点（区间 between / 字符串 contains·startswith·endswith / 正则 regex）
+# ---------------------------------------------------------------------------
+
+
+def _check_sugar_metric(metric: Any) -> None:
+    if not isinstance(metric, str) or not metric:
+        raise ValueError(f"指标名必须是非空字符串，得到 {metric!r}")
+
+
+def _check_sugar_text(text: Any, op: str) -> None:
+    if not isinstance(text, str) or not text:
+        raise ValueError(
+            f"语法糖条件 {op!r} 的文本必须是非空字符串，得到 {text!r}"
+        )
+
+
+@dataclass(frozen=True)
+class MetricBetween:
+    """区间语法糖节点（7.45）：`low <= 指标 <= high`（闭区间，`low` / `high` 可为 `None` 表示该侧不设界）。
+
+    - `metric` 非空字符串；`low` / `high` 必须是数值或 `None`（`bool` 不算数值）、不能是 `NaN`，且至少给出一端
+      （`(None, None)` 报 `区间条件至少需要下界或上界之一（指标 '...' 得到 (None, None)）`）；
+      `low > high` 报 `区间条件 '...' 的下界 5 不能大于上界 3`（相等允许，退化成单点区间）；
+    - 求值见 `sugar_matches`：取值 `None` → `False`（不报错）、`NaN` → `False`、`bool` / 非数值报错、区间内（含端点）
+      → `True`；三元组 / 映射写法 `(metric, "between", (low, high))`。
+    """
+
+    metric: str
+    low: Optional[float]
+    high: Optional[float]
+
+    def __post_init__(self) -> None:
+        _check_sugar_metric(self.metric)
+        for bound in (self.low, self.high):
+            if bound is None:
+                continue
+            if isinstance(bound, bool) or not isinstance(bound, (int, float)):
+                raise ValueError(
+                    f"指标条件 {self.metric!r} 的区间阈值必须是数值或 None，得到 {bound!r}"
+                )
+            if math.isnan(bound):
+                raise ValueError(f"指标条件 {self.metric!r} 的区间阈值不能是 NaN")
+        if self.low is None and self.high is None:
+            raise ValueError(
+                f"区间条件至少需要下界或上界之一（指标 {self.metric!r} 得到 (None, None)）"
+            )
+        if self.low is not None and self.high is not None and self.low > self.high:
+            raise ValueError(
+                f"区间条件 {self.metric!r} 的下界 {self.low!r} 不能大于上界 {self.high!r}"
+            )
+
+
+@dataclass(frozen=True)
+class MetricContains:
+    """字符串包含语法糖节点（7.45）：指标取值为 `str` 且包含子串 `text`（区分大小写）。
+
+    `text` 必须是非空 `str`（否则报 `语法糖条件 'contains' 的文本必须是非空字符串，得到 ...`）；
+    求值见 `sugar_matches`：`None` → `False`、非字符串报错。
+    """
+
+    metric: str
+    text: str
+
+    def __post_init__(self) -> None:
+        _check_sugar_metric(self.metric)
+        _check_sugar_text(self.text, "contains")
+
+
+@dataclass(frozen=True)
+class MetricStartswith:
+    """字符串前缀语法糖节点（7.45）：指标取值为 `str` 且以 `text` 开头（区分大小写，校验同 `MetricContains`）。"""
+
+    metric: str
+    text: str
+
+    def __post_init__(self) -> None:
+        _check_sugar_metric(self.metric)
+        _check_sugar_text(self.text, "startswith")
+
+
+@dataclass(frozen=True)
+class MetricEndswith:
+    """字符串后缀语法糖节点（7.45）：指标取值为 `str` 且以 `text` 结尾（区分大小写，校验同 `MetricContains`）。"""
+
+    metric: str
+    text: str
+
+    def __post_init__(self) -> None:
+        _check_sugar_metric(self.metric)
+        _check_sugar_text(self.text, "endswith")
+
+
+@dataclass(frozen=True)
+class MetricRegex:
+    """正则匹配语法糖节点（7.45）：指标取值为 `str` 且 `re.search(pattern, 取值)` 命中（区分大小写，支持 `(?i)` 等内联标志）。
+
+    `pattern` 必须是非空 `str`（报 `语法糖条件 'regex' 的模式必须是非空字符串，得到 ...`），构造期 `re.compile`
+    （非法模式报 `语法糖条件 'regex' 的模式 '[' 无法编译: ...`）；编译结果缓存在非字段属性 `_compiled`
+    （`eq` / `hash` 只看 `metric` 与 `pattern`）。求值见 `sugar_matches`：`None` → `False`、非字符串报错。
+    """
+
+    metric: str
+    pattern: str
+
+    def __post_init__(self) -> None:
+        _check_sugar_metric(self.metric)
+        if not isinstance(self.pattern, str) or not self.pattern:
+            raise ValueError(
+                f"语法糖条件 'regex' 的模式必须是非空字符串，得到 {self.pattern!r}"
+            )
+        try:
+            compiled = re.compile(self.pattern)
+        except re.error as exc:
+            raise ValueError(
+                f"语法糖条件 'regex' 的模式 {self.pattern!r} 无法编译: {exc}"
+            ) from None
+        object.__setattr__(self, "_compiled", compiled)
+
+
+def _is_sugar_node(node: Any) -> bool:
+    """7.45：是否为语法糖节点（`MetricBetween` / `MetricContains` / `MetricStartswith` / `MetricEndswith` / `MetricRegex`）。"""
+    return isinstance(
+        node,
+        (MetricBetween, MetricContains, MetricStartswith, MetricEndswith, MetricRegex),
+    )
+
+
+def _sugar_node(metric: Any, op: str, value: Any) -> Any:
+    """按语法糖运算符 `op` 构造节点（三元组 / 映射写法的公共入口，7.45）。
+
+    `between` 的 `value` 必须是 `(下界, 上界)` 二元组（tuple / list，长度 2，不能是 str / bytes），否则报
+    `区间语法糖 (metric, 'between', value) 的 value 必须是 (下界, 上界) 二元组，得到 ...`；
+    未知 `op` 报 `未知的语法糖运算符 ...（可选: ...）`（正常不可达，调用方已判 `op in _SUGAR_OPS`）。
+    """
+    _check_sugar_metric(metric)
+    if op == "between":
+        if (
+            isinstance(value, (str, bytes))
+            or not isinstance(value, (tuple, list))
+            or len(value) != 2
+        ):
+            raise ValueError(
+                "区间语法糖 (metric, 'between', value) 的 value 必须是 (下界, 上界) 二元组，"
+                f"得到 {value!r}"
+            )
+        return MetricBetween(metric, value[0], value[1])
+    if op == "contains":
+        return MetricContains(metric, value)
+    if op == "startswith":
+        return MetricStartswith(metric, value)
+    if op == "endswith":
+        return MetricEndswith(metric, value)
+    if op == "regex":
+        return MetricRegex(metric, value)
+    raise ValueError(
+        f"未知的语法糖运算符 {op!r}（可选: {', '.join(repr(o) for o in FILTER_SUGAR_OPS)}）"
+    )
+
+
+def sugar_matches(actual: Any, node: Any) -> bool:
+    """判断单个指标取值 `actual` 是否满足语法糖节点 `node`（7.45）。
+
+    - 所有语法糖节点：`actual is None` → `False`（不报错，`None` 一律不匹配）；
+    - `MetricBetween`：`NaN` → `False`；`bool` 报 `指标 '...' 的取值 True 是 bool，不能用于 between 区间比较`；
+      非数值（`str` / `list` 等）报 `指标 '...' 的取值 'x' 不是数值，不能用 between`；否则闭区间
+      `low <= actual <= high`（`None` 一侧不设界）；
+    - `MetricContains` / `MetricStartswith` / `MetricEndswith`：非字符串报
+      `指标 '...' 的取值 5 不是字符串，不能用 contains`（`startswith` / `endswith` 同）；否则子串包含 /
+      前缀 / 后缀（区分大小写）；
+    - `MetricRegex`：非字符串报 `指标 '...' 的取值 7 不是字符串，不能用 regex`；否则 `re.search(pattern, actual)`
+      是否命中；
+    - 其它节点报 `不支持的语法糖节点 ...`。
+    """
+    if isinstance(node, MetricBetween):
+        if actual is None:
+            return False
+        if isinstance(actual, bool):
+            raise ValueError(
+                f"指标 {node.metric!r} 的取值 {actual!r} 是 bool，不能用于 between 区间比较"
+            )
+        if not isinstance(actual, (int, float)):
+            raise ValueError(
+                f"指标 {node.metric!r} 的取值 {actual!r} 不是数值，不能用 between"
+            )
+        if isinstance(actual, float) and math.isnan(actual):
+            return False
+        if node.low is not None and actual < node.low:
+            return False
+        if node.high is not None and actual > node.high:
+            return False
+        return True
+    if isinstance(node, (MetricContains, MetricStartswith, MetricEndswith)):
+        if isinstance(node, MetricContains):
+            op = "contains"
+        elif isinstance(node, MetricStartswith):
+            op = "startswith"
+        else:
+            op = "endswith"
+        if actual is None:
+            return False
+        if not isinstance(actual, str):
+            raise ValueError(
+                f"指标 {node.metric!r} 的取值 {actual!r} 不是字符串，不能用 {op}"
+            )
+        if op == "contains":
+            return node.text in actual
+        if op == "startswith":
+            return actual.startswith(node.text)
+        return actual.endswith(node.text)
+    if isinstance(node, MetricRegex):
+        if actual is None:
+            return False
+        if not isinstance(actual, str):
+            raise ValueError(
+                f"指标 {node.metric!r} 的取值 {actual!r} 不是字符串，不能用 regex"
+            )
+        return node._compiled.search(actual) is not None
+    raise ValueError(f"不支持的语法糖节点 {node!r}")
+
+
+def _filter_from_triple(item: Any) -> Any:
+    """7.45：表达式三元组 `(metric, op, value)`——`op` ∈ `FILTER_SUGAR_OPS` 构造语法糖节点，否则交给 `_from_triple`（`MetricWhere`）。"""
+    if not isinstance(item, (tuple, list)) or len(item) != 3 or not isinstance(item[0], str):
+        raise ValueError(f"指标条件元组必须是 (metric, op, value) 三元组，得到 {item!r}")
+    metric, op, value = item
+    if isinstance(op, str) and op in _SUGAR_OPS:
+        return _sugar_node(metric, op, value)
+    return MetricWhere(metric, op, value)
+
+
 def _filter_from_mapping(item: Mapping[str, Any], depth: int) -> Any:
     """映射写法的过滤条件：`{"metric","op","value"}` 叶子，或 `{"all": [...]}` / `{"any": [...]}` / `{"not": ...}`。"""
     keys = set(item.keys())
@@ -368,6 +629,10 @@ def _filter_from_mapping(item: Mapping[str, Any], depth: int) -> Any:
             else:
                 nodes.append(node)
         return MetricAll(tuple(nodes)) if key == "all" else MetricAny(tuple(nodes))
+    if keys == _MAPPING_KEYS:
+        op = item["op"]
+        if isinstance(op, str) and op in _SUGAR_OPS:
+            return _sugar_node(item["metric"], op, item["value"])
     return _from_mapping(item)
 
 
@@ -393,6 +658,8 @@ def _normalize_filter(where: Any, depth: int) -> Optional[Any]:
         return None
     if isinstance(where, MetricWhere):
         return where
+    if _is_sugar_node(where):
+        return where
     if isinstance(where, MetricNot):
         return _normalize_not(where)
     if isinstance(where, (MetricAll, MetricAny)):
@@ -405,7 +672,7 @@ def _normalize_filter(where: Any, depth: int) -> Optional[Any]:
         if not where:
             return None
         if len(where) == 3 and isinstance(where[0], str):
-            return _from_triple(where)
+            return _filter_from_triple(where)
         if any(_is_filter_item(item) for item in where):
             return _sequence_node(where, depth)
         raise ValueError(f"指标条件元组必须是 (metric, op, value) 三元组，得到 {where!r}")
@@ -428,6 +695,11 @@ def normalize_filter(where: Any) -> Optional[Any]:
     报错文案与 `normalize_where` 对平铺条件逐字一致（字符串 / bytes 单值 → `指标条件 ... 不支持（...）`；
     长度不对且不含条件项的元组 / 列表 → `指标条件元组必须是 (metric, op, value) 三元组，得到 ...`；
     映射既不含逻辑键又不恰好是 metric / op / value → `指标条件映射需要且只包含 metric / op / value 三个键，得到 [...]`）。
+
+    7.45 起还接受五个语法糖节点（`MetricBetween` / `MetricContains` / `MetricStartswith` / `MetricEndswith` /
+    `MetricRegex`）原样返回（幂等），以及 `op` ∈ `FILTER_SUGAR_OPS` 的三元组 `(metric, op, value)` 与映射
+    `{"metric", "op", "value"}`（构造对应语法糖节点，`between` 的 value 为 `(下界, 上界)` 二元组）；
+    语法糖节点可放进 `all` / `any` / `not` 与序列（隐式 AND）任意嵌套。
     """
     return _normalize_filter(where, 0)
 
@@ -437,7 +709,7 @@ def check_filter_expr(where: Any) -> Any:
 
     `normalize_filter(where)` 归一后为 `None`（`None` / `[]` / `()` / `set()` / 空迭代器）→
     `ValueError("filter_grid 至少需要一个指标条件（where）")`；否则返回归一后的表达式节点
-    （`MetricWhere` / `MetricNot` / `MetricAll` / `MetricAny`）。
+    （`MetricWhere` / `MetricNot` / `MetricAll` / `MetricAny`，7.45 起含五个语法糖节点）。
     """
     expr = normalize_filter(where)
     if expr is None:
@@ -447,7 +719,7 @@ def check_filter_expr(where: Any) -> Any:
 
 def _describe_operand(node: Any) -> str:
     text = _describe_node(node)
-    if isinstance(node, MetricWhere):
+    if isinstance(node, MetricWhere) or _is_sugar_node(node):
         return text
     return f"({text})"
 
@@ -455,6 +727,16 @@ def _describe_operand(node: Any) -> str:
 def _describe_node(node: Any) -> str:
     if isinstance(node, MetricWhere):
         return f"{node.metric} {node.op} {node.value!r}"
+    if isinstance(node, MetricBetween):
+        return f"{node.metric} between [{node.low!r}, {node.high!r}]"
+    if isinstance(node, MetricContains):
+        return f"{node.metric} contains {node.text!r}"
+    if isinstance(node, MetricStartswith):
+        return f"{node.metric} startswith {node.text!r}"
+    if isinstance(node, MetricEndswith):
+        return f"{node.metric} endswith {node.text!r}"
+    if isinstance(node, MetricRegex):
+        return f"{node.metric} regex {node.pattern!r}"
     if isinstance(node, MetricNot):
         return f"非({_describe_node(node.child)})"
     if isinstance(node, MetricAll):
@@ -471,6 +753,8 @@ def describe_filter(node: Any) -> str:
     - `MetricAll` 用 ` 且 ` 连接、`MetricAny` 用 ` 或 ` 连接，孩子是复合节点（`MetricNot` / `MetricAll` /
       `MetricAny`）时加圆括号；`MetricNot` → `非(...)`；
     - 入参先经 `normalize_filter` 归一（映射 / 序列写法与节点写法输出一致；双重取反消去后再格式化）；
+    - 7.45 语法糖节点：`m between [lo, hi]`（`None` 边界输出 `None`）/ `m contains 'x'` / `m startswith 'x'` /
+      `m endswith 'x'` / `m regex '^x'`，与 `MetricWhere` 一样按叶子处理（在 `all` / `any` 里不加圆括号）；
     - 平铺条件（叶子或叶子组成的 `MetricAll`）的输出与 `describe_where` 逐字符一致。
     """
     expr = normalize_filter(node)
@@ -482,6 +766,8 @@ def describe_filter(node: Any) -> str:
 def _eval_node(node: Any, point: Any, metric_getter: Callable[[Any, str], Any]) -> bool:
     if isinstance(node, MetricWhere):
         return metric_matches(metric_getter(point, node.metric), node)
+    if _is_sugar_node(node):
+        return sugar_matches(metric_getter(point, node.metric), node)
     if isinstance(node, MetricNot):
         return not _eval_node(node.child, point, metric_getter)
     if isinstance(node, MetricAll):
