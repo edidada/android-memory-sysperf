@@ -10,7 +10,7 @@
   free 200、charge(103, anon 200)、min 200 / low 500、`min_adj 800 / kill_timeout_ms 1000`，ts 0 / 500 / 1000）：
   步 1 杀 v1(101) 后冷却挡住（blocked kill_timeout，under_min 100，some 6.0）；步 2 无 kill（some 21.0，full 0.0）；
   步 3 ts 1000 冷却解除杀 v2(102) 补到 free 200（some 36.0 / full 12.0 → relieve 14.4 / 4.8）；
-  每轮断言 `lmkd_kills 2 / blocked_steps 2 / killed_pids [101,102] / under_min_steps 1 / free 200 / some 14.4 / full 4.8`
+  每轮断言 `lmkd_kills 2 / blocked_steps 2 / killed_pids [101,102] / under_min_steps 2 / free 200 / some 14.4 / full 4.8`
 - memcg_global_lmkd_victim_choice：走查 CK 的跨组 victim 选择（bg_a 401 adj 800 anon 100、fg_a 402 adj 900 anon 100、
   fg_b 403 adj 900 anon 300、fg_top 404 adj 0 ACTIVE，free 300、charge(404, anon 300)，min 500 / low 800、
   `min_adj 800 / kill_timeout_ms 0`）：Heavy 变体 `kill_heaviest=True` 击杀顺序 [403, 402, 401]（三次 relieve
@@ -198,7 +198,7 @@ def bench_memcg_global_lmkd_cooldown_chain() -> None:
         assert summary["lmkd_blocked_steps"] == 2
         assert summary["lmkd_blocked_reason_counts"] == {"kill_timeout": 2}
         assert summary["lmkd_killed_pids"] == [101, 102]
-        assert summary["under_min_steps"] == 1
+        assert summary["under_min_steps"] == 2
         assert summary["global_direct_steps"] == 3
         assert summary["free_kb"] == 200
         assert summary["sys_psi_some_avg10"] == 14.4
@@ -217,7 +217,7 @@ def bench_memcg_global_lmkd_cooldown_chain() -> None:
 
     assert kills_total == 2 * COOLDOWN_ROUNDS
     assert blocked_total == 2 * COOLDOWN_ROUNDS
-    assert under_min_total == COOLDOWN_ROUNDS
+    assert under_min_total == 2 * COOLDOWN_ROUNDS
     assert some_sum == round(14.4 * COOLDOWN_ROUNDS, 3)
     assert full_sum == round(4.8 * COOLDOWN_ROUNDS, 3)
     assert free_sum == 200 * COOLDOWN_ROUNDS

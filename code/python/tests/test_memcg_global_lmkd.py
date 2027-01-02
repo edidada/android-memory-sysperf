@@ -253,7 +253,8 @@ def test_walkthrough_ci_cooldown_blocks_then_next_step_kills():
     sm = link.summary()
     assert sm["global_direct_steps"] == 3
     assert sm["global_kswapd_steps"] == 0 and sm["global_ok_steps"] == 0
-    assert sm["under_min_steps"] == 1
+    # 步 1 杀 v1 后仍 100 < 200、步 2 仍 100 → 两步 under_min，步 3 才补满
+    assert sm["under_min_steps"] == 2
     assert sm["lmkd_kills"] == 2
     assert sm["lmkd_blocked_steps"] == 2
     assert sm["lmkd_blocked_reason_counts"] == {"kill_timeout": 2}
