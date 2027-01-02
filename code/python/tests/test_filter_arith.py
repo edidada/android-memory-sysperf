@@ -664,7 +664,7 @@ def test_filter_arith_pure_layer():
         == "指标 'text' 的取值 'x' 不是数值，不能用算术表达式"
     )
     assert (
-        _val_err(lambda: keep(MetricBinary("+", "text", 1)))
+        _val_err(lambda: keep(MetricCompare(MetricBinary("+", "text", 1), ">=", 1)))
         == "指标 'text' 的取值 'x' 不是数值，不能用算术表达式"
     )
     assert (
