@@ -57,7 +57,8 @@
 - 7.42 新增 `CostBenefitReport.filter_grid(where)`：按行级派生指标（`CostBenefitRow` 数值字段 / 属性，与
   `_row_metric` 同口径）AND 过滤出子报告——`rows` 与 `grid.points` 按 1:1 逐 id 复用，`grid.axis_values` 与
   `REPORT_FIELD_AXES` 对应的轴元组属性收窄，空 `where` / 空结果 / 未知指标 / 非数值字段各有 `ValueError`
-  （见 knowledge/04 4.27 节）。
+  （见 knowledge/04 4.27 节）；7.43 起 `where` 支持 `{"all": [...]}` / `{"any": [...]}` / `{"not": ...}` 与
+  `MetricAll` / `MetricAny` / `MetricNot` 的布尔组合嵌套（见 knowledge/04 4.28 节）。
 
 约束（`ValueError`）：`base.psi_backpressure` 与 `base.swap_cost` 必须都已设置；各取值序列不能为空；
 点数上限沿用 `lmkd_whatif.run_grid` 的 `max_points`（默认 256），非法组合以 `参数组合 {...} 非法:` 报出。
@@ -70,8 +71,13 @@ from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Seque
 
 from .lmkd_whatif import WhatIfPoint, WhatIfResult, run_grid
 from .memcg_global_filter import (
+    MetricAll,
+    MetricAny,
+    MetricNot,
     MetricWhere,
+    check_filter_expr,
     check_filter_where,
+    describe_filter,
     describe_where,
     filter_by_metrics,
     narrow_axis_values,
@@ -392,11 +398,13 @@ class CostBenefitReport:
         )
 
     def filter_grid(self, where: Any = None) -> "CostBenefitReport":
-        """按行级派生指标过滤出子报告（7.42，闭合 7.41 报告 §6 遗留 5「`filter_grid` 未接 `cost_benefit`」）。
+        """按行级派生指标过滤出子报告（7.42；7.43 支持 all / any / not 布尔组合与嵌套）。
 
         - `where`：指标条件，写法与 `memcg_global_filter` 相同（`MetricWhere(metric, op, value)`，本模块亦导出
-          同一 `MetricWhere`；三元组 `(metric, op, value)` / 映射 `{"metric", "op", "value"}` / 它们的任意可迭代
-          序列，多条之间 AND、保序短路）；运算符 ∈ `FILTER_OPS = ("==", "!=", "<", "<=", ">", ">=")`；
+          同一 `MetricWhere` 与 `MetricAll / MetricAny / MetricNot`；三元组 `(metric, op, value)` / 映射
+          `{"metric", "op", "value"}` / 布尔映射 `{"all": [...]}` / `{"any": [...]}` / `{"not": ...}` / 它们的任意
+          可迭代序列，序列是隐式 AND、保序短路）；运算符 ∈ `FILTER_OPS = ("==", "!=", "<", "<=", ">", ">=")`；
+          入口校验用 `check_filter_expr`（嵌套层数上限 `FILTER_MAX_DEPTH = 32`）；
         - 指标名 = `CostBenefitRow` 的数值字段 / 属性（与 `pareto / score` 的 `_row_metric` 同一口径）：收益 / 代价
           指标（`peak_some` / `swapped_kb` / `backpressure_compress_ms` / `kills` / `total_reclaimed_kb` 等）与行上的
           轴快照字段（`some_threshold` / `swap_cost_some_per_mb` / `zram_limit_kb` / `compress_ratio` ...）；
@@ -406,18 +414,19 @@ class CostBenefitReport:
         - 返回**新的** `CostBenefitReport`：`rows` 保序复用满足条件的行对象，`grid` = 子网格（`points` 与保留行
           1:1 逐 id 复用、`axis_names` 保留、`axis_values` 收窄）；`REPORT_FIELD_AXES` 里的轴元组属性按保留行
           收窄（未扫描的轴仍为 `()`），其余属性不变；原报告不被修改；
-        - 过滤后没有任何行 → `ValueError`：`按指标条件 kills >= 1 过滤后没有任何行（当前报告共 4 行）`；
+        - 过滤后没有任何行 → `ValueError`：`按指标条件 kills >= 1 过滤后没有任何行（当前报告共 4 行）`
+          （布尔组合用 `memcg_global_filter.describe_filter` 格式化）；
           子报告上 `find / pareto / score / rows_by_threshold / rows_by_zram_limit / grid.*` 照常可用。
         """
-        conditions = check_filter_where(where)
+        expr = check_filter_expr(where)
         kept = filter_by_metrics(
             list(zip(self.rows, self.grid.points)),
-            conditions,
+            expr,
             metric_getter=lambda pair, name: _row_metric(pair[0], name),
         )
         if not kept:
             raise ValueError(
-                f"按指标条件 {describe_where(conditions)} 过滤后没有任何行（当前报告共 {len(self.rows)} 行）"
+                f"按指标条件 {describe_filter(expr)} 过滤后没有任何行（当前报告共 {len(self.rows)} 行）"
             )
         kept_rows = tuple(row for row, _point in kept)
         kept_points = tuple(point for _row, point in kept)

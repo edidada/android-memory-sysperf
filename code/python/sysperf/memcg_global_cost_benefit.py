@@ -150,10 +150,16 @@ from .memcg import MemcgCharge, MemcgConfig, MemcgGroupConfig, MemcgMember
 from .memcg_global import GlobalLinkConfig, GlobalLinkKill
 from .memcg_global_export import export_result_view
 from .memcg_global_filter import (
+    MetricAll,
+    MetricAny,
+    MetricNot,
     MetricWhere,
+    describe_filter,
     describe_where,
+    filter_by_metrics,
     metric_matches,
     narrow_axis_values,
+    normalize_filter,
     normalize_where,
 )
 from .memcg_global_whatif import (
@@ -606,10 +612,12 @@ class MemcgGlobalCostBenefitReport:
         criteria: Optional[Mapping[str, Any]] = None,
         **kwargs: Any,
     ) -> "MemcgGlobalCostBenefitReport":
-        """按行级派生指标（可叠加行字段切片条件）过滤出子报告（7.41，闭合 7.40 报告遗留「切片 / 透视不支持派生指标过滤」）。
+        """按行级派生指标（可叠加行字段切片条件）过滤出子报告（7.41；7.43 支持 all / any / not 布尔组合与嵌套，闭合 7.42 报告 §6 遗留 1）。
 
-        - `where`：指标条件，写法同 `MemcgGlobalWhatIfResult.filter_grid`（`MetricWhere` / 三元组 / 映射 /
-          序列，多条 AND）；可用指标名 = `_row_summary` 的 21 个键（`free_floor_kb / under_min_steps /
+        - `where`：指标条件，写法同 `MemcgGlobalWhatIfResult.filter_grid`（`MetricWhere` / `MetricAll` /
+          `MetricAny` / `MetricNot` / 三元组 / 映射 / 布尔映射 `{"all": [...]}` / `{"any": [...]}` / `{"not": ...}` /
+          序列，序列是隐式 AND；7.43 起可任意嵌套，入口经 `normalize_filter`，嵌套层数上限 `FILTER_MAX_DEPTH = 32`）；
+          可用指标名 = `_row_summary` 的 21 个键（`free_floor_kb / under_min_steps /
           under_min_peak_kb / protected_steps_total / reclaimed_file_kb / swapped_kb / total_reclaimed_kb /
           compress_ms / swap_cost_some / zram_peak_kb / donor_steps_total / sys_psi_some_avg10 /
           sys_psi_full_avg10 / sys_psi_peak_some_avg10 / sys_psi_peak_full_avg10 / zram_compress_ms /
@@ -623,36 +631,32 @@ class MemcgGlobalCostBenefitReport:
         - 返回**新的** `MemcgGlobalCostBenefitReport`：`rows` 保序复用满足条件的行对象、`grid` = 对应子网格
           （点与保留行 1:1 复用）、各轴元组属性按保留行收窄（未扫轴仍空元组）、`compressibility_group` 不变；
           原报告不被修改；
-        - 过滤后没有任何行 → `ValueError`：`按指标条件 lmkd_kills >= 9 过滤后没有任何行（当前子报告共 3 行）`；
+        - 过滤后没有任何行 → `ValueError`：`按指标条件 lmkd_kills >= 9 过滤后没有任何行（当前子报告共 3 行）`
+          （布尔组合经 `describe_filter` 格式化）；
           条件格式 / 运算符 / `bool` / `None` / 不可比较类型报错见 `memcg_global_filter`。
         """
         if criteria is not None or kwargs:
             base = self.slice_grid(criteria, **kwargs)
         else:
             base = self
-        conditions = normalize_where(where)
-        if not conditions:
+        expr = normalize_filter(where)
+        if expr is None:
             if base is self:
                 raise ValueError(
                     "filter_grid 至少需要一个指标条件（where）或轴条件（criteria / 关键字参数）"
                 )
             return base
-        kept_rows: List[MemcgGlobalCostBenefitRow] = []
-        kept_points: List[MemcgGlobalWhatIfPoint] = []
-        for row, point in zip(base.rows, base.grid.points):
-            view = _row_view(row)
-            matched = True
-            for cond in conditions:
-                if not metric_matches(_view_metric(view, cond.metric), cond):
-                    matched = False
-                    break
-            if matched:
-                kept_rows.append(row)
-                kept_points.append(point)
-        if not kept_rows:
+        kept_pairs = filter_by_metrics(
+            list(zip(base.rows, base.grid.points)),
+            expr,
+            metric_getter=lambda pair, name: _view_metric(_row_view(pair[0]), name),
+        )
+        if not kept_pairs:
             raise ValueError(
-                f"按指标条件 {describe_where(conditions)} 过滤后没有任何行（当前子报告共 {len(base.rows)} 行）"
+                f"按指标条件 {describe_filter(expr)} 过滤后没有任何行（当前子报告共 {len(base.rows)} 行）"
             )
+        kept_rows: List[MemcgGlobalCostBenefitRow] = [row for row, _p in kept_pairs]
+        kept_points: List[MemcgGlobalWhatIfPoint] = [p for _r, p in kept_pairs]
         narrowed = narrow_axis_values(
             base.grid.axis_names, base.grid.axis_values, kept_points
         )

@@ -36,7 +36,9 @@
   `score`（多指标 min–max 归一化加权评分排名）/ `rows`（表格行）；这些查询方法的实现全部委托给公共模块
   `whatif_query.py`（与 `lmkd_whatif.WhatIfResult` 共用同一份实现，见 knowledge/12 7.15 节）。
   7.42 另有 `filter_grid(where)`：按 `values()` 口径的派生指标过滤子网格（复用只读过滤层 `memcg_global_filter`，
-  返回新 `MemcgWhatIfResult`，`axis_values` 收窄、点复用；见 knowledge/04 4.27 节）。
+  返回新 `MemcgWhatIfResult`，`axis_values` 收窄、点复用；见 knowledge/04 4.27 节）；7.43 起 `where` 支持
+  `{"all": [...]}` / `{"any": [...]}` / `{"not": ...}` 与 `MetricAll` / `MetricAny` / `MetricNot` 的布尔组合
+  嵌套（见 knowledge/04 4.28 节）。
 
 约束（都会抛 `ValueError`，信息里带出错的轴或组合）：
 - `axes` 不能为空；每个轴的取值不能为空；轴名归一后不能重复；总点数不能超过 `max_points`（默认 256）；
@@ -60,8 +62,13 @@ from .memcg import (
     MemcgSimulator,
 )
 from .memcg_global_filter import (
+    MetricAll,
+    MetricAny,
+    MetricNot,
     MetricWhere,
+    check_filter_expr,
     check_filter_where,
+    describe_filter,
     describe_where,
     filter_by_metrics,
     narrow_axis_values,
@@ -382,26 +389,29 @@ class MemcgWhatIfResult:
         return rows_query(self.points, metrics, metric_value=metric_value)
 
     def filter_grid(self, where: Any = None) -> "MemcgWhatIfResult":
-        """按派生指标过滤出子网格（7.42，闭合 7.41 报告 §6 遗留 5「`filter_grid` 未接 `memcg_whatif`」）。
+        """按派生指标过滤出子网格（7.42；7.43 支持 all / any / not 布尔组合与嵌套）。
 
         - `where`：派生指标条件，写法与 `memcg_global_filter` 相同（`MetricWhere(metric, op, value)`，本模块亦导出
-          同一 `MetricWhere`；三元组 `(metric, op, value)` / 映射 `{"metric", "op", "value"}` / 它们的任意可迭代
-          序列，多条之间 AND、保序短路）；运算符 ∈ `FILTER_OPS = ("==", "!=", "<", "<=", ">", ">=")`；
+          同一 `MetricWhere` 与 `MetricAll / MetricAny / MetricNot`；三元组 `(metric, op, value)` / 映射
+          `{"metric", "op", "value"}` / 布尔映射 `{"all": [...]}` / `{"any": [...]}` / `{"not": ...}` / 它们的任意
+          可迭代序列，序列是隐式 AND、保序短路）；运算符 ∈ `FILTER_OPS = ("==", "!=", "<", "<=", ">", ">=")`；
+          入口校验用 `check_filter_expr`（嵌套层数上限 `FILTER_MAX_DEPTH = 32`）；
         - 指标名与 `values()` 同口径（`metric_value`：扁平化 summary 字段 `group.<组>.<字段>` / `*_total` /
           `free_floor_kb` 等，或派生指标 `first_oom_kill_step` / `oom_kill_steps`）；未知指标报
           `未知指标 '...'（可用扁平化 summary 字段、first_oom_kill_step、oom_kill_steps）`；
         - `where` 为空（`None` / 空序列 / 空迭代器）→ `ValueError("filter_grid 至少需要一个指标条件（where）")`；
         - 返回**新的** `MemcgWhatIfResult`：`axis_names` 原样保留；`axis_values` 按保留点收窄为该轴实际出现过的
           取值（仍按原 `axis_values` 顺序，不删轴）；`points` 保持原网格顺序并复用不可变点对象；原结果不被修改；
-        - 过滤后没有任何点 → `ValueError`：`按指标条件 oom_kills_total >= 1 过滤后没有任何点（当前网格共 6 个点）`；
+        - 过滤后没有任何点 → `ValueError`：`按指标条件 oom_kills_total >= 1 过滤后没有任何点（当前网格共 6 个点）`
+          （布尔组合用 `memcg_global_filter.describe_filter` 格式化，如 `... 或 ...`、`非(...)`）；
           `None` / `bool` / 不可比较类型的报错文案见 `memcg_global_filter.metric_matches`；
         - 子网格上 `find / values / best / marginal / pivot / pivot_n / pareto / score / rows` 照常可用。
         """
-        conditions = check_filter_where(where)
-        kept = filter_by_metrics(self.points, conditions, metric_getter=metric_value)
+        expr = check_filter_expr(where)
+        kept = filter_by_metrics(self.points, expr, metric_getter=metric_value)
         if not kept:
             raise ValueError(
-                f"按指标条件 {describe_where(conditions)} 过滤后没有任何点（当前网格共 {len(self.points)} 个点）"
+                f"按指标条件 {describe_filter(expr)} 过滤后没有任何点（当前网格共 {len(self.points)} 个点）"
             )
         narrowed = narrow_axis_values(self.axis_names, self.axis_values, kept)
         return MemcgWhatIfResult(

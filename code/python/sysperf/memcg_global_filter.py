@@ -16,8 +16,8 @@
 - `metric_matches(actual, cond)`：判定单个指标取值是否满足谓词——`None` 只认 `==` / `!=`（大小比较报错）、
   `bool` 只与 `bool` 比且只认 `==` / `!=`（一侧 bool 一侧非 bool 报错）、类型不可比较（如 int 与 str 比大小）
   包成 `ValueError`、`NaN` 取值按 Python 语义（`==` / 大小比较 False、`!=` True）；
-- `filter_by_metrics(points, where, *, metric_getter)`：按全部条件 AND 过滤点序列，保持原顺序并复用对象，
-  某条条件已失败时不再对该点求值后续条件（短路，避免无谓的取指标）；
+- `filter_by_metrics(points, where, *, metric_getter)`：按指标条件过滤点序列，保持原顺序并复用对象，
+  某条条件已定局时不再求值剩余分支（短路，避免无谓的取指标）；
 - `narrow_axis_values(axis_names, axis_values, points)`：按保留下来的点收窄 `axis_values`（不删轴、保持原
   顺序，每个轴只留这些点实际出现过的取值）。
 
@@ -30,18 +30,39 @@
 `cost_benefit.CostBenefitReport.filter_grid(where=None)`、`memcg_cost_benefit.MemcgCostBenefitReport.filter_grid(where=None)`；
 四个方法共用 `check_filter_where(where)`（`where` 为空 → `filter_grid 至少需要一个指标条件（where）`）与
 `filter_by_metrics` / `narrow_axis_values`，返回同类型的新对象（点 / 行逐 id 复用、`axis_values` 与轴元组属性收窄）。
+
+7.43 把只支持「单指标比较 + 全部 AND」的过滤条件扩成布尔组合表达式（闭合 7.42 报告 §6 遗留 1）：
+- 三个 frozen 布尔节点：`MetricNot(child)`（取反，双重取反自动消去）、`MetricAll(children)`（AND，嵌套展平、
+  不能为空）、`MetricAny(children)`（OR，嵌套展平、不能为空）；孩子可以是 `MetricWhere` / 布尔节点 / 任何
+  原始写法，构造期归一化；
+- 映射写法新增 `{"all": [...]}` / `{"any": [...]}` / `{"not": <条件>}`（键必须恰好 1 个逻辑键，不能与
+  metric / op / value 混写）；纯序列仍是隐式 AND；原始写法的逻辑嵌套层数上限 `FILTER_MAX_DEPTH = 32`；
+- `normalize_filter(where)` → 归一后的表达式节点（`None` / 空序列 → `None`；单条 → 叶子 / 布尔节点；多条 →
+  `MetricAll`；幂等）；`normalize_where` 保持 7.41 的「平铺 `MetricWhere` 元组」契约不变；
+- `check_filter_expr(where)`：`filter_grid` 入口校验（`normalize_filter` 归一后为 `None` →
+  `filter_grid 至少需要一个指标条件（where）`）；六个 `filter_grid` 均改用它；
+- `describe_filter(node)`：叶子 `m op v`、`all` 用 ` 且 `、`any` 用 ` 或 `（复合孩子加圆括号）、`not` → `非(...)`、
+  `None` → `（空）`；与 `describe_where` 对平铺条件输出逐字符一致；
+- `filter_by_metrics` 升级为按表达式求值：AND 遇到假、OR 遇到真即短路（不再求值后续分支的指标），结果保序复用。
 """
 from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, Iterable, List, Mapping, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 FILTER_OPS = ("==", "!=", "<", "<=", ">", ">=")
 """`MetricWhere.op` 支持的 6 个比较运算符（顺序即报错提示里的可选列表）。"""
 
+FILTER_LOGIC_KEYS = ("all", "any", "not")
+"""7.43：布尔组合条件的映射写法关键字（`{"all": [...]}` AND / `{"any": [...]}` OR / `{"not": <条件>}` NOT）。"""
+
+FILTER_MAX_DEPTH = 32
+"""7.43：原始写法（映射 / 序列）的逻辑嵌套层数上限，超过报 `指标条件嵌套超过最大深度 32`。"""
+
 _EQUALITY_OPS = ("==", "!=")
 _MAPPING_KEYS = frozenset({"metric", "op", "value"})
+_LOGIC_KEYS = frozenset(FILTER_LOGIC_KEYS)
 
 
 def _unsupported_where(item: Any) -> str:
@@ -119,6 +140,13 @@ def _is_condition_item(item: Any) -> bool:
     return isinstance(item, (tuple, list)) and len(item) == 3 and isinstance(item[0], str)
 
 
+def _is_filter_item(item: Any) -> bool:
+    """7.43：`item` 能否作为过滤表达式序列里的一个元素（叶子 / 节点 / 逻辑映射 / 三元组）。"""
+    if isinstance(item, (MetricWhere, MetricNot, MetricAll, MetricAny, Mapping)):
+        return True
+    return isinstance(item, (tuple, list)) and len(item) == 3 and isinstance(item[0], str)
+
+
 def normalize_where(where: Any) -> Tuple[MetricWhere, ...]:
     """把多种写法的指标条件统一成 `MetricWhere` 元组（7.41，幂等）。
 
@@ -128,6 +156,8 @@ def normalize_where(where: Any) -> Tuple[MetricWhere, ...]:
     {"metric", "op", "value"} 映射）`；元组长度不对或首元素不是字符串报
     `指标条件元组必须是 (metric, op, value) 三元组，得到 ...`；映射缺键 / 多键报
     `指标条件映射需要且只包含 metric / op / value 三个键，得到 [...]`。
+
+    7.43 起本函数仍只接受平铺的 `MetricWhere` 条件（布尔组合请用 `normalize_filter`）。
     """
     if where is None:
         return ()
@@ -158,11 +188,11 @@ def describe_where(conditions: Sequence[MetricWhere]) -> str:
 
 
 FILTER_GRID_NO_CONDITIONS = "filter_grid 至少需要一个指标条件（where）"
-"""7.42：`check_filter_where` 对空 `where` 的统一报错文案（四个 what-if / 代价-收益结果类共用）。"""
+"""7.42：`check_filter_where` / `check_filter_expr` 对空 `where` 的统一报错文案（六个 filter_grid 共用）。"""
 
 
 def check_filter_where(where: Any) -> Tuple[MetricWhere, ...]:
-    """`filter_grid` 的 `where` 入口校验（7.42，供四个 what-if / 代价-收益结果类共用）。
+    """`filter_grid` 的 `where` 入口校验（7.42，只接受平铺指标条件；7.43 起 `filter_grid` 改用 `check_filter_expr`）。
 
     `normalize_where(where)` 归一后为空（`None` / `[]` / `()` / `set()` / 空迭代器）→
     `ValueError("filter_grid 至少需要一个指标条件（where）")`；否则返回归一后的 `MetricWhere` 元组。
@@ -221,28 +251,271 @@ def metric_matches(actual: Any, cond: MetricWhere) -> bool:
         ) from None
 
 
+# ---------------------------------------------------------------------------
+# 7.43：布尔组合表达式节点（MetricNot / MetricAll / MetricAny）与归一化
+# ---------------------------------------------------------------------------
+
+
+def _normalize_children(keyword: str, raw: Any) -> Tuple[Any, ...]:
+    """把 `MetricAll` / `MetricAny` 的孩子序列归一成节点元组（展平同类型嵌套、不能为空）。"""
+    if isinstance(raw, (str, bytes, Mapping)) or not isinstance(raw, Iterable):
+        raise ValueError(f"逻辑条件 {keyword} 需要子条件序列，得到 {raw!r}")
+    items = list(raw)
+    if not items:
+        raise ValueError(f"逻辑条件 {keyword} 至少需要一个子条件")
+    out: List[Any] = []
+    for item in items:
+        node = normalize_filter(item)
+        if node is None:
+            raise ValueError(f"逻辑条件 {keyword} 的子条件不能为空，得到 {item!r}")
+        if keyword == "all" and isinstance(node, MetricAll):
+            out.extend(node.children)
+        elif keyword == "any" and isinstance(node, MetricAny):
+            out.extend(node.children)
+        else:
+            out.append(node)
+    return tuple(out)
+
+
+@dataclass(frozen=True)
+class MetricNot:
+    """布尔取反节点（7.43）：`非(child)`。
+
+    `child` 可以是 `MetricWhere` / `MetricNot` / `MetricAll` / `MetricAny`，或任何 `normalize_filter` 接受的
+    原始写法；构造期归一化。`None` / 空序列报 `逻辑条件 not 需要一个子条件，得到 ...`。
+    `MetricNot(MetricNot(x))` 构造后仍是两层节点，经 `normalize_filter` / `filter_by_metrics`（以及六个
+    `filter_grid`）会消去双重取反得到 `x`；奇数层则得到 `MetricNot(x)`。
+    """
+
+    child: Any
+
+    def __post_init__(self) -> None:
+        node = normalize_filter(self.child)
+        if node is None:
+            raise ValueError(f"逻辑条件 not 需要一个子条件，得到 {self.child!r}")
+        object.__setattr__(self, "child", node)
+
+
+def _normalize_not(node: MetricNot) -> Any:
+    """消去 `MetricNot` 的偶数层嵌套（`非(非(x))` → `x`），奇数层保留一层 `MetricNot`。"""
+    depth = 0
+    cur: Any = node
+    while isinstance(cur, MetricNot):
+        depth += 1
+        cur = cur.child
+    cur = normalize_filter(cur)
+    if depth % 2 == 0:
+        return cur
+    return MetricNot(cur)
+
+
+@dataclass(frozen=True)
+class MetricAll:
+    """布尔合取节点（7.43）：全部孩子为真。
+
+    `children` 必须是非空的子条件序列（不能是 str / bytes / 映射）；孩子构造期归一化，嵌套的 `MetricAll`
+    被展平。`MetricAll(())` 报 `逻辑条件 all 至少需要一个子条件`；非序列报
+    `逻辑条件 all 需要子条件序列，得到 ...`；孩子为空（`None` / 空序列）报 `逻辑条件 all 的子条件不能为空，得到 ...`。
+    """
+
+    children: Tuple[Any, ...]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "children", _normalize_children("all", self.children))
+
+
+@dataclass(frozen=True)
+class MetricAny:
+    """布尔析取节点（7.43）：任一孩子为真（校验与展平规则同 `MetricAll`，关键字为 `any`）。"""
+
+    children: Tuple[Any, ...]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "children", _normalize_children("any", self.children))
+
+
+def _filter_from_mapping(item: Mapping[str, Any], depth: int) -> Any:
+    """映射写法的过滤条件：`{"metric","op","value"}` 叶子，或 `{"all": [...]}` / `{"any": [...]}` / `{"not": ...}`。"""
+    keys = set(item.keys())
+    logic = keys & _LOGIC_KEYS
+    if logic:
+        if len(keys) != 1:
+            raise ValueError(
+                "逻辑条件映射需要且只包含 all / any / not 之一，得到 "
+                f"{sorted(str(k) for k in keys)!r}"
+            )
+        key = next(iter(logic))
+        raw = item[key]
+        if key == "not":
+            node = _normalize_filter(raw, depth + 1)
+            if node is None:
+                raise ValueError(f"逻辑条件 not 需要一个子条件，得到 {raw!r}")
+            return _normalize_not(MetricNot(node))
+        if isinstance(raw, (str, bytes, Mapping)) or not isinstance(raw, Iterable):
+            raise ValueError(f"逻辑条件 {key} 需要子条件序列，得到 {raw!r}")
+        items = list(raw)
+        if not items:
+            raise ValueError(f"逻辑条件 {key} 至少需要一个子条件")
+        nodes: List[Any] = []
+        for child in items:
+            node = _normalize_filter(child, depth + 1)
+            if node is None:
+                raise ValueError(f"逻辑条件 {key} 的子条件不能为空，得到 {child!r}")
+            if key == "all" and isinstance(node, MetricAll):
+                nodes.extend(node.children)
+            elif key == "any" and isinstance(node, MetricAny):
+                nodes.extend(node.children)
+            else:
+                nodes.append(node)
+        return MetricAll(tuple(nodes)) if key == "all" else MetricAny(tuple(nodes))
+    return _from_mapping(item)
+
+
+def _sequence_node(items: Sequence[Any], depth: int) -> Optional[Any]:
+    """序列写法 = 隐式 AND：单个元素直接返回该节点，多个元素包成 `MetricAll`。"""
+    nodes: List[Any] = []
+    for item in items:
+        node = _normalize_filter(item, depth)
+        if node is None:
+            raise ValueError(_unsupported_where(item))
+        nodes.append(node)
+    if not nodes:
+        return None
+    if len(nodes) == 1:
+        return nodes[0]
+    return MetricAll(tuple(nodes))
+
+
+def _normalize_filter(where: Any, depth: int) -> Optional[Any]:
+    if depth > FILTER_MAX_DEPTH:
+        raise ValueError(f"指标条件嵌套超过最大深度 {FILTER_MAX_DEPTH}")
+    if where is None:
+        return None
+    if isinstance(where, MetricWhere):
+        return where
+    if isinstance(where, MetricNot):
+        return _normalize_not(where)
+    if isinstance(where, (MetricAll, MetricAny)):
+        return where
+    if isinstance(where, Mapping):
+        return _filter_from_mapping(where, depth)
+    if isinstance(where, (str, bytes)):
+        raise ValueError(_unsupported_where(where))
+    if isinstance(where, (tuple, list)):
+        if not where:
+            return None
+        if len(where) == 3 and isinstance(where[0], str):
+            return _from_triple(where)
+        if any(_is_filter_item(item) for item in where):
+            return _sequence_node(where, depth)
+        raise ValueError(f"指标条件元组必须是 (metric, op, value) 三元组，得到 {where!r}")
+    if isinstance(where, Iterable):
+        items = list(where)
+        if not items:
+            return None
+        return _sequence_node(items, depth)
+    raise ValueError(_unsupported_where(where))
+
+
+def normalize_filter(where: Any) -> Optional[Any]:
+    """把任何支持的写法归一成过滤表达式节点（7.43，幂等；空条件 → `None`）。
+
+    接受：`None` / 空序列 / 空迭代器（→ `None`）、`MetricWhere` / `MetricNot` / `MetricAll` / `MetricAny`
+    节点（原样返回）、映射 `{"metric","op","value"}`、映射 `{"all": [...]}` / `{"any": [...]}` / `{"not": ...}`、
+    三元组 `(metric, op, value)`，以及以上元素的任意可迭代序列（序列 = 隐式 AND：单元素返回该元素本身，
+    多元素包成 `MetricAll`）。规范化：同类型 `MetricAll` / `MetricAny` 嵌套展平、双重 `MetricNot` 消去；
+    原始写法的逻辑嵌套层数超过 `FILTER_MAX_DEPTH`（32）报 `指标条件嵌套超过最大深度 32`。
+    报错文案与 `normalize_where` 对平铺条件逐字一致（字符串 / bytes 单值 → `指标条件 ... 不支持（...）`；
+    长度不对且不含条件项的元组 / 列表 → `指标条件元组必须是 (metric, op, value) 三元组，得到 ...`；
+    映射既不含逻辑键又不恰好是 metric / op / value → `指标条件映射需要且只包含 metric / op / value 三个键，得到 [...]`）。
+    """
+    return _normalize_filter(where, 0)
+
+
+def check_filter_expr(where: Any) -> Any:
+    """`filter_grid` 的 `where` 入口校验（7.43，六个 what-if / 代价-收益结果类共用）。
+
+    `normalize_filter(where)` 归一后为 `None`（`None` / `[]` / `()` / `set()` / 空迭代器）→
+    `ValueError("filter_grid 至少需要一个指标条件（where）")`；否则返回归一后的表达式节点
+    （`MetricWhere` / `MetricNot` / `MetricAll` / `MetricAny`）。
+    """
+    expr = normalize_filter(where)
+    if expr is None:
+        raise ValueError(FILTER_GRID_NO_CONDITIONS)
+    return expr
+
+
+def _describe_operand(node: Any) -> str:
+    text = _describe_node(node)
+    if isinstance(node, MetricWhere):
+        return text
+    return f"({text})"
+
+
+def _describe_node(node: Any) -> str:
+    if isinstance(node, MetricWhere):
+        return f"{node.metric} {node.op} {node.value!r}"
+    if isinstance(node, MetricNot):
+        return f"非({_describe_node(node.child)})"
+    if isinstance(node, MetricAll):
+        return " 且 ".join(_describe_operand(child) for child in node.children)
+    if isinstance(node, MetricAny):
+        return " 或 ".join(_describe_operand(child) for child in node.children)
+    raise ValueError(_unsupported_where(node))
+
+
+def describe_filter(node: Any) -> str:
+    """把过滤表达式格式化成报错文案（7.43）。
+
+    - `None` / 空序列 → `（空）`；叶子 `m op v`（`repr` 阈值，与 `describe_where` 一致）；
+    - `MetricAll` 用 ` 且 ` 连接、`MetricAny` 用 ` 或 ` 连接，孩子是复合节点（`MetricNot` / `MetricAll` /
+      `MetricAny`）时加圆括号；`MetricNot` → `非(...)`；
+    - 入参先经 `normalize_filter` 归一（映射 / 序列写法与节点写法输出一致；双重取反消去后再格式化）；
+    - 平铺条件（叶子或叶子组成的 `MetricAll`）的输出与 `describe_where` 逐字符一致。
+    """
+    expr = normalize_filter(node)
+    if expr is None:
+        return "（空）"
+    return _describe_node(expr)
+
+
+def _eval_node(node: Any, point: Any, metric_getter: Callable[[Any, str], Any]) -> bool:
+    if isinstance(node, MetricWhere):
+        return metric_matches(metric_getter(point, node.metric), node)
+    if isinstance(node, MetricNot):
+        return not _eval_node(node.child, point, metric_getter)
+    if isinstance(node, MetricAll):
+        for child in node.children:
+            if not _eval_node(child, point, metric_getter):
+                return False
+        return True
+    if isinstance(node, MetricAny):
+        for child in node.children:
+            if _eval_node(child, point, metric_getter):
+                return True
+        return False
+    raise ValueError(_unsupported_where(node))
+
+
 def filter_by_metrics(
     points: Iterable[Any],
     where: Any,
     *,
     metric_getter: Callable[[Any, str], Any],
 ) -> Tuple[Any, ...]:
-    """按指标条件 AND 过滤点序列（7.41）。
+    """按指标条件 / 布尔表达式过滤点序列（7.41；7.43 支持 all / any / not 嵌套组合）。
 
-    `points` 任意可迭代对象（点 / 行的顺序即结果顺序，对象直接复用）；`where` 经 `normalize_where` 统一
-    （`None` / 空序列 → 全部保留）；`metric_getter(point, metric)` 返回该点的指标取值（未知指标由它自己
-    抛错，文案与 `values()` 一致）。某条条件失败后不再对该点求后续条件的值（短路）。返回元组；不改入参。
+    `points` 任意可迭代对象（点 / 行的顺序即结果顺序，对象直接复用）；`where` 经 `normalize_filter` 统一
+    （`None` / 空序列 → 全部保留且不求值）；`metric_getter(point, metric)` 返回该点的指标取值（未知指标由它
+    自己抛错，文案与 `values()` 一致）。求值短路：`MetricAll` 遇到假、`MetricAny` 遇到真、叶子失败后都不再
+    求值后续分支的指标。返回元组；不改入参。
     """
-    conditions = normalize_where(where)
+    expr = normalize_filter(where)
+    if expr is None:
+        return tuple(points)
     kept: List[Any] = []
     for point in points:
-        matched = True
-        for cond in conditions:
-            actual = metric_getter(point, cond.metric)
-            if not metric_matches(actual, cond):
-                matched = False
-                break
-        if matched:
+        if _eval_node(expr, point, metric_getter):
             kept.append(point)
     return tuple(kept)
 
