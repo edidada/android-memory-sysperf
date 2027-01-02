@@ -645,8 +645,9 @@ def test_modpow_pure_layer():
     assert describe_filter(MetricCompare(MetricNeg(MetricBinary("+", "kills", 1)), ">=", 0)) == (
         "-(kills + 1) >= 0"
     )
+    # 7.62：describe_filter 先 normalize_filter 再描述，双重取反归一即消去 → kills == 2
     assert describe_filter(MetricCompare(MetricNeg(MetricNeg("kills")), "==", 2)) == (
-        "-(-kills) == 2"
+        "kills == 2"
     )
     assert describe_filter(MetricCompare(MetricNeg(MetricCall("abs", "kills")), ">=", 0)) == (
         "-abs(kills) >= 0"
@@ -663,9 +664,10 @@ def test_modpow_pure_layer():
     assert describe_filter(MetricCompare(MetricBinary("**", MetricNeg("kills"), 2), ">=", 4)) == (
         "(-kills ** 2) >= 4"
     )
+    # 7.62：右侧双重取反归一即消去 → -kills == steps
     assert describe_filter(
         MetricCompare(MetricNeg("kills"), "==", MetricNeg(MetricNeg("steps")))
-    ) == "-kills == -(-steps)"
+    ) == "-kills == steps"
     assert describe_filter(
         MetricCompare("kills", ">=", MetricBinary("*", MetricNeg(MetricAggregate("min", "free")), 2))
     ) == "kills >= (-min(free) * 2)"

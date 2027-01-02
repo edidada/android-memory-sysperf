@@ -9,8 +9,10 @@
 - 改写 1 条：`0 - x → MetricNeg(x)`；
 - `0` / `1` 由 `_is_zero_constant` / `_is_one_constant` 判定（`int` / `float`，`bool` 不算，`-0.0` 算零）；两侧都是数值常量时
   **常量求值优先**（`0 + 0` / `0 * 0` / `0 ** 0` 仍走 `_binary_value`）；常量求值报错或非有限的节点（`1 // 0`、`1 / 0`、`0 ** -1`）不命中化简；
-- 不做：`x / x`、`0 / x`、`0 // x`、`x // 1`、`x % 1`、`x + 1` / `1 + x` / `x - 1` / `x * 2` / `x ** 2`、双重取反消去（`0 - (0 - x)`
-  得到 `MetricNeg(MetricNeg(x))` 不消去）、公共子表达式消除；`MetricNeg` / `MetricCall` 分支不动；`MetricCompare` 两侧常量不折成布尔；
+- 7.61 时不做：`x / x`、`0 / x`、`0 // x`、`x // 1`、`x % 1`、`x + 1` / `1 + x` / `x - 1` / `x * 2` / `x ** 2`、公共子表达式消除；
+  双重取反消去、`MetricNeg` / `MetricCall` 分支在 7.61 时未动，**7.62 已补上**（`×÷-1` 改写、双重取反消去、`abs/round/floor/ceil` 幂等、
+  `min/max` 同参消去，见 `test_filter_negate_call_simplify.py` 与 knowledge/04 第 4.47 节；本文件 JD 段中靠双重取反的两条断言已随 7.62 改为消去结果）；
+  `MetricCompare` 两侧常量不折成布尔；
 - 报错边界：恒等类保留 `x` 的求值期报错（未知指标 / `None` / 除零）；常量化类丢弃 `x` 的求值期报错（`bogus * 0` 不再报
   `未知指标 'bogus'`）；`0 - x` 改写仍对 `x` 求值；直接传 `MetricBinary` 作条件时 `_normalize_filter` 的合法性校验仍先于折叠；
 - 归一（`normalize_filter`）/ 描述（`describe_filter`，空结果报错文案回显化简后的条件）/ `fold_constants` / `filter_by_metrics` /
@@ -449,15 +451,16 @@ def test_algebra_simplify_pure_layer():
         got = fold_constants(node)
         assert got == 1.0 and isinstance(got, float) and repr(got) == "1.0"
 
-    # 3) 改写 1 条：0 - x → MetricNeg(x)；双重取反不消去
+    # 3) 改写 1 条：0 - x → MetricNeg(x)；7.62 起双重取反消去（直接构造未折叠的描述仍是 -(-kills)）
     neg = fold_constants(MetricBinary("-", 0, "kills"))
     assert isinstance(neg, MetricNeg) and neg == MetricNeg("kills")
     assert _describe_arith(neg) == "-kills"
     assert fold_constants(MetricBinary("-", 0.0, inner)) == MetricNeg(inner)
-    assert fold_constants(MetricBinary("-", 0, MetricNeg("kills"))) == MetricNeg(MetricNeg("kills"))
+    assert fold_constants(MetricBinary("-", 0, MetricNeg("kills"))) == "kills"
     dbl = fold_constants(MetricBinary("-", 0, MetricBinary("-", 0, "kills")))
-    assert dbl == MetricNeg(MetricNeg("kills"))
-    assert _describe_arith(dbl) == "-(-kills)"
+    assert dbl == "kills"
+    assert _describe_arith(dbl) == "kills"
+    assert _describe_arith(MetricNeg(MetricNeg("kills"))) == "-(-kills)"
 
     # 4) 非规则不改写：同一对象（is）返回
     for node in (

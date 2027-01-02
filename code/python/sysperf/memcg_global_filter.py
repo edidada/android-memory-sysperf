@@ -366,8 +366,8 @@ median_by / p90_by / std_by / p50_by / p95_by / std_s_by`）与 `MetricGroupWeig
 - 两侧都是数值常量时**常量求值优先**（`0 + 0` / `0 * 0` / `0 ** 0` 仍走 `_binary_value` 得 `float`），常量求值报错或非有限的节点照旧保持不折叠
   （如 `1 // 0`、`1 / 0`、`0 ** -1` 不命中任何化简规则）；
 - 有意不做：`x / x`、`0 / x`、`0 // x`、`x // 1`、`x % 1` 不化简（`x` 可能为 0 要保留除零 / 整除报错；`//` / `%` 不是恒等）；`x + 1` / `1 + x` /
-  `x - 1` / `x * 2` / `x ** 2` 等非恒等不改写；双重取反 `0 - (0 - x)` 得到 `MetricNeg(MetricNeg(x))` 不消去（`-(-kills)` 是既有独立写法）；
-  `MetricNeg` / `MetricCall` 分支不动；不做公共子表达式消除；`MetricCompare` 两侧常量仍不折成布尔；
+  `x - 1` / `x * 2` / `x ** 2` 等非恒等不改写；7.61 时双重取反 `0 - (0 - x)` 得到 `MetricNeg(MetricNeg(x))` 未消去、`MetricNeg` / `MetricCall` 分支未动
+  （7.62 已补上，见下一段）；不做公共子表达式消除；`MetricCompare` 两侧常量仍不折成布尔；
 - 报错边界：「恒等类」保留 `x`，`x` 的求值期报错照旧（未知指标 / `None` / 除零）；「常量化类」丢弃 `x`，`x` 的求值期报错不再触发
   （如 `kills * 0 >= 0` 折成 `0.0 >= 0` 全点通过，`bogus * 0` 不再报 `未知指标 'bogus'`）；`0 - x → MetricNeg(x)` 仍对 `x` 求值；
   直接传 `MetricBinary` 作条件时 `_normalize_filter` 的合法性校验仍先于折叠（报错文案用原式描述）；
@@ -380,6 +380,24 @@ median_by / p90_by / std_by / p50_by / p95_by / std_s_by`）与 `MetricGroupWeig
   `avg_by(g, peak_some * 1)` → `avg_by(g, peak_some)`）；化简成数值常量时整个输入仍原样保留原表达式（`MetricAggregate("avg", kills * 0)` 保持
   `MetricAggregate("avg", MetricBinary("*", "kills", 0))`，求值时逐点乘 0 得 `0.0`）；`weight` 走 `_fold_operand` 可化简（`wavg(kills, steps + 0)` →
   `wavg(kills, steps)`、`wavg(kills, steps * 0)` → `wavg(kills, 0.0)`）；走查 JD ~ JI 见 knowledge/04 第 4.46 节。
+
+7.62 含指标名代数化简（下半：乘除 -1 改写 3 条 + 双重取反消去 + 标量函数幂等 / 同参消去 6 条，闭合 7.61 报告 §6 遗留第 4 条后半）：
+- `_is_minus_one_constant(v)`（`_is_numeric_constant` 且 `float(v) == -1.0`，`bool` 不算）与 `_negate_operand(node)`（`node` 是 `MetricNeg` 时返回其
+  `operand` 消去双重取反，否则返回 `MetricNeg(node)`）；`_simplify_binary` 规则 12 → 15 条：`0 - x` 改写改走 `_negate_operand`，并新增
+  `x * (-1)` / `(-1) * x` / `x / (-1)` → `MetricNeg(x)`（改写仍对 `x` 求值，未知指标 / `None` 报错照旧）；
+- `_fold_operand` 的 `MetricNeg` 分支：数值常量取负之后、原样返回之前，内层折完是 `MetricNeg` 时直接返回 `inner.operand`（`MetricNeg(MetricNeg("kills"))`
+  → `"kills"`、`-(0 - kills)` → `"kills"`、三层取反 → `MetricNeg("kills")`）；数值双重取反仍先常量折成 `float`（`MetricNeg(MetricNeg(3))` → `3.0`）；
+- `_simplify_call(name, args)`（`_fold_operand` 的 `MetricCall` 分支在全部常量求值之后调用，返回 `None` 表示不改写）：一元幂等 4 条
+  `abs(abs(x))` / `round(round(x))` / `floor(floor(x))` / `ceil(ceil(x))` → 内层同名调用原对象（`is`）；同参消去 2 条 `min(x, x)` / `max(x, x)` → `args[0]`
+  （`==` 相等即可，等值不同对象也消去）；返回的节点仍含实参，实参的求值期报错照旧；全部实参为数值常量仍常量求值优先（`abs(abs(-3))` → `3.0`、`min(2, 2)` → `2.0`）；
+- 有意不做（7.62 复核后固化）：`x / x`、`0 / x`、`0 // x`、`x // 1`、`x % 1`、`x % x` 不化简 —— `//` / `%` 在浮点下不是恒等（`2.7 // 1 == 2.0`、
+  `2.7 % 1 == 0.7`），`x / x` / `0 / x` / `0 // x` / `x % x` 在 `x == 0` 时是除零报错（折成常量会吞掉报错），`0 % x` 负除数时结果非 0；`x * (-2)`、`(-1) / x`、
+  `x ** -1` 不改写；`sqrt(sqrt(x))` / `clamp` 与跨函数改写不做；`MetricCompare` 两侧常量仍不折成布尔；不做 CSE；
+- 归一 / 描述 / 校验：`normalize_filter` / `check_filter_expr` / `fold_constants` / `describe_filter` 与六个 `filter_grid` 一行不改即受益
+  （`kills * -1 >= -2` → `-kills >= -2`、`-(-kills) == 2` → `kills == 2`、`min(kills, kills) >= 2` → `kills >= 2`、`abs(abs(kills)) > 3` → `abs(kills) > 3`）；
+  顶层直接传算术节点的合法性校验仍先于折叠（`MetricNeg(MetricNeg("kills"))` 仍报 `算术节点 -(-kills) 不能直接作为过滤条件，请用 MetricCompare 比较`）；
+  直接构造的 `MetricNeg(MetricNeg("kills"))` 描述仍是 `-(-kills)`；聚合输入化简成 `MetricNeg(...)` / 指标名会被采纳，乘除 `-1` 的权重化简成 `MetricNeg(...)`；
+  走查 JJ ~ JO 见 knowledge/04 第 4.47 节。
 """
 from __future__ import annotations
 
@@ -1000,6 +1018,8 @@ class MetricBinary:
     - 两侧都是数值常量时经 `normalize_filter` / `fold_constants` 折叠成 `float`（7.59，见 `_fold_operand`；求值报错的节点保持不折叠）；
       7.61 起两侧不都是常量时还做含指标名的代数化简（`_simplify_binary` 12 条：`kills + 0` / `0 + kills` / `kills - 0` / `kills * 1` / `1 * kills` /
       `kills / 1` / `kills ** 1` → `kills`，`kills - kills` / `kills * 0` / `0 * kills` → `0.0`，`kills ** 0` → `1.0`，`0 - kills` → `MetricNeg("kills")`）；
+      7.62 起再补 3 条乘除 `-1` 改写（`kills * -1` / `-1 * kills` / `kills / -1` → `MetricNeg("kills")`，规则共 15 条），`0 - (0 - kills)` 与
+      `(kills * -1) * -1` 经 `_negate_operand` 直接消去双重取反成 `"kills"`；
     - `MetricBinary` 只是数值操作数，**不能直接当过滤条件**（请用 `MetricCompare` 比较，否则 `normalize_filter`
       报 `算术节点 (kills + 1) 不能直接作为过滤条件，请用 MetricCompare 比较`）。
     """
@@ -1032,6 +1052,8 @@ class MetricCall:
       `ceil(x)` = `float(math.ceil(x))`；`sqrt(x)` = `math.sqrt(x)`（负数报 `算术函数 'sqrt' 的参数不能为负，得到 -4.0`）；
       `min(a, b)` / `max(a, b)`；`clamp(x, lo, hi)` = `min(max(x, lo), hi)`（`lo > hi` 报
       `算术函数 'clamp' 的下界 5.0 不能大于上界 2.0`）；
+    - 7.62 化简（`_simplify_call`，经 `normalize_filter` / `fold_constants` 自动生效）：`abs(abs(x))` / `round(round(x))` /
+      `floor(floor(x))` / `ceil(ceil(x))` → 内层同名调用原对象、`min(x, x)` / `max(x, x)` → `x`（实参照旧求值；全部实参为数值常量仍常量求值优先）；
     - `MetricCall` 只是数值操作数，**不能直接当过滤条件**（`normalize_filter` 报
       `算术节点 abs(kills) 不能直接作为过滤条件，请用 MetricCompare 比较`），请放进 `MetricCompare` 的一侧。
     """
@@ -1408,6 +1430,9 @@ class MetricNeg:
     - 描述（`_describe_arith`）：`-` + 内层描述；内层是 `MetricNeg` 或负数值时加圆括号（`MetricNeg(MetricNeg("kills"))`
       → `-(-kills)`、`MetricNeg(-2.5)` → `-(-2.5)`），其余直接拼接（`-kills`、`-(kills + 1)`、`-abs(kills)`、`-avg(kills)`、
       `-2.5`）；描述只是展示用，不保证可回读的运算优先级；
+    - 7.62 化简（经 `normalize_filter` / `fold_constants` 自动生效）：`MetricNeg(MetricNeg(x))` 消去成 `x`（`-(0 - kills)` → `"kills"`、
+      `(kills * -1) * -1` → `"kills"`、`MetricNeg(MetricNeg(3))` → `3.0`）；直接构造的 `MetricNeg(MetricNeg("kills"))` 描述仍写成 `-(-kills)`，
+      顶层直接当条件仍按原式报错；
     - `MetricNeg` 只是数值操作数，**不能直接当过滤条件**（`normalize_filter` 报
       `算术节点 -kills 不能直接作为过滤条件，请用 MetricCompare 比较`），请放进 `MetricCompare` 的一侧。
     """
@@ -1647,21 +1672,40 @@ def _is_one_constant(value: Any) -> bool:
     return _is_numeric_constant(value) and float(value) == 1.0
 
 
+def _is_minus_one_constant(value: Any) -> bool:
+    """7.62：判断是否是数值 `-1`（`-1` / `-1.0`，`bool` 不算）—— 代数化简「乘除 -1 改写」的判定口径。"""
+    return _is_numeric_constant(value) and float(value) == -1.0
+
+
+def _negate_operand(node: Any) -> Any:
+    """7.62：构造 `-node` —— 内层已是 `MetricNeg` 时直接消去双重取反（返回其操作数原对象），否则返回 `MetricNeg(node)`。"""
+    if isinstance(node, MetricNeg):
+        return node.operand
+    return MetricNeg(node)
+
+
 def _simplify_binary(op: str, left: Any, right: Any) -> Any:
-    """7.61：含指标名的代数化简（`MetricBinary` 两侧都已经 `_fold_operand` 之后的子式 → 化简结果；无规则可用返回 `None`）。
+    """7.61/7.62：含指标名的代数化简（`MetricBinary` 两侧都已经 `_fold_operand` 之后的子式 → 化简结果；无规则可用返回 `None`）。
 
     只在 `_fold_operand` 的「两侧不都是数值常量」分支命中（两侧都是常量时 `_binary_value` 常量求值优先，如 `0 + 0` → `0.0`）；
-    规则 12 条，分三类：
+    规则 15 条（7.61 的 12 条 + 7.62 的「乘除 -1 改写」3 条），分三类：
 
     - **恒等（7 条，保留操作数原对象）**：`x + 0 → x`、`0 + x → x`、`x - 0 → x`、`x * 1 → x`、`1 * x → x`、`x / 1 → x`、`x ** 1 → x`
       （`0` / `1` 由 `_is_zero_constant` / `_is_one_constant` 判定：`int` / `float` 且 `float(v) == 0.0` 或 `== 1.0`，`bool` 不算，`-0.0` 算零）；
     - **常量化（4 条，丢弃操作数，返回 `float`）**：`x - x → 0.0`（两侧节点相等 `left == right`）、`x * 0 → 0.0`、`0 * x → 0.0`、`x ** 0 → 1.0`；
-    - **改写（1 条）**：`0 - x → MetricNeg(x)`（`0.0 - x` 数值等价于 `-x`；`x` 求值为 `0.0` 时新式求值为 `-0.0`，`==` / `<` / `>` 比较等价）。
+    - **改写（4 条，经 `_negate_operand` 构造 `-x`）**：`0 - x → -x`（`0.0 - x` 数值等价于 `-x`）、`x * (-1) → -x`、`(-1) * x → -x`、
+      `x / (-1) → -x`（`-1` 由 `_is_minus_one_constant` 判定：`int` / `float` 且 `float(v) == -1.0`，`bool` 不算）；
+      `_negate_operand(x)` 在 `x` 本身是 `MetricNeg(y)` 时直接消去双重取反返回 `y` 原对象（`0 - (0 - kills)` → `"kills"`、
+      `(kills * -1) * -1` → `"kills"`、`(kills / -1) * -1` → `"kills"`），否则返回 `MetricNeg(x)`。
 
-    边界（有意不做）：`x / x`、`0 / x`、`0 // x`、`x % 1`、`x // 1` 不化简（`x` 可能为 0 要保留除零 / 整除报错，`//` 与 `%` 不是恒等）；
-    `x + 1` / `1 + x` / `x - 1` / `x * 2` / `x ** 2` 等非恒等不改写；双重取反 `0 - (0 - x)` 得到 `MetricNeg(MetricNeg(x))` 不消去
-    （`_describe_arith` 与 normalize 报错文案把 `-(-kills)` 视作独立写法）；只作用于 `MetricBinary`，`MetricNeg` / `MetricCall` 分支不动。
-    恒等类保留 `x`（`x` 的未知指标 / `None` / 除零等求值期报错照旧）；常量化类丢弃 `x`（这些报错不再触发）；`0 - x` 改写仍对 `x` 求值。
+    边界（有意不做）：`x / x`、`0 / x`、`0 // x`、`x // 1`、`x % 1`、`x % x` 不化简（7.62 复核：`//` / `%` 在浮点下不是恒等 ——
+    `2.7 // 1 == 2.0`、`2.7 % 1 == 0.7`；`x / x` / `0 / x` / `0 // x` / `x % x` 在 `x == 0` 时是除零报错，折成常量会把报错吞掉；
+    `0 % x` 在负除数时结果不为 `0`）；`x * (-2)` / `(-1) / x` / `x ** -1` / `x + 1` / `x - 1` / `x * 2` / `x ** 2` 等非恒等不改写。
+    双重取反由 `_negate_operand` 与本模块 `MetricNeg` 分支（`_fold_operand`）消去，`MetricCall` 的幂等 / 同参消去见 `_simplify_call`；
+    `MetricCompare` 两侧常量仍不折成布尔；不做公共子表达式消除。
+
+    恒等类保留 `x`（`x` 的未知指标 / `None` / 除零等求值期报错照旧）；常量化类丢弃 `x`（这些报错不再触发）；改写类（`0 - x` 与乘除 `-1`）
+    仍对 `x` 求值（`-x` 求值即对 `x` 求值后取负）。
     """
     if op == "+":
         if _is_zero_constant(right):
@@ -1675,7 +1719,7 @@ def _simplify_binary(op: str, left: Any, right: Any) -> Any:
         if left == right:
             return 0.0
         if _is_zero_constant(left):
-            return MetricNeg(right)
+            return _negate_operand(right)
         return None
     if op == "*":
         if _is_one_constant(right):
@@ -1684,10 +1728,16 @@ def _simplify_binary(op: str, left: Any, right: Any) -> Any:
             return right
         if _is_zero_constant(right) or _is_zero_constant(left):
             return 0.0
+        if _is_minus_one_constant(right):
+            return _negate_operand(left)
+        if _is_minus_one_constant(left):
+            return _negate_operand(right)
         return None
     if op == "/":
         if _is_one_constant(right):
             return left
+        if _is_minus_one_constant(right):
+            return _negate_operand(left)
         return None
     if op == "**":
         if _is_one_constant(right):
@@ -1698,6 +1748,34 @@ def _simplify_binary(op: str, left: Any, right: Any) -> Any:
     return None
 
 
+_IDEMPOTENT_CALL_NAMES = ("abs", "round", "floor", "ceil")
+_SAME_ARG_CALL_NAMES = ("min", "max")
+
+
+def _simplify_call(name: str, args: Tuple[Any, ...]) -> Any:
+    """7.62：含指标名的标量函数化简（`MetricCall` 的实参都已 `_fold_operand`、且不是「全部实参都是数值常量」的常量求值路径 → 化简结果；无规则返回 `None`）。
+
+    只在 `_fold_operand` 的 `MetricCall` 分支常量求值之后调用；两类规则都精确保持求值结果、并保留实参自身的求值期报错
+    （返回的是仍含实参的节点，实参照旧被求值）：
+
+    - **一元幂等（4 条，保留内层同名调用原对象 `is`）**：`abs(abs(x)) → abs(x)`、`round(round(x)) → round(x)`、
+      `floor(floor(x)) → floor(x)`、`ceil(ceil(x)) → ceil(x)`（条件：唯一实参是 `MetricCall` 且同名；`round` / `floor` / `ceil`
+      的结果是整数值 `float`，再套同函数不变；`abs` 对任意有限 `float` 幂等）；
+    - **同参消去（2 条，保留第一个实参原对象）**：`min(x, x) → x`、`max(x, x) → x`（两个实参 `==` 相等，等值不同对象也消去，
+      返回 `args[0]`）。
+
+    边界（有意不做）：`sqrt` / `clamp` 不改写（`sqrt(sqrt(x))` 不是恒等；`clamp(x, lo, hi)` 三参无同参规则）；跨函数改写
+    （如 `abs(MetricNeg(x)) → abs(x)`）不做；全部实参为数值常量时仍常量求值优先（`abs(abs(-3))` → `3.0`、`min(2, 2)` → `2.0`）。
+    """
+    if len(args) == 1 and name in _IDEMPOTENT_CALL_NAMES:
+        inner = args[0]
+        if isinstance(inner, MetricCall) and inner.name == name:
+            return inner
+        return None
+    if len(args) == 2 and name in _SAME_ARG_CALL_NAMES and args[0] == args[1]:
+        return args[0]
+    return None
+
 def _fold_aggregate_input(metric: Any) -> Any:
     """7.59：折叠聚合类节点的输入（`MetricAggregate` / `MetricQuantile` / 四类分组节点的 `metric`）。
 
@@ -1707,6 +1785,10 @@ def _fold_aggregate_input(metric: Any) -> Any:
     7.61 起内部子式的代数化简同样生效：化简成指标名会被采纳（`MetricBinary("+", "kills", 0)` → `"kills"`，于是一元聚合 / 分组聚合的输入
     可以写 `kills * 1` / `kills + 0`）；若化简 / 折叠后整个输入成了数值常量（`MetricBinary("*", "kills", 0)` → `0.0`、`abs(-3)` → `3.0`）
     仍原样返回原表达式（聚合输入不整体折成常量）。
+
+    7.62 起化简还覆盖「乘除 -1」「双重取反」「标量函数幂等 / 同参消去」：`avg_by(g, kills * -1)` 的输入化简成 `MetricNeg("kills")`
+    （采纳，按 `-kills` 逐点求值）、`avg(MetricNeg(MetricNeg("kills")))` 的输入化简成 `"kills"`、`avg(min(kills, kills))` 的输入化简成 `"kills"`；
+    若化简结果成了数值常量仍原样保留原表达式。
     """
     if isinstance(metric, str):
         return metric
@@ -1721,10 +1803,13 @@ def _fold_operand(node: Any) -> Any:
 
     - `MetricBinary`：先折两侧；两侧都是数值常量时用 `_binary_value` 求值，结果有限则返回该 `float`（否则保持节点不折叠，
       让报错留在求值期；`_binary_value` 抛 `ValueError` / `OverflowError` / `ZeroDivisionError` 同样不折叠）；
-      再走 7.61 代数化简 `_simplify_binary`（恒等 `x + 0 / 0 + x / x - 0 / x * 1 / 1 * x / x / 1 / x ** 1 → x`、常量化
-      `x - x / x * 0 / 0 * x → 0.0` 与 `x ** 0 → 1.0`、改写 `0 - x → MetricNeg(x)`；恒等类保留 `x` 的求值期报错，常量化类丢弃）；
-    - `MetricCall`：先折各实参；全部是数值常量时用 `_call_result` 求值（同上，报错 / 非有限保持不折叠）；
-    - `MetricNeg`：先折内层；数值常量取 `-float(inner)`（`MetricNeg(0)` → `-0.0`、`MetricNeg(-2.5)` → `2.5`）；
+      再走代数化简 `_simplify_binary`（7.61：恒等 `x + 0 / 0 + x / x - 0 / x * 1 / 1 * x / x / 1 / x ** 1 → x`、常量化
+      `x - x / x * 0 / 0 * x → 0.0` 与 `x ** 0 → 1.0`、改写 `0 - x → MetricNeg(x)`；7.62 增改写 `x * (-1)` / `(-1) * x` / `x / (-1) → MetricNeg(x)`，
+      改写统一走 `_negate_operand`：`x` 是 `MetricNeg` 时直接消去双重取反；恒等类保留 `x` 的求值期报错，常量化类丢弃）；
+    - `MetricCall`：先折各实参；全部是数值常量时用 `_call_result` 求值（同上，报错 / 非有限保持不折叠）；再走 7.62 `_simplify_call(name, args)`
+      （一元幂等 `abs(abs(x)) / round(round(x)) / floor(floor(x)) / ceil(ceil(x))` → 内层同名调用原对象、同参消去 `min(x, x) / max(x, x) → x`）；
+    - `MetricNeg`：先折内层；数值常量取 `-float(inner)`（`MetricNeg(0)` → `-0.0`、`MetricNeg(-2.5)` → `2.5`）；内层折完是 `MetricNeg` 时
+      7.62 直接消去双重取反返回 `inner.operand`（`MetricNeg(MetricNeg("kills"))` → `"kills"`、`-(0 - kills)` → `"kills"`、三层取反 → `MetricNeg("kills")`）；
     - 聚合类节点：`metric` 走 `_fold_aggregate_input`（不把整个输入折成常量），`weight` 走 `_fold_operand`（可折成常量）；
     - 其它（指标名 / 常量 / 过滤表达式节点）原样返回。
     """
@@ -1753,6 +1838,9 @@ def _fold_operand(node: Any) -> Any:
                 value = None
             if value is not None and math.isfinite(value):
                 return value
+        simplified = _simplify_call(node.name, args)
+        if simplified is not None:
+            return simplified
         if all(a is b for a, b in zip(args, node.args)):
             return node
         return MetricCall(node.name, *args)
@@ -1762,6 +1850,8 @@ def _fold_operand(node: Any) -> Any:
             value = -float(inner)
             if math.isfinite(value):
                 return value
+        if isinstance(inner, MetricNeg):
+            return inner.operand
         if inner is node.operand:
             return node
         return MetricNeg(inner)
@@ -1803,6 +1893,8 @@ def _fold_constants_expr(expr: Any) -> Any:
 
     7.61 起 `MetricCompare` 两侧的 `_fold_operand` 还包含含指标名的代数化简（如 `(kills * 1) >= 1` → `kills >= 1`、
     `(0 - kills) >= 0` → `-kills >= 0`、`(kills - kills) == 0` → `0.0 == 0`），常量求值仍优先于化简。
+    7.62 起还包含「乘除 -1」「双重取反消去」「标量函数幂等 / 同参消去」（`(kills * -1) >= -2` → `-kills >= -2`、
+    `(0 - (0 - kills)) == 2` → `kills == 2`、`min(kills, kills) >= 2` → `kills >= 2`、`abs(abs(kills)) > 3` → `abs(kills) > 3`）。
 
     - `None` / `MetricWhere` / 五个语法糖节点 → 原样返回；
     - `MetricCompare`：两侧走 `_fold_operand`（折成 `float` 或保留节点）；两侧都没变时返回原节点；
@@ -1846,8 +1938,15 @@ def fold_constants(node: Any) -> Any:
     7.61 起 `_fold_operand` 的 `MetricBinary` 分支还做含指标名的代数化简（`_simplify_binary` 12 条规则）：恒等
     `kills + 0 / 0 + kills / kills - 0 / kills * 1 / 1 * kills / kills / 1 / kills ** 1` → `"kills"`（保留操作数原对象，求值期报错照旧）、
     常量化 `kills - kills / kills * 0 / 0 * kills` → `0.0`、`kills ** 0` → `1.0`（丢弃操作数，原操作数的未知指标 / `None` / 除零报错不再触发）、
-    改写 `0 - kills` → `MetricNeg("kills")`；两侧都是数值常量时仍常量求值优先；不做 `x / x` / `0 / x` / `x // 1` / `x % 1` / 双重取反消去 /
-    公共子表达式消除；`MetricCompare` 两侧常量仍不折成布尔；幂等（化简后的结果再折返回同一对象）。
+    改写 `0 - kills` → `MetricNeg("kills")`；两侧都是数值常量时仍常量求值优先；`x / x` / `0 / x` / `x // 1` / `x % 1` 不做（浮点下非恒等 /
+    要保留除零报错），公共子表达式消除不做；`MetricCompare` 两侧常量仍不折成布尔；幂等（化简后的结果再折返回同一对象）。
+
+    7.62 起化简扩展三处（`_simplify_binary` 12 → 15 条 + `_simplify_call` 6 条 + `MetricNeg` 分支消去双重取反）：
+    - 乘除 `-1` 改写：`kills * -1` / `-1 * kills` / `kills / -1` → `MetricNeg("kills")`（仍对 `kills` 求值，未知指标 / `None` 报错照旧）；
+    - 双重取反消去：`MetricNeg(MetricNeg(x))` → `x`（`0 - (0 - kills)` → `"kills"`、`(kills * -1) * -1` → `"kills"`、`-(0 - kills)` → `"kills"`；
+      `MetricNeg(MetricNeg(3))` 仍常量折成 `3.0`）；直接构造的 `MetricNeg(MetricNeg("kills"))` 描述仍是 `-(-kills)`；
+    - 标量函数化简（`_simplify_call`）：`abs(abs(kills))` / `round(round(kills))` / `floor(floor(kills))` / `ceil(ceil(kills))` → 内层同名调用原对象、
+      `min(kills, kills)` / `max(kills, kills)` → `"kills"`（保留实参求值期报错；全部实参为数值常量仍常量求值优先 `abs(abs(-3))` → `3.0`、`min(2, 2)` → `2.0`）。
     """
     if _is_numeric_constant(node):
         return node
@@ -2712,6 +2811,11 @@ def normalize_filter(where: Any) -> Optional[Any]:
     7.61 起归一时的自动折叠还包含含指标名的代数化简（`_simplify_binary` 12 条）：`kills * 1 >= 1` 归一成 `MetricCompare("kills", ">=", 1)`、
     `0 - kills >= 0` 归一成 `MetricCompare(MetricNeg("kills"), ">=", 0)`、`kills - kills == 0` 归一成 `MetricCompare(0.0, "==", 0)`、
     `kills * 0 >= 1` 归一成 `MetricCompare(0.0, ">=", 1)`；直接传算术 / 聚合等节点的合法性校验仍先于折叠（报错文案用原式描述）。
+
+    7.62 起自动折叠还做乘除 `-1` 改写、双重取反消去、标量函数幂等 / 同参消去：`kills * -1 >= -2` 归一成 `MetricCompare(MetricNeg("kills"), ">=", -2)`、
+    `-(-kills) == 2` 归一成 `MetricCompare("kills", "==", 2)`、`min(kills, kills) >= 2` 归一成 `MetricCompare("kills", ">=", 2)`、
+    `abs(abs(kills)) > 3` 归一成 `MetricCompare(MetricCall("abs", "kills"), ">", 3)`；`x / x` / `0 / x` / `x // 1` / `x % 1` 仍不化简；
+    直接传算术 / 聚合等节点的合法性校验仍先于折叠（`MetricNeg(MetricNeg("kills"))` 直接当条件仍报 `算术节点 -(-kills) 不能直接作为过滤条件，请用 MetricCompare 比较`）。
     """
     return _fold_constants_expr(_normalize_filter(where, 0))
 
@@ -2803,6 +2907,8 @@ def describe_filter(node: Any) -> str:
     - 7.61 代数化简：归一即化简，描述按化简后的表达式输出（如 `(kills + 0) >= 1` → `kills >= 1`、`(0 - kills) >= 0` → `-kills >= 0`、
       `(kills - kills) == 0` → `0.0 == 0`、`(kills ** 0) == 1` → `1.0 == 1`、`(kills * 1) > 0` → `kills > 0`）；
       空结果报错文案同样回显化简后的条件；
+    - 7.62 代数化简（乘除 `-1` / 双重取反消去 / 标量函数幂等与同参消去）：同样先归一后描述（`(kills * -1) >= -2` → `-kills >= -2`、
+      `-(-kills) == 2` → `kills == 2`、`min(kills, kills) >= 2` → `kills >= 2`、`abs(abs(kills)) > 3` → `abs(kills) > 3`）；
     - 平铺条件（叶子或叶子组成的 `MetricAll`）的输出与 `describe_where` 逐字符一致。
     """
     expr = normalize_filter(node)
