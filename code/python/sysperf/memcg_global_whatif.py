@@ -1,4 +1,4 @@
-"""整机水位 × cgroup 限额联动层的 what-if 扫描（`link.min_kb / link.low_kb / link.protect_low / link.compress_ms_per_mb / link.swap_cost_some_per_mb / link.zram_compress.<字段> / group.<组名>.low_kb / group.<组名>.compressibility` → 指标表 / 主效应 / 交互表 / 帕累托前沿 / 评分）。
+"""整机水位 × cgroup 限额联动层的 what-if 扫描（`link.min_kb / link.low_kb / link.protect_low / link.compress_ms_per_mb / link.swap_cost_some_per_mb / link.zram_compress.<字段> / link.lmkd.<字段> / group.<组名>.low_kb / group.<组名>.compressibility` → 指标表 / 主效应 / 交互表 / 帕累托前沿 / 评分）。
 
 对应知识点：`knowledge/04-cgroup-v1-v2.md` 第 4.9 节（4.8 的联调模型 + 4.3 的 what-if 方法）。
 
@@ -19,6 +19,11 @@
     `incompressible_ms_per_mb` / `some_per_compress_ms` 只改非线性耗时 `global_zram_compress_ms` 与 some 反馈（回收行为
     不变）；`decompress_ms_per_mb` / `copy_ms_per_mb` / `order` 在整机层不生效（整机回收没有换入模型、供体顺序仍是
     `(−excess, 组配置顺序)`、组内成员仍是 `(−oom_score_adj, pid)`，见 knowledge/04 4.11 / 4.12 边界）；
+  - `link.lmkd.<LinkLmkdConfig 字段>`（7.30）：整机补不满 min 水位时 LMKD 兜底杀进程的配置
+    `min_adj / kill_timeout_ms / kill_heaviest`（`kill_heaviest` 是 bool 轴）；**要求基准 `link.lmkd` 非 None**，否则
+    `ValueError`（`link.lmkd.* 轴需要 base link 已配置 lmkd（LinkLmkdConfig）`）。换出的 `LinkLmkdConfig` 走
+    `validate_link_lmkd_config`（`min_adj 必须在 [0, 1000] 之间` / `kill_timeout_ms 不能为负` / `kill_heaviest 必须是 bool`）；
+    三条轴直接改「杀谁 / 冷却多久 / 杀几下」：基线 `link.lmkd=None` 时网格照旧不杀进程（`lmkd_kills=0`）；
   - `group.<组名>.low_kb` / `group.<组名>.compressibility`：某组的 `memory.low` 软保护线（默认 0）或组级可压缩页比例
     c（默认 1.0，7.27；c ∈ (0, 1]，只在基准 `link.zram_compress` 非 None 时影响整机回收的 `r_eff` 与非线性耗时，
     `zram_compress=None` 时纯空转）；组名必须出现在 `base_groups` 里，否则 `ValueError`。
@@ -34,6 +39,9 @@
   group.<组名>.<组内字段> / *_total` 之上追加整机联动的键）：
   - 整机累计：`global_reclaimed_file_kb / global_swapped_kb / global_ok_steps / global_kswapd_steps /
     global_direct_steps / under_min_steps / global_min_kb / global_low_kb / protect_low`；
+  - 整机 LMKD 兜底（7.30 进扁平化）：`lmkd_kills`（累计击杀成员数）/ `lmkd_blocked_steps`（被冷却挡住或没候选的步数）/
+    `lmkd_blocked_reason_counts.kill_timeout` 与 `lmkd_blocked_reason_counts.no_victim`（按原因分列，未出现的原因记 0；
+    `lmkd=None` 时全 0）；`lmkd_killed_pids` 是列表、不进扁平化指标（要看被杀 pid 直接构造 `MemcgGlobalLink` 读 `summary()`）；
   - 整机换出代价：`global_compress_ms`（换出压缩 CPU 耗时合计 ms）/ `global_swap_cost_some`（换出叠加到整机 some
     的增量合计百分点）/ `global_compress_ms_per_mb / global_swap_cost_some_per_mb`（本点两个系数快照）；
     `global_zram_compress_ms / global_zram_compress_cost_some`（7.26：非线性 zram 压缩耗时合计 ms 与对应
@@ -49,10 +57,11 @@
 
 约束（都会抛 `ValueError`，信息里带出错的轴或组合）：
 - `axes` 不能为空；每个轴的取值不能为空；轴名归一后不能重复；总点数不能超过 `max_points`（默认 256）；
-- 轴名无法识别、`GlobalLinkConfig` 字段名不认识、`ZramCompressConfig` 字段名不认识、组名不在 `base_groups` 里、
-  组轴字段不是 `low_kb / compressibility`；
+- 轴名无法识别、`GlobalLinkConfig` 字段名不认识、`ZramCompressConfig` 字段名不认识、`LinkLmkdConfig` 字段名不认识、
+  组名不在 `base_groups` 里、组轴字段不是 `low_kb / compressibility`；
 - 某个组合本身非法（如 `link.low_kb < link.min_kb`、`link.min_kb=-1`、`link.protect_low=1`、`group.bg.low_kb=-1`、
-  `group.fg.compressibility=0`、`link.zram_compress.order="bad"`、扫 `link.zram_compress.*` 但基准 `link.zram_compress=None`）时，
+  `group.fg.compressibility=0`、`link.zram_compress.order="bad"`、扫 `link.zram_compress.*` 但基准 `link.zram_compress=None`、
+  扫 `link.lmkd.*` 但基准 `link.lmkd=None`、`min_adj` 越界 / `kill_timeout_ms` 为负 / `kill_heaviest` 非 bool）时，
   异常信息以 `参数组合 {...} 非法:` 开头，保留原始 `ValueError` 说明作为 `__cause__`。
 
 所有数值都是教学模型的确定性回放结果，不是真机标定。
@@ -64,7 +73,7 @@ from dataclasses import dataclass, fields, replace
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from .memcg import MemcgCharge, MemcgConfig, MemcgGroupConfig, MemcgMember
-from .memcg_global import GlobalLinkConfig, MemcgGlobalLink
+from .memcg_global import GlobalLinkConfig, LinkLmkdConfig, MemcgGlobalLink
 from .memcg_whatif import flatten_memcg_summary
 from .zram_compress import ZramCompressConfig
 from .whatif_query import (
@@ -84,6 +93,8 @@ from .whatif_query import (
 LINK_AXIS_PREFIX = "link."
 # 嵌套 zram 压缩配置的轴前缀（7.27：link.zram_compress.<ZramCompressConfig 字段>，要求基准 link.zram_compress 非 None）
 ZRAM_COMPRESS_AXIS_PREFIX = "link.zram_compress."
+# 嵌套 LMKD 兜底配置的轴前缀（7.30：link.lmkd.<LinkLmkdConfig 字段>，要求基准 link.lmkd 非 None）
+LMKD_AXIS_PREFIX = "link.lmkd."
 GROUP_AXIS_PREFIX = "group."
 
 # GlobalLinkConfig 中可作为轴的字段（嵌套的 psi / zram_compress 配置不是直接轴：psi 不扫、zram_compress 走 link.zram_compress.<字段>）
@@ -98,6 +109,10 @@ LINK_AXIS_FIELDS = frozenset(
 )
 # ZramCompressConfig 中可作为轴的字段（7.27，由 dataclass 字段自动推导：五系数 + order）
 ZRAM_COMPRESS_FIELDS = frozenset(f.name for f in fields(ZramCompressConfig))
+# LinkLmkdConfig 中可作为轴的字段（7.30，由 dataclass 字段自动推导：min_adj / kill_timeout_ms / kill_heaviest）
+LMKD_FIELDS = frozenset(f.name for f in fields(LinkLmkdConfig))
+# LMKD 兜底被挡住 / 没候选的原因（与 memcg_global 的 blocked_reason 取值同口径；扁平化成固定两列，缺省 0）
+LMKD_BLOCKED_REASONS = ("kill_timeout", "no_victim")
 # 组轴：memory.low 与组级可压缩页比例 compressibility（7.27）；组内 high_kb / max_kb / oom_group 归 memcg_whatif 管
 GLOBAL_GROUP_FIELDS = frozenset({"low_kb", "compressibility"})
 
@@ -122,6 +137,9 @@ GLOBAL_SUMMARY_KEYS = (
     "global_swap_cost_some_per_mb",
     "global_zram_compress_ms",
     "global_zram_compress_cost_some",
+    # 7.30：LMKD 兜底标量指标（`lmkd_blocked_reason_counts` 是字典、`lmkd_killed_pids` 是列表，由 flatten 拆成固定列）
+    "lmkd_kills",
+    "lmkd_blocked_steps",
 )
 
 # 派生指标（不在扁平化 summary 里）
@@ -136,6 +154,7 @@ def parse_global_axis(name: str) -> Tuple[str, str, str]:
     - `link.<字段>` → `("link", "", <min_kb|low_kb|protect_low|compress_ms_per_mb|swap_cost_some_per_mb>)`；
     - `link.zram_compress.<字段>` → `("zram_compress", "", <ZramCompressConfig 字段>)`（7.27：`compress_ms_per_mb /
       incompressible_ms_per_mb / decompress_ms_per_mb / copy_ms_per_mb / order / some_per_compress_ms`）；
+    - `link.lmkd.<字段>` → `("lmkd", "", <min_adj|kill_timeout_ms|kill_heaviest>)`（7.30）；
     - `group.<组名>.low_kb` / `group.<组名>.compressibility` → `("group", <组名>, <low_kb|compressibility>)`；
     - 其他写法 → `ValueError`。
     """
@@ -151,10 +170,17 @@ def parse_global_axis(name: str) -> Tuple[str, str, str]:
                     f"incompressible_ms_per_mb、decompress_ms_per_mb、copy_ms_per_mb、order 或 some_per_compress_ms）"
                 )
             return "zram_compress", "", field
+        if rest.startswith("lmkd."):
+            field = rest[len("lmkd."):]
+            if field not in LMKD_FIELDS:
+                raise ValueError(
+                    f"未知的 LinkLmkdConfig 轴字段: {name}（支持 link.lmkd.min_adj、kill_timeout_ms 或 kill_heaviest）"
+                )
+            return "lmkd", "", field
         if rest not in LINK_AXIS_FIELDS:
             raise ValueError(
                 f"未知的 GlobalLinkConfig 轴字段: {name}（支持 link.min_kb、low_kb、protect_low、"
-                f"compress_ms_per_mb、swap_cost_some_per_mb，或嵌套的 link.zram_compress.<字段>）"
+                f"compress_ms_per_mb、swap_cost_some_per_mb，或嵌套的 link.zram_compress.<字段> / link.lmkd.<字段>）"
             )
         return "link", "", rest
     if name.startswith(GROUP_AXIS_PREFIX):
@@ -167,17 +193,20 @@ def parse_global_axis(name: str) -> Tuple[str, str, str]:
         return "group", group, field
     raise ValueError(
         f"无法识别的轴名 {name!r}（支持 link.min_kb|low_kb|protect_low|compress_ms_per_mb|swap_cost_some_per_mb、"
-        f"link.zram_compress.<字段>、group.<组名>.low_kb|compressibility）"
+        f"link.zram_compress.<字段>、link.lmkd.<字段>、group.<组名>.low_kb|compressibility）"
     )
 
 
 def canonical_global_axis_name(name: str) -> str:
-    """轴名的规范写法：`link.<字段>` / `link.zram_compress.<字段>` / `group.<组名>.<low_kb|compressibility>`。"""
+    """轴名的规范写法：`link.<字段>` / `link.zram_compress.<字段>` / `link.lmkd.<字段>` /
+    `group.<组名>.<low_kb|compressibility>`。"""
     kind, group, field = parse_global_axis(name)
     if kind == "link":
         return f"{LINK_AXIS_PREFIX}{field}"
     if kind == "zram_compress":
         return f"{ZRAM_COMPRESS_AXIS_PREFIX}{field}"
+    if kind == "lmkd":
+        return f"{LMKD_AXIS_PREFIX}{field}"
     return f"{GROUP_AXIS_PREFIX}{group}.{field}"
 
 
@@ -195,12 +224,17 @@ def apply_global_axes(
       `link.zram_compress.* 轴需要 base link 已配置 zram_compress（ZramCompressConfig）`），对 `replace(link.zram_compress, ...)`
       得到的 `ZramCompressConfig` 再走 `replace(link, zram_compress=...)` → `validate_zram_compress_config`（order 非法 /
       系数为负或 NaN → `ValueError`）；
+    - `link.lmkd.*` 轴（7.30）：要求 `link.lmkd` 非 None（否则 `ValueError`
+      `link.lmkd.* 轴需要 base link 已配置 lmkd（LinkLmkdConfig）`），对 `replace(link.lmkd, ...)` 得到的
+      `LinkLmkdConfig` 再走 `replace(link, lmkd=...)` → `validate_link_lmkd_config`（`min_adj` 越界 / `kill_timeout_ms`
+      为负 / `kill_heaviest` 非 bool → `ValueError`）；
     - `group.<组名>.low_kb` / `group.<组名>.compressibility` 只替换该组的对应字段（为负 / c 不在 (0, 1] →
       `MemcgGroupConfig` 校验 `ValueError`）；组名不在 `groups` 里 → `ValueError`。
     """
     base_names = [g.name for g in groups]
     link_updates: Dict[str, Any] = {}
     zram_updates: Dict[str, Any] = {}
+    lmkd_updates: Dict[str, Any] = {}
     group_updates: Dict[str, Dict[str, Any]] = {}
     for name, value in params.items():
         kind, group, field = parse_global_axis(name)
@@ -208,6 +242,8 @@ def apply_global_axes(
             link_updates[field] = value
         elif kind == "zram_compress":
             zram_updates[field] = value
+        elif kind == "lmkd":
+            lmkd_updates[field] = value
         else:
             if group not in base_names:
                 raise ValueError(f"未知的组: {group!r}（可用的组: {', '.join(base_names)}）")
@@ -218,6 +254,12 @@ def apply_global_axes(
                 "link.zram_compress.* 轴需要 base link 已配置 zram_compress（ZramCompressConfig）"
             )
         link_updates["zram_compress"] = replace(link.zram_compress, **zram_updates)
+    if lmkd_updates:
+        if link.lmkd is None:
+            raise ValueError(
+                "link.lmkd.* 轴需要 base link 已配置 lmkd（LinkLmkdConfig）"
+            )
+        link_updates["lmkd"] = replace(link.lmkd, **lmkd_updates)
     lk = replace(link, **link_updates) if link_updates else link
     out: List[MemcgGroupConfig] = []
     for g in groups:
@@ -231,9 +273,13 @@ def flatten_global_link_summary(summary: Mapping[str, Any]) -> Dict[str, Any]:
 
     - 先复用 `memcg_whatif.flatten_memcg_summary`：`steps / free_kb / zram_used_kb / zram_peak_kb`、
       `group.<组名>.<组内字段>`（组内回收 / 组内 PSI，不含整机回收）、`*_total`（组内合计）；
-    - 再搬入 `GLOBAL_SUMMARY_KEYS` 的 19 个整机联动键（`global_* / under_min_steps / global_min_kb /
-      global_low_kb / protect_low / sys_psi_*` 四项 / `global_compress_ms / global_swap_cost_some` 与两个系数快照）；
-    - 供体计数拆成 `global_donor_steps.<组名>` 与合计 `global_donor_steps_total`。
+    - 再搬入 `GLOBAL_SUMMARY_KEYS` 的 21 个整机联动键（`global_* / under_min_steps / global_min_kb /
+      global_low_kb / protect_low / sys_psi_*` 四项 / `global_compress_ms / global_swap_cost_some` 与两个系数快照 /
+      7.26 非线性 zram 两键 / 7.30 `lmkd_kills / lmkd_blocked_steps`）；
+    - 供体计数拆成 `global_donor_steps.<组名>` 与合计 `global_donor_steps_total`；
+    - LMKD 阻断原因（7.30）拆成固定两列 `lmkd_blocked_reason_counts.kill_timeout` 与
+      `lmkd_blocked_reason_counts.no_victim`（未出现的原因记 0，`lmkd=None` 时两列均 0）；`lmkd_blocked_reason_counts`
+      原字典与 `lmkd_killed_pids` 列表不进扁平化指标（非标量，不能进 pareto / score）。
     """
     flat: Dict[str, Any] = flatten_memcg_summary(summary)
     for key in GLOBAL_SUMMARY_KEYS:
@@ -244,6 +290,12 @@ def flatten_global_link_summary(summary: Mapping[str, Any]) -> Dict[str, Any]:
         flat[f"global_donor_steps.{name}"] = count
         donor_total += count
     flat["global_donor_steps_total"] = donor_total
+    reason_counts = summary.get("lmkd_blocked_reason_counts") or {}
+    for reason in LMKD_BLOCKED_REASONS:
+        flat[f"lmkd_blocked_reason_counts.{reason}"] = reason_counts.get(reason, 0)
+    for reason, count in reason_counts.items():
+        if reason not in LMKD_BLOCKED_REASONS:
+            flat[f"lmkd_blocked_reason_counts.{reason}"] = count
     return flat
 
 
