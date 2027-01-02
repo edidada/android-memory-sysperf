@@ -95,6 +95,15 @@
     只出次数 > 0 的原因；没有任何阻断 → `[]`；每次返回全新的字典 / 列表；与 `grid.blocked_reason_attribution()`
     的 2 个归属键逐行一致（行内容只差参数键集合）；`_row_summary` / `PARETO_METRICS` / `OPTIONAL_AXES` /
     `detail_rows()` 与 7.29 ~ 7.34 的既有口径全部不变。
+- 7.36 跨点视图导出（闭合 7.35 报告遗留「跨点视图无 JSON / CSV 导出」）——报告新增
+  `export(kind, *, fmt="json", indent=2)`：把 5 张跨点视图（`kills_by_pid / kill_timeline / kill_attribution /
+  blocked_reasons / blocked_reason_attribution`，即同名方法，取 `rows` 口径 = 行 ↔ 点 1:1）导出成文本——
+  `fmt="json"` 为记录数组（元组 → 列表、原生类型与键序保留，默认 2 空格缩进、末尾 `\n`，空视图 `"[]\n"`）；
+  `fmt="csv"` 为首行表头 + 每条记录一行（`\n` 换行、最少引号、`None → ""` / `bool → true|false` / tuple·list → `|`
+  连接；三张固定口径视图用固定表头，两张归属明细按记录键首次出现顺序推导列 = 11 个行参数快照在前、归属键在后，
+  空明细只剩归属尾键）。实现委托 `memcg_global_export.export_result_view`（纯标准库、只读、不写文件），与
+  `grid.export(...)` 只在参数键集合上不同（行参数快照 vs 点参数）；`_row_summary` / `PARETO_METRICS` / `OPTIONAL_AXES` /
+  `detail_rows()` 与 7.29 ~ 7.35 的既有口径全部不变。
 
 注意 `PARETO_METRICS` 默认是 `under_min_peak_kb / compress_ms / swap_cost_some / zram_peak_kb / zram_compress_ms /
 zram_compress_cost_some`（全部越小越好；7.27 把非线性两本账补进默认前沿——未配置 `link.zram_compress` 时它们恒 0.0、
@@ -110,6 +119,7 @@ from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Seque
 
 from .memcg import MemcgCharge, MemcgConfig, MemcgGroupConfig, MemcgMember
 from .memcg_global import GlobalLinkConfig, GlobalLinkKill
+from .memcg_global_export import export_result_view
 from .memcg_global_whatif import (
     MemcgGlobalWhatIfPoint,
     MemcgGlobalWhatIfResult,
@@ -582,6 +592,18 @@ class MemcgGlobalCostBenefitReport:
                 detail["blocked_steps"] = count
                 out.append(detail)
         return out
+
+    # ---------- 7.36：跨点视图的 JSON / CSV 导出 ----------
+    def export(self, kind: str, *, fmt: str = "json", indent: Optional[int] = 2) -> str:
+        """把指定跨点视图导出为 JSON / CSV 文本（7.36，闭合 7.35 报告遗留「跨点视图无 JSON / CSV 导出」）。
+
+        `kind` ∈ `VIEW_KINDS`（`kills_by_pid / kill_timeline / kill_attribution / blocked_reasons /
+        blocked_reason_attribution`，即同名视图方法，取 `rows` 口径 = 行 ↔ 点 1:1）；`fmt` ∈ `{"json", "csv"}`；
+        JSON 默认 `indent=2`（`None` → 单行紧凑），CSV 忽略 `indent`。返回文本末尾带一个换行符、
+        `ensure_ascii=False`；只读（不改行 / 报告对象，没有击杀或阻断时导出 `"[]\\n"` 或只有表头）。
+        实现委托模块级 `export_result_view`（见 `memcg_global_export.py` 与 knowledge/04 4.21）。
+        """
+        return export_result_view(self, kind, fmt=fmt, indent=indent)
 
 
 def _row_from_point(

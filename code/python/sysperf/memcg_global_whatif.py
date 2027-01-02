@@ -95,10 +95,19 @@
     点内原因首次出现顺序，只出次数 > 0 的原因）；两个视图由模块级纯函数 `aggregate_blocked_reasons(point_blocked)` 实现
     （入参是「每点一个 原因 → 次数 映射」的任意可迭代对象）；没有任何阻断时 `{}` / `[]`；每次返回全新字典 / 列表；
     不改 `summary` / `pareto` / `score` / `detail_rows()`；
+  - **跨点视图导出（7.36，闭合 7.35 报告遗留「跨点视图无 JSON / CSV 导出」）**：`MemcgGlobalWhatIfResult.export(kind, *,
+    fmt="json", indent=2)` 把 5 张跨点视图（`kills_by_pid / kill_timeline / kill_attribution / blocked_reasons /
+    blocked_reason_attribution`，即同名方法）导出成文本——`fmt="json"` 为记录数组（元组 → 列表、原生类型与键序保留，
+    默认 2 空格缩进、末尾 `\n`，空视图 `"[]\n"`）；`fmt="csv"` 为首行表头 + 每条记录一行（`\n` 换行、最少引号、
+    单元格 `None → ""` / `bool → true|false` / tuple·list → `|` 连接如 `ts_ms 0|0|1000`、`pids 101|102`；三张固定口径
+    视图用固定表头，两张归属明细按记录键首次出现顺序推导列、空明细只剩归属尾键）。实现是 `memcg_global_export.py`
+    的纯函数（`VIEW_KINDS / EXPORT_FORMATS / view_records / view_columns / encode_cell / export_view / export_json /
+    export_csv / export_all_views / export_result_view`），只读、不写文件、不碰模拟器，不改 `summary / pareto /
+    score / detail_rows()`；子网格 `subset()` 上同名导出只含子网格的点，`lmkd=None` 时导出空视图文本；
 - `MemcgGlobalWhatIfResult` 提供 `find / values / best / marginal / pivot / pivot3 / pivot_n / pareto / score / rows`，
   实现全部委托公共模块 `whatif_query.py`（与 `memcg_whatif` / `lmkd_whatif` 共用同一份实现，见 knowledge/12 7.15 节）；
   7.34 另加 `subset`（模块级 `select_subgrid`）与 `kill_attribution`；7.35 另加 `blocked_reasons`（模块级
-  `aggregate_blocked_reasons`）与 `blocked_reason_attribution`。
+  `aggregate_blocked_reasons`）与 `blocked_reason_attribution`；7.36 另加 `export`（模块级 `memcg_global_export`）。
 
 约束（都会抛 `ValueError`，信息里带出错的轴或组合）：
 - `axes` 不能为空；每个轴的取值不能为空；轴名归一后不能重复；总点数不能超过 `max_points`（默认 256）；
@@ -119,6 +128,7 @@ from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Seque
 
 from .memcg import MemcgCharge, MemcgConfig, MemcgGroupConfig, MemcgMember
 from .memcg_global import GlobalLinkConfig, GlobalLinkKill, LinkLmkdConfig, MemcgGlobalLink
+from .memcg_global_export import export_result_view
 from .memcg_whatif import flatten_memcg_summary
 from .zram_compress import ZramCompressConfig
 from .whatif_query import (
@@ -867,6 +877,18 @@ class MemcgGlobalWhatIfResult:
                 row["blocked_steps"] = count
                 out.append(row)
         return out
+
+    # ---------- 7.36：跨点视图的 JSON / CSV 导出 ----------
+    def export(self, kind: str, *, fmt: str = "json", indent: Optional[int] = 2) -> str:
+        """把指定跨点视图导出为 JSON / CSV 文本（7.36，闭合 7.35 报告遗留「跨点视图无 JSON / CSV 导出」）。
+
+        `kind` ∈ `VIEW_KINDS`（`kills_by_pid / kill_timeline / kill_attribution / blocked_reasons /
+        blocked_reason_attribution`，即同名视图方法）；`fmt` ∈ `{"json", "csv"}`；JSON 默认 `indent=2`
+        （`None` → 单行紧凑），CSV 忽略 `indent`。返回文本末尾带一个换行符、`ensure_ascii=False`；
+        只读（不改点 / 视图对象，`lmkd=None` 时导出 `"[]\\n"` 或只有表头）；子网格 `subset()` 上只含子网格的点。
+        实现委托模块级 `export_result_view`（见 `memcg_global_export.py` 与 knowledge/04 4.21）。
+        """
+        return export_result_view(self, kind, fmt=fmt, indent=indent)
 
 
 def run_memcg_global_grid(

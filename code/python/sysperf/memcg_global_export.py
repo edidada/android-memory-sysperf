@@ -1,0 +1,273 @@
+"""整机联动跨点视图的 JSON / CSV 导出（7.36，闭合 7.35 遗留「跨点视图无 JSON / CSV 导出」）。
+
+对应知识点：`knowledge/04-cgroup-v1-v2.md` 第 4.21 节（4.18 ~ 4.20 的 5 张跨点视图 + 7.34 的 `subset()` 子网格 / 子报告）。
+
+`memcg_global_whatif` / `memcg_global_cost_benefit` 已经能把整机联动的 LMKD 击杀与阻断明细汇总成 5 张只读视图
+（`kills_by_pid()` / `kill_timeline()` / `kill_attribution()` / `blocked_reasons()` / `blocked_reason_attribution()`），
+但返回值里还夹着 `tuple`（`ts_ms` / `pids`）、`None`、`bool`、`float`，交付给下游（表格、CI artifact、排障复盘）
+时还要再手写一遍序列化。本模块把「视图 → 文本」收成一层纯函数（只用标准库 `json` / `csv` / `io`，不碰模拟器、
+不改视图对象、不做文件 I/O），并给两层结果对象补一个 `export(kind, *, fmt="json")` 便捷入口：
+
+- 视图名（`VIEW_KINDS`，与结果对象 / 报告上的同名方法一致）：
+  `kills_by_pid / kill_timeline / kill_attribution / blocked_reasons / blocked_reason_attribution`；
+- 导出格式（`EXPORT_FORMATS`）：`json`（默认）/ `csv`；
+- 规范化 `view_records(kind, view) -> List[Dict[str, Any]]`：五张视图先统一成「按原顺序的扁平记录列表」——
+  `kills_by_pid` / `blocked_reasons` 是 `映射.values()` 的条目（外层键已包含在条目里：`pid` / `reason`），
+  `kill_timeline` / `kill_attribution` / `blocked_reason_attribution` 直接是列表；每条记录元组 → 列表，
+  `None / bool / int / float / str` 保留原生类型，键序保留（固定口径视图按常量键序重建记录，归属明细保留原键序）；
+- JSON：`json.dumps(records, ensure_ascii=False, indent=indent) + "\\n"`，默认 `indent=2`（`indent=None` → 单行紧凑），
+  数组元素就是 `view_records` 的记录（原生类型、键序保留）；空视图 → `"[]\\n"`；
+- CSV：`export_csv(kind, view)` —— 首行表头 + 每条记录一行，行终止符 `\\n`，最少引号（`csv.writer` 默认
+  `QUOTE_MINIMAL`，含逗号 / 引号 / 换行的单元格会加引号）；表头列序：
+  - 三张固定口径视图用常量列序 `KILLS_BY_PID_COLUMNS / KILL_TIMELINE_COLUMNS / BLOCKED_REASON_COLUMNS`
+    （分别等于 whatif 的 `KILLS_BY_PID_KEYS / KILL_TIMELINE_KEYS / BLOCKED_BY_REASON_KEYS`）；
+  - 两张归属明细（`kill_attribution` / `blocked_reason_attribution`）按记录键的**首次出现顺序**推导列
+    （点 / 行参数在前、归属键在后），空明细只剩归属尾键（`KILL_RECORD_COLUMNS` / `BLOCKED_ATTRIBUTION_COLUMNS`）；
+- 单元格编码 `encode_cell(value)`：`None → ""`；`bool → "true" / "false"`（小写）；`int / float / str → str(value)`；
+  `tuple / list →` 每个元素按同一规则编码后用 `|`（`LIST_JOIN`）连接（空元组 → `""`），例如
+  `ts_ms (0, 0, 1000)` → `0|0|1000`、`pids (101, 102)` → `101|102`；记录缺某列（手工构造的键集合不一致）→ `""`；
+- 校验（都是 `ValueError`）：
+  - 未知视图：`未知视图 'x'（可选: kills_by_pid, kill_timeline, kill_attribution, blocked_reasons, blocked_reason_attribution）`；
+  - 未知格式：`未知导出格式 'xml'（可选: 'json', 'csv'）`；
+  - `indent` 必须是非负整数或 `None`（`bool` 不算整数）：`indent 必须是非负整数或 None，得到 ...`；
+  - 映射类视图传入非映射：`kills_by_pid 视图必须是映射（键 → 条目）`；序列类视图不可迭代 / 传成字符串或映射：
+    `<kind> 视图必须是条目序列`；
+  - 条目不是映射：`<kind> 条目必须是映射，得到 ...`；条目缺必需键：`<kind> 条目缺少键 'x'（需要: ...）`；
+- 约定：只读（不改视图对象、不改结果对象——视图方法本身返回副本）；每次调用都生成新字符串；不写文件
+  （落盘由调用方决定，文本统一 `\\n` 换行、`ensure_ascii=False` 保留中文）；
+  `export_all_views(result, fmt=...)` 一次导出 5 张视图（`{kind: text}`，键序 = `VIEW_KINDS`）；
+  `export_result_view(result, kind, fmt=...)` 按同名方法取视图再导出（`MemcgGlobalWhatIfResult.export` /
+  `MemcgGlobalCostBenefitReport.export` 委托它）。
+
+所有数值都是教学模型的确定性回放结果，不是真机标定。
+"""
+from __future__ import annotations
+
+import csv
+import io
+import json
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+
+# 支持的 5 张跨点视图（名字 == 结果对象 / 报告上的同名方法名）
+VIEW_KINDS: Tuple[str, ...] = (
+    "kills_by_pid",
+    "kill_timeline",
+    "kill_attribution",
+    "blocked_reasons",
+    "blocked_reason_attribution",
+)
+# 支持的导出格式
+EXPORT_FORMATS: Tuple[str, ...] = ("json", "csv")
+
+# 固定表头（列序与 `memcg_global_whatif` 的 KILLS_BY_PID_KEYS / KILL_TIMELINE_KEYS / BLOCKED_BY_REASON_KEYS
+# 以及 KILL_RECORD_KEYS / BLOCKED_REASON_ROW_KEYS 一致；本模块不 import whatif，避免循环依赖，测试里逐项断言相等）
+KILLS_BY_PID_COLUMNS = (
+    "pid",
+    "name",
+    "group",
+    "oom_score_adj",
+    "kills",
+    "freed_kb_total",
+    "ts_ms",
+)
+KILL_TIMELINE_COLUMNS = ("ts_ms", "kills", "freed_kb_total", "pids", "points")
+BLOCKED_REASON_COLUMNS = ("reason", "steps", "points", "max_per_point", "share")
+KILL_RECORD_COLUMNS = (
+    "ts_ms",
+    "group",
+    "pid",
+    "name",
+    "oom_score_adj",
+    "freed_kb",
+    "reason",
+)
+BLOCKED_ATTRIBUTION_COLUMNS = ("reason", "blocked_steps")
+
+# CSV 里 list / tuple 单元格的分隔符（如 ts_ms "0|0|1000"、pids "101|102"）
+LIST_JOIN = "|"
+
+_FIXED_COLUMNS: Dict[str, Tuple[str, ...]] = {
+    "kills_by_pid": KILLS_BY_PID_COLUMNS,
+    "kill_timeline": KILL_TIMELINE_COLUMNS,
+    "blocked_reasons": BLOCKED_REASON_COLUMNS,
+}
+_TAIL_COLUMNS: Dict[str, Tuple[str, ...]] = {
+    "kill_attribution": KILL_RECORD_COLUMNS,
+    "blocked_reason_attribution": BLOCKED_ATTRIBUTION_COLUMNS,
+}
+
+
+def _check_view_kind(kind: str) -> None:
+    if kind not in VIEW_KINDS:
+        raise ValueError(
+            f"未知视图 {kind!r}（可选: {', '.join(VIEW_KINDS)}）"
+        )
+
+
+def _check_format(fmt: str) -> None:
+    if fmt not in EXPORT_FORMATS:
+        raise ValueError(f"未知导出格式 {fmt!r}（可选: 'json', 'csv'）")
+
+
+def _check_indent(indent: Optional[int]) -> None:
+    if indent is None:
+        return
+    if isinstance(indent, bool) or not isinstance(indent, int) or indent < 0:
+        raise ValueError(f"indent 必须是非负整数或 None，得到 {indent!r}")
+
+
+def _json_ready(value: Any) -> Any:
+    """记录里的值转成 JSON 就绪：`tuple / list → list`（递归），其余原样（`None / bool / int / float / str`）。"""
+    if isinstance(value, (tuple, list)):
+        return [_json_ready(item) for item in value]
+    return value
+
+
+def _record_from_entry(kind: str, entry: Any, columns: Sequence[str]) -> Dict[str, Any]:
+    """固定口径视图的条目 → 记录：校验是映射且含全部列，按键序 = `columns` 重建。"""
+    if not isinstance(entry, Mapping):
+        raise ValueError(f"{kind} 条目必须是映射，得到 {type(entry).__name__}")
+    for column in columns:
+        if column not in entry:
+            raise ValueError(
+                f"{kind} 条目缺少键 {column!r}（需要: {', '.join(columns)}）"
+            )
+    return {column: _json_ready(entry[column]) for column in columns}
+
+
+def _mapping_records(kind: str, view: Any, columns: Sequence[str]) -> List[Dict[str, Any]]:
+    """映射类视图（`kills_by_pid` / `blocked_reasons`）→ 记录列表（按映射的条目插入顺序）。"""
+    if not isinstance(view, Mapping):
+        raise ValueError(f"{kind} 视图必须是映射（键 → 条目）")
+    return [_record_from_entry(kind, entry, columns) for entry in view.values()]
+
+
+def _sequence_entries(kind: str, view: Any) -> List[Any]:
+    """序列类视图 → 条目列表（列表 / 元组 / 任意可迭代；字符串、字节、映射不算序列）。"""
+    if isinstance(view, (str, bytes, Mapping)):
+        raise ValueError(f"{kind} 视图必须是条目序列")
+    try:
+        return list(view)
+    except TypeError:
+        raise ValueError(f"{kind} 视图必须是条目序列") from None
+
+
+def _rows_records(kind: str, view: Any, tail_columns: Sequence[str]) -> List[Dict[str, Any]]:
+    """归属明细类视图（`kill_attribution` / `blocked_reason_attribution`）→ 记录列表：保留每行的原键序。"""
+    records: List[Dict[str, Any]] = []
+    for entry in _sequence_entries(kind, view):
+        if not isinstance(entry, Mapping):
+            raise ValueError(f"{kind} 条目必须是映射，得到 {type(entry).__name__}")
+        for column in tail_columns:
+            if column not in entry:
+                raise ValueError(
+                    f"{kind} 条目缺少键 {column!r}（需要: {', '.join(tail_columns)}）"
+                )
+        records.append({str(key): _json_ready(value) for key, value in entry.items()})
+    return records
+
+
+def view_records(kind: str, view: Any) -> List[Dict[str, Any]]:
+    """把一张跨点视图规范成「按原顺序的扁平记录列表」（JSON 就绪：元组 → 列表，原生类型与键序保留）。
+
+    - `kills_by_pid`：入参 `pid → 条目` 映射，逐条按 `KILLS_BY_PID_COLUMNS` 重建记录（按 pid 插入顺序）；
+    - `kill_timeline`：入参条目序列，逐条按 `KILL_TIMELINE_COLUMNS` 重建记录（`pids` 元组 → 列表）；
+    - `blocked_reasons`：入参 `原因 → 条目` 映射，逐条按 `BLOCKED_REASON_COLUMNS` 重建记录；
+    - `kill_attribution` / `blocked_reason_attribution`：入参归属行序列，保留每行原键序（点 / 行参数 → 归属键）。
+
+    校验与报错见模块 docstring（未知视图、非映射 / 不可迭代、条目非映射、缺必需键都是 `ValueError`）。
+    不修改入参；每次返回全新列表与字典。
+    """
+    _check_view_kind(kind)
+    fixed = _FIXED_COLUMNS.get(kind)
+    if fixed is not None:
+        if kind == "kill_timeline":
+            return [_record_from_entry(kind, entry, fixed) for entry in _sequence_entries(kind, view)]
+        return _mapping_records(kind, view, fixed)
+    return _rows_records(kind, view, _TAIL_COLUMNS[kind])
+
+
+def view_columns(kind: str, records: Sequence[Mapping[str, Any]]) -> Tuple[str, ...]:
+    """CSV 表头（列序）：固定口径视图用常量列序；归属明细按记录键的首次出现顺序推导，空明细回退归属尾键。"""
+    _check_view_kind(kind)
+    fixed = _FIXED_COLUMNS.get(kind)
+    if fixed is not None:
+        return fixed
+    columns: List[str] = []
+    for record in records:
+        for key in record.keys():
+            if key not in columns:
+                columns.append(key)
+    if not columns:
+        return _TAIL_COLUMNS[kind]
+    return tuple(columns)
+
+
+def encode_cell(value: Any) -> str:
+    """CSV 单元格编码：`None → ""`；`bool → "true" / "false"`；`tuple / list → "|"` 连接；其余 `str(value)`。"""
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (tuple, list)):
+        return LIST_JOIN.join(encode_cell(item) for item in value)
+    return str(value)
+
+
+def export_json(kind: str, view: Any, *, indent: Optional[int] = 2) -> str:
+    """把跨点视图导出为 JSON 数组文本（记录列表、原生类型、键序保留；末尾一个 `\\n`；空视图 `"[]\\n"`）。"""
+    _check_view_kind(kind)
+    _check_indent(indent)
+    records = view_records(kind, view)
+    return json.dumps(records, ensure_ascii=False, indent=indent) + "\n"
+
+
+def export_csv(kind: str, view: Any) -> str:
+    """把跨点视图导出为 CSV 文本（首行表头 + 每条记录一行、`\\n` 换行、最少引号；单元格编码见 `encode_cell`）。"""
+    _check_view_kind(kind)
+    records = view_records(kind, view)
+    columns = view_columns(kind, records)
+    buffer = io.StringIO()
+    writer = csv.writer(buffer, lineterminator="\n")
+    writer.writerow(list(columns))
+    for record in records:
+        writer.writerow([encode_cell(record.get(column)) for column in columns])
+    return buffer.getvalue()
+
+
+def export_view(kind: str, view: Any, *, fmt: str = "json", indent: Optional[int] = 2) -> str:
+    """按格式导出跨点视图：`fmt="json"` → `export_json`；`fmt="csv"` → `export_csv`（忽略 `indent`）。"""
+    _check_view_kind(kind)
+    _check_format(fmt)
+    if fmt == "csv":
+        return export_csv(kind, view)
+    return export_json(kind, view, indent=indent)
+
+
+def result_view(result: Any, kind: str) -> Any:
+    """按视图名从结果对象（what-if 结果 / 代价-收益报告）取视图：`kind` 即同名方法名；未知视图 → `ValueError`。"""
+    _check_view_kind(kind)
+    getter = getattr(result, kind, None)
+    if not callable(getter):
+        raise ValueError(f"{type(result).__name__} 不支持视图 {kind!r}")
+    return getter()
+
+
+def export_result_view(
+    result: Any, kind: str, *, fmt: str = "json", indent: Optional[int] = 2
+) -> str:
+    """从结果对象取同名视图并导出（`MemcgGlobalWhatIfResult.export` / `MemcgGlobalCostBenefitReport.export` 委托）。"""
+    _check_view_kind(kind)
+    _check_format(fmt)
+    return export_view(kind, result_view(result, kind), fmt=fmt, indent=indent)
+
+
+def export_all_views(
+    result: Any, *, fmt: str = "json", indent: Optional[int] = 2
+) -> Dict[str, str]:
+    """把结果对象的 5 张跨点视图一次全部导出：`{kind: text}`（键序 = `VIEW_KINDS`）。"""
+    _check_format(fmt)
+    return {
+        kind: export_view(kind, result_view(result, kind), fmt=fmt, indent=indent)
+        for kind in VIEW_KINDS
+    }
