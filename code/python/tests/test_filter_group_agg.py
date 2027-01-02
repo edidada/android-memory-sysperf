@@ -1003,7 +1003,7 @@ def test_group_agg_on_walkthrough_d_lmkd():
     ge = res.filter_grid(MetricCompare("kills", ">=", node_avg))
     assert isinstance(ge, WhatIfResult) and ge is not res
     assert _ids(ge.points) == (id(pts[0]), id(pts[2]), id(pts[3]))
-    assert ge.axis_values == {SOME: (6.0,), THRASH: (50.0, 300.0)}
+    assert ge.axis_values == {SOME: (40.0, 6.0), THRASH: (50.0, 300.0)}
     assert ge.values("kills") == [1, 0, 0]
 
     # 2) sum_by(THRASH, backpressure_steps)：THRASH = 50 / 300 两组都是 0 + 2 = 2 → 逐点 2.0 → P2 / P3
@@ -1057,7 +1057,7 @@ def test_group_agg_on_walkthrough_d_lmkd():
         got = res.filter_grid(written)
         assert got is not res
         assert _ids(got.points) == (id(pts[0]), id(pts[2]), id(pts[3]))
-        assert got.axis_values == {SOME: (6.0,), THRASH: (50.0, 300.0)}
+        assert got.axis_values == {SOME: (40.0, 6.0), THRASH: (50.0, 300.0)}
     assert (
         _val_err(lambda: res.filter_grid(MetricCompare("kills", ">", _gba("max_by", SOME, "kills"))))
         == "按指标条件 kills > max_by(backpressure.some_threshold, kills) "
