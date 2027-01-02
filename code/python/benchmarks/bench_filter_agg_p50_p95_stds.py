@@ -291,7 +291,7 @@ def _walk_g_report():
 def _walk_q_report():
     return run_memcg_cost_benefit_scan(
         _m_groups(),
-        _m_members(),
+        _m_members,
         M_STEPS,
         group="bg",
         compress_ms_per_mb=(0.0, 5.12),
