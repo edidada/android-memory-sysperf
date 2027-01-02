@@ -449,6 +449,22 @@ median_by / p90_by / std_by / p50_by / p95_by / std_s_by`）与 `MetricGroupWeig
   仍只折内层输入（`avg(avg_by(g, kills * 1))` → `avg(avg_by(g, kills))`）；顶层直接传外层节点仍报 `聚合节点 avg(avg_by(g, kills)) 不能直接作为过滤条件，请用 MetricCompare 比较`；
   `filter_by_metrics` / 六个 `filter_grid` 一行不改即支持嵌套输入；旧测试中「分组节点作聚合输入被拒」的断言随契约同步更新（标量聚合被拒断言保留）；
   走查 JV ~ KA 见 knowledge/04 第 4.49 节。
+
+7.65 排序键表达式（分组 / 嵌套聚合结果作排序键，闭合 7.64 报告 §6 遗留第 1 条后半与第 8 条前半）：
+- 新增公开 API（纯只读函数，`whatif_query` 的 `rank_points` / `top_points` / `rank_points_multi` / `top_points_multi` /
+  `top_points_by_group` 与六个结果类的 `top_grid / top_grid_multi / top_grid_by` 共用）：`SORT_KEY_NODE_TYPES`（十类：`MetricBinary` /
+  `MetricCall` / `MetricNeg` 与七类聚合节点）、`is_sort_key_node(key)`（类型判定）、`normalize_sort_key(key)`（= `fold_constants(key)`，
+  三态：折成指标名 `str` / 折成数值常量 `float` / 折叠后的节点；幂等、未变返回原对象）、`describe_sort_key(key)`（字符串 → `repr`，
+  节点 / 常量 → `_describe_arith`）、`sort_key_values(points, key, *, metric_getter, axis_getter=None) -> tuple[float, ...]`；
+- `sort_key_values` 口径：字符串 / 折成指标名的节点逐点按算术操作数取值；折成常量的节点 `(常量,) * 点数`；表达式 / 聚合节点先
+  `_collect_arith_aggregates`（后序）+ `_compute_aggregate_values` 在**整个候选点集**上求聚合（`axis_getter` 默认 `point_axis`），
+  再逐点 `_arith_value` 取节点值（分组节点逐点取所在组组值、外层聚合基准仍是整个候选点集、7.64 嵌套聚合照常）；空点集：纯逐点表达式
+  返回 `()`，含聚合节点时标量 / 嵌套聚合报 `... 没有任何数值（共 0 个点）`、分组聚合组表 `{}` 后返回 `()`；
+- 小重构：`compute_aggregates` 的求值循环抽成 `_compute_aggregate_values(out, points_tuple, metric_getter, get_axis)`（行为与报错逐字不变；
+  `compute_aggregates` 入口仍先 `normalize_filter(expr)`，拒绝直接传算术 / 聚合节点）；
+- 有意不做（留 7.65 报告 §6）：排序键跨调用 / 跨键缓存（CSE）、`whatif_query.pareto / score / best_point / marginal / pivot` 的指标侧
+  接纳表达式节点、过滤表达式 `MetricCompare` 两侧聚合 / 算术节点结果布尔化、把排序键表达式暴露为 `rows()` 输出列；
+  走查 KB ~ KG 见 knowledge/04 第 4.50 节。
 """
 from __future__ import annotations
 
@@ -2653,6 +2669,37 @@ def _collect_aggregates(node: Any, out: List[Any]) -> None:
             _collect_aggregates(child, out)
 
 
+def _compute_aggregate_values(
+    out: Sequence[Any],
+    points_tuple: Tuple[Any, ...],
+    metric_getter: Callable[[Any, str], Any],
+    get_axis: Callable[[Any, str], Any],
+) -> Dict[Any, Any]:
+    """7.65：按 `out` 顺序（7.64 起为后序：内层聚合在外层之前）逐个求值聚合节点，返回 `节点 → 值` 字典（7.65 从 `compute_aggregates` 抽出）。
+
+    `compute_aggregates`（过滤表达式的聚合预求值）与 `sort_key_values`（排序键表达式求值）共用：`out` 是
+    `_collect_aggregates` / `_collect_arith_aggregates` 收集的聚合节点列表，`points_tuple` 是候选点集元组，
+    `get_axis` 是已解析的分组轴读取函数（默认 `point_axis`）。求值语义与报错文案见 `compute_aggregates`（7.49 ~ 7.64 口径不变）。
+    """
+    aggregates: Dict[Any, Any] = {}
+    for agg in out:
+        if isinstance(agg, MetricAggregate):
+            aggregates[agg] = _aggregate_value(agg, points_tuple, metric_getter, aggregates, get_axis)
+        elif isinstance(agg, MetricQuantile):
+            aggregates[agg] = _quantile_value(agg, points_tuple, metric_getter, aggregates, get_axis)
+        elif isinstance(agg, MetricWeighted):
+            aggregates[agg] = _weighted_value(agg, points_tuple, metric_getter, aggregates, get_axis)
+        elif isinstance(agg, MetricGroupAggregate):
+            aggregates[agg] = _group_aggregate_value(agg, points_tuple, metric_getter, get_axis, aggregates)
+        elif isinstance(agg, MetricGroupQuantile):
+            aggregates[agg] = _group_quantile_value(agg, points_tuple, metric_getter, get_axis, aggregates)
+        elif isinstance(agg, MetricGroupWeightedQuantile):
+            aggregates[agg] = _group_weighted_quantile_value(agg, points_tuple, metric_getter, get_axis, aggregates)
+        else:
+            aggregates[agg] = _group_weighted_value(agg, points_tuple, metric_getter, get_axis, aggregates)
+    return aggregates
+
+
 def compute_aggregates(
     expr: Any,
     points: Iterable[Any],
@@ -2689,6 +2736,9 @@ def compute_aggregates(
     求值循环把已求出的 `aggregates` 与 `get_axis` 透传给各求值函数（`_aggregate_value` / `_quantile_value` / `_weighted_value` 接收
     `aggregates, axis_getter`；四类分组求值函数在 `axis_getter` 之后接收 `aggregates`），因此外层输入里的内层分组节点逐点查到组值表；
     返回字典键序为后序（如 `avg(avg_by(g, kills))` → `[avg_by(g, kills), avg(avg_by(g, kills))]`），同一内层节点被多处引用只收一次。
+
+    7.65：求值循环抽成 `_compute_aggregate_values`（行为与报错逐字不变），供 `sort_key_values`（排序键表达式）复用；
+    `compute_aggregates` 入口仍先经 `normalize_filter(expr)`（拒绝直接传算术 / 聚合节点），排序键请改用 `sort_key_values`。
     """
     node = normalize_filter(expr)
     out: List[Any] = []
@@ -2698,23 +2748,114 @@ def compute_aggregates(
         return {}
     points_tuple = tuple(points)
     get_axis = point_axis if axis_getter is None else axis_getter
+    return _compute_aggregate_values(out, points_tuple, metric_getter, get_axis)
+
+
+SORT_KEY_NODE_TYPES: Tuple[type, ...] = (
+    MetricBinary,
+    MetricCall,
+    MetricNeg,
+    MetricAggregate,
+    MetricQuantile,
+    MetricWeighted,
+    MetricGroupAggregate,
+    MetricGroupQuantile,
+    MetricGroupWeightedQuantile,
+    MetricGroupWeighted,
+)
+
+
+def is_sort_key_node(key: Any) -> bool:
+    """7.65：`key` 是否是可作排序键的表达式节点（十类：`MetricBinary` / `MetricCall` / `MetricNeg` 与七类聚合节点）。
+
+    只是类型判定（`isinstance(key, SORT_KEY_NODE_TYPES)`），不构造、不校验内部（构造期已校验）；非空字符串指标名走
+    「指标名」口径（`whatif_query` 排序键同时接受非空字符串与本节十类节点），`None` / 数值 / bool / 过滤节点（`MetricCompare` 等）都返回 `False`。
+    """
+    return isinstance(key, SORT_KEY_NODE_TYPES)
+
+
+def normalize_sort_key(key: Any) -> Any:
+    """7.65：把排序键表达式节点归一（`fold_constants` 口径：常量折叠 + 含指标名代数化简；幂等，未变返回原对象 `is`）。
+
+    排序键节点可以是逐点算术表达式（`MetricBinary` / `MetricCall` / `MetricNeg`）、跨点聚合（`MetricAggregate` /
+    `MetricQuantile` / `MetricWeighted`）、按轴分组聚合（`MetricGroupAggregate` / `MetricGroupQuantile` /
+    `MetricGroupWeightedQuantile` / `MetricGroupWeighted`）以及它们与指标名的任意嵌套（7.64 起四类分组节点可作聚合输入，
+    7.47 ~ 7.62 的全部折叠 / 化简规则原样生效）。返回三态：
+
+    - `str`：整个表达式化简成指标名（`kills + 0` / `0 + kills` / `kills * 1` / `kills - 0` → `"kills"`，`min(kills, kills)` → `"kills"`），
+      与直接传该指标名等价；
+    - `float`：整个表达式折成数值常量（`kills - kills` / `kills * 0` → `0.0`，`abs(-3)` → `3.0`），逐点同值、排序稳定保持原顺序；
+    - 表达式节点：折叠后的节点（`avg(avg_by(g, kills * 1))` → `avg(avg_by(g, kills))`、`abs(kills * -1)` → `abs(kills)`、
+      `(kills * -1) * -1` → `"kills"`）。
+
+    只接受 `is_sort_key_node` 为真的节点：`fold_constants` 对裸字符串会按过滤条件归一（`normalize_filter`）报错、对数值常量原样返回，
+    所以调用方（`sort_key_values` / `whatif_query`）先按字符串 / 节点分流再调用本函数。
+    """
+    return fold_constants(key)
+
+
+def describe_sort_key(key: Any) -> str:
+    """7.65：排序键的展示文本 —— 指标名字符串返回 `repr`（`'kills'`，与 7.44 起报错文案 `指标 'kills' ...` 一致）；
+    表达式节点 / 数值常量返回 `_describe_arith` 文本（`avg_by(g, kills)`、`(kills - avg_by(g, kills))`、`0.0`）。
+    """
+    if isinstance(key, str):
+        return repr(key)
+    return _describe_arith(key)
+
+
+def sort_key_values(
+    points: Iterable[Any],
+    key: Any,
+    *,
+    metric_getter: Callable[[Any, str], Any],
+    axis_getter: Optional[Callable[[Any, str], Any]] = None,
+) -> Tuple[float, ...]:
+    """7.65：按排序键 `key` 对候选点集 `points` 逐点求值，返回与 `points` 等长、同序的 `float` 元组。
+
+    - `key` 口径：非空指标名字符串 → 逐点按算术操作数取值（`None` / `bool` / 非数值 / `NaN` 报算术表达式文案）；
+      裸数值常量（`int` / `float`，`bool` 不算）→ `(float(常量),) * 点数`；十类表达式节点（`is_sort_key_node`）→ 先经
+      `normalize_sort_key` 折叠化简，折成 `str` 指标名时同指标名口径、折成 `float` 常量时返回 `(常量,) * 点数`、其余按折叠后的
+      表达式节点求值；其它类型（`None` / `bool` / 过滤节点 / 序列等）先判类型再折叠，报
+      `排序键必须是算术 / 聚合表达式节点（MetricBinary / MetricCall / MetricNeg / 七类聚合节点），得到 ...`；
+    - 聚合节点（7.56 ~ 7.60 的分组 / 多轴分组、7.64 的嵌套聚合）在**整个候选点集 `points`** 上求一次：`_collect_arith_aggregates`
+      （后序）→ `_compute_aggregate_values`（`axis_getter` 默认 `point_axis`，读 `point.params[axis]`），再逐点经 `_arith_value`
+      取节点值（分组节点逐点取所在组组值；外层聚合基准仍是整个候选点集）；逐点算术表达式不经聚合、直接逐点 `_arith_value`；
+    - 报错与过滤表达式同口径、先聚合后逐点：未知指标由 `metric_getter` 抛；聚合空数值集报
+      `聚合函数 'avg' 的指标 'nil' 在候选点集里没有任何数值（共 N 个点）` /
+      `分组聚合 'avg_by' 的指标 'nil' 在轴 'g' = 'A' 这一组里没有任何数值（共 N 个点）` / 嵌套聚合的
+      `聚合函数 'avg' 的表达式 avg_by(g, kills) 在候选点集里没有任何数值（共 0 个点）`；逐点取到 `None` 报
+      `指标 'kills' 在该点为 None，不能用于算术表达式`、`bool` / 非数值 / `NaN` 各有专属文案（见 `_arith_value`）；
+    - 空候选点集：无聚合的纯逐点表达式（含裸指标名）返回 `()`；含聚合节点时仍按 `compute_aggregates` 口径先求聚合，
+      标量 / 嵌套聚合报空数值集（`共 0 个点`），分组聚合组表为 `{}` 后无点可逐点求值、返回 `()`；
+    - `axis_getter`：`(point, axis) -> 分组轴取值`，默认 `point_axis`；报告类把 `(行, 点)` 对当点传入时由调用方包一层
+      `lambda pair, axis: point_axis(pair[1], axis)`；
+    - 纯函数、只遍历 `points` 一次（内部转元组）、不改入参；不做跨调用 / 跨排序键缓存（多个排序键各求各的，无 CSE，见 7.65 报告 §6 遗留）。
+    """
+    get_axis = point_axis if axis_getter is None else axis_getter
+    points_tuple = tuple(points)
+    count = len(points_tuple)
+    bad_key_msg = "排序键必须是算术 / 聚合表达式节点（MetricBinary / MetricCall / MetricNeg / 七类聚合节点），得到 {0!r}"
+    if isinstance(key, str):
+        if not key:
+            raise ValueError("排序键的指标名必须是非空字符串，得到 ''")
+        return tuple(_arith_value(key, point, metric_getter, None, get_axis) for point in points_tuple)
+    if _is_numeric_constant(key):
+        return (float(key),) * count
+    if not is_sort_key_node(key):
+        raise ValueError(bad_key_msg.format(key))
+    node = normalize_sort_key(key)
+    if isinstance(node, str):
+        return tuple(_arith_value(node, point, metric_getter, None, get_axis) for point in points_tuple)
+    if _is_numeric_constant(node):
+        return (float(node),) * count
+    if not is_sort_key_node(node):
+        raise ValueError(bad_key_msg.format(node))
+    out: List[Any] = []
+    _collect_arith_aggregates(node, out)
     aggregates: Dict[Any, Any] = {}
-    for agg in out:
-        if isinstance(agg, MetricAggregate):
-            aggregates[agg] = _aggregate_value(agg, points_tuple, metric_getter, aggregates, get_axis)
-        elif isinstance(agg, MetricQuantile):
-            aggregates[agg] = _quantile_value(agg, points_tuple, metric_getter, aggregates, get_axis)
-        elif isinstance(agg, MetricWeighted):
-            aggregates[agg] = _weighted_value(agg, points_tuple, metric_getter, aggregates, get_axis)
-        elif isinstance(agg, MetricGroupAggregate):
-            aggregates[agg] = _group_aggregate_value(agg, points_tuple, metric_getter, get_axis, aggregates)
-        elif isinstance(agg, MetricGroupQuantile):
-            aggregates[agg] = _group_quantile_value(agg, points_tuple, metric_getter, get_axis, aggregates)
-        elif isinstance(agg, MetricGroupWeightedQuantile):
-            aggregates[agg] = _group_weighted_quantile_value(agg, points_tuple, metric_getter, get_axis, aggregates)
-        else:
-            aggregates[agg] = _group_weighted_value(agg, points_tuple, metric_getter, get_axis, aggregates)
-    return aggregates
+    if out:
+        aggregates = _compute_aggregate_values(out, points_tuple, metric_getter, get_axis)
+    return tuple(_arith_value(node, point, metric_getter, aggregates, get_axis) for point in points_tuple)
 
 
 def _compare_matches(

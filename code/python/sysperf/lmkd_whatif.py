@@ -451,7 +451,7 @@ class WhatIfResult:
             axis_names=self.axis_names, axis_values=narrowed, points=kept
         )
 
-    def top_grid(self, metric: str, n: int, *, maximize: bool = False) -> "WhatIfResult":
+    def top_grid(self, metric: Any, n: int, *, maximize: bool = False) -> "WhatIfResult":
         """按单个数值指标排序取前 N 名的子网格（7.44，闭合 7.43 报告 §6 遗留「`filter_grid` 无排序 Top-N」）。
 
         - `metric`：指标名，口径同 `values()` / `best(metric)`（`metric_value`：`MemorySimulator.summary()` 字段如
@@ -469,6 +469,13 @@ class WhatIfResult:
           原不可变点对象、`axis_names` 原样保留、`axis_values` 按保留点收窄（仍按原顺序、不删轴）；原结果不被修改；
         - 常与 `filter_grid` 连用（先布尔过滤再排序取头部）；子网格上 `find / values / best / marginal / pivot /
           pivot_n / pareto / score / rows / filter_grid / top_grid` 照常可用。实现委托 `whatif_query.top_points`。
+
+        7.65：`metric` 还可传排序键表达式节点（`memcg_global_filter` 的十类节点：`MetricBinary` / `MetricCall` / `MetricNeg` 与七类聚合节点
+        `MetricAggregate` / `MetricQuantile` / `MetricWeighted` / `MetricGroupAggregate` / `MetricGroupQuantile` /
+        `MetricGroupWeightedQuantile` / `MetricGroupWeighted`，可任意嵌套，如 `avg_by("backpressure.some_threshold", "kills") - "kills"`）；
+        表达式键在**整个候选点集** `self.points` 上求值（聚合 / 分组 / 嵌套聚合基准是全部点，分组轴读 `point.params[轴名]`），
+        折成指标名的节点（`kills + 0`）与直接传指标名同序、折成常量的节点（`kills - kills` → `0.0`）每点同值稳定保序；
+        表达式键报错主语是归一后的指标名或表达式描述（`avg_by(g, kills)`、`(kills - avg_by(g, kills))`、`0.0`），旧指标名文案逐字不变。
         """
         ranked = top_points(
             self.points, metric, n, maximize=maximize, metric_value=metric_value
@@ -482,7 +489,7 @@ class WhatIfResult:
 
     # ---------- 7.46：多指标字典序 Top-N 与按轴分组每组 Top-N（top_grid 的排序侧增强） ----------
     def top_grid_multi(
-        self, metrics: Sequence[str], n: int, *, maximize: Sequence[str] = ()
+        self, metrics: Any, n: int, *, maximize: Any = ()
     ) -> "WhatIfResult":
         """按多个数值指标做字典序排序取前 N 名的子网格（7.46，闭合 7.45 报告 §6 遗留「`top_grid` 单指标无多指标字典序」）。
 
@@ -502,6 +509,10 @@ class WhatIfResult:
           不可变点对象、`axis_names` 保留、`axis_values` 按保留点收窄（仍按原顺序、不删轴）；原结果不被修改；单指标且
           `maximize=()` 时与 `top_grid(metric, n, maximize=False)` 同序。实现委托 `whatif_query.top_points_multi`
           （见 knowledge/04 4.31 节）。
+
+        7.65：`metrics` 每项还可为排序键表达式节点（与 `top_grid` 同一口径，整列在整个 `self.points` 上求值），`maximize` 每项同理
+        且可直接传单个节点（如 `maximize=[avg_by("backpressure.some_threshold", "kills")]`）；节点先归一，折成指标名 / 常量的节点与
+        同值字符串 / 常量同口径去重（`[kills + 0, "kills"]` 报重复）。
         """
         ranked = top_points_multi(
             self.points, metrics, n, maximize=maximize, metric_value=metric_value
@@ -513,7 +524,7 @@ class WhatIfResult:
         )
 
     def top_grid_by(
-        self, group_by: Sequence[str], metric: str, n: int, *, maximize: bool = False
+        self, group_by: Sequence[str], metric: Any, n: int, *, maximize: bool = False
     ) -> "WhatIfResult":
         """按轴分组、每组内按单个数值指标取前 N 名的子网格（7.46，闭合 7.45 报告 §6 遗留「`top_grid` 无分组 Top-N」）。
 
@@ -530,6 +541,8 @@ class WhatIfResult:
         - 返回**新的** `WhatIfResult`：`points` 按上述顺序复用原不可变点对象、`axis_names` 保留、`axis_values` 按保留点
           收窄（仍按原顺序、不删轴）；原结果不被修改；子网格上既有查询照常可用。实现委托 `whatif_query.top_points_by_group`
           （见 knowledge/04 4.31 节）。
+        7.65：`metric` 还可传排序键表达式节点；表达式里的聚合 / 分组 / 嵌套聚合在**每个组自己的点集**上求值（候选点集 = 该组内的点，
+        组内只有 1 个点时分组聚合即该点自身取值），不是全网格口径。
         """
         ranked = top_points_by_group(
             self.points,

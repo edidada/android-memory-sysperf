@@ -366,7 +366,7 @@ class MemcgCostBenefitReport:
             updates["high_kb"] = narrowed[high_axis]
         return replace(self, grid=grid_sub, rows=kept_rows, **updates)
 
-    def top_grid(self, metric: str, n: int, *, maximize: bool = False) -> "MemcgCostBenefitReport":
+    def top_grid(self, metric: Any, n: int, *, maximize: bool = False) -> "MemcgCostBenefitReport":
         """按行级数值指标排序取前 N 名的子报告（7.44，闭合 7.43 报告 §6 遗留「`filter_grid` 无排序 Top-N」）。
 
         - `metric`：指标名 = `_row_summary(row)` 的 20 个键（与 `pareto / score / filter_grid` 的 `_view_metric`
@@ -386,6 +386,11 @@ class MemcgCostBenefitReport:
           等其余属性不变；原报告不被修改；
         - 常与 `filter_grid` 连用（先布尔过滤再排序取头部）；子报告上 `find / pareto / score / grid.* /
           filter_grid / top_grid` 照常可用。实现委托 `whatif_query.top_points`。
+        7.65：`metric` 还可传排序键表达式节点（`memcg_global_filter` 的十类节点：`MetricBinary` / `MetricCall` / `MetricNeg` 与七类聚合节点，
+        可任意嵌套，如 `avg_by("group.bg.high_kb", "total_reclaimed_kb")`、`quantile_by("group.bg.high_kb", "total_reclaimed_kb", 90)`、
+        `avg_by("group.bg.high_kb", "total_reclaimed_kb") - "total_reclaimed_kb"`）；表达式键在**整份报告的候选点集**（全部 `(行, 点)` 对）上求值：
+        行指标经 `_view_metric(_row_view(row), name)`、分组轴读 `point.params[轴名]`（`axis_getter=lambda pair, axis: point_axis(pair[1], axis)`）；
+        折成指标名的节点与直接传指标名同序、折成常量的节点每行同值稳定保序；表达式键报错主语是归一后的指标名或表达式描述。
         """
         ranked = top_points(
             list(zip(self.rows, self.grid.points)),
@@ -393,6 +398,7 @@ class MemcgCostBenefitReport:
             n,
             maximize=maximize,
             metric_value=lambda pair, name: _view_metric(_row_view(pair[0]), name),
+            axis_getter=lambda pair, axis: point_axis(pair[1], axis),
         )
         kept_rows = tuple(row for (row, _point), _value in ranked)
         kept_points = tuple(point for (_row, point), _value in ranked)
@@ -412,7 +418,7 @@ class MemcgCostBenefitReport:
 
     # ---------- 7.46：多指标字典序 Top-N 与按轴分组每组 Top-N（top_grid 的排序侧增强） ----------
     def top_grid_multi(
-        self, metrics: Sequence[str], n: int, *, maximize: Sequence[str] = ()
+        self, metrics: Any, n: int, *, maximize: Any = ()
     ) -> "MemcgCostBenefitReport":
         """按多个行级数值指标做字典序排序取前 N 名的子报告（7.46，闭合 7.45 报告 §6 遗留「`top_grid` 单指标无多指标字典序」）。
 
@@ -431,6 +437,9 @@ class MemcgCostBenefitReport:
         - 返回**新的** `MemcgCostBenefitReport`：`rows` 与 `grid.points` 按**排名顺序** 1:1 逐 id 复用、`grid.axis_values`
           与 `REPORT_FIELD_AXES` 轴元组属性及带组名的 `high_kb` 按保留行收窄（未扫描的轴仍为 `()`）、`group` 等其余属性
           不变；原报告不被修改。实现委托 `whatif_query.top_points_multi`（见 knowledge/04 4.31 节）。
+        7.65：`metrics` 每项还可为排序键表达式节点（与 `top_grid` 同一节点口径，整列在整份报告的 `(行, 点)` 上求值、分组轴读点参数），
+        `maximize` 每项同理且可直接传单个节点（如 `maximize=[avg_by("group.bg.high_kb", "total_reclaimed_kb")]`）；节点先归一，
+        折成指标名 / 常量的节点与同值字符串 / 常量同口径去重（`[total_reclaimed_kb + 0, "total_reclaimed_kb"]` 报重复）。
         """
         ranked = top_points_multi(
             list(zip(self.rows, self.grid.points)),
@@ -438,11 +447,12 @@ class MemcgCostBenefitReport:
             n,
             maximize=maximize,
             metric_value=lambda pair, name: _view_metric(_row_view(pair[0]), name),
+            axis_getter=lambda pair, axis: point_axis(pair[1], axis),
         )
         return self._subreport([(row, point) for (row, point), _values in ranked])
 
     def top_grid_by(
-        self, group_by: Sequence[str], metric: str, n: int, *, maximize: bool = False
+        self, group_by: Sequence[str], metric: Any, n: int, *, maximize: bool = False
     ) -> "MemcgCostBenefitReport":
         """按网格轴分组、每组内按单个行级指标取前 N 名的子报告（7.46，闭合 7.45 报告 §6 遗留「`top_grid` 无分组 Top-N」）。
 
@@ -459,6 +469,8 @@ class MemcgCostBenefitReport:
         - 返回**新的** `MemcgCostBenefitReport`：`rows` 与 `grid.points` 按上述顺序 1:1 逐 id 复用、`grid.axis_values` 与
           `REPORT_FIELD_AXES` 轴元组属性及带组名 `high_kb` 按保留行收窄、其余属性不变；原报告不被修改。实现委托
           `whatif_query.top_points_by_group`（见 knowledge/04 4.31 节）。
+        7.65：`metric` 还可传排序键表达式节点；表达式里的聚合 / 分组 / 嵌套聚合在**每个组自己的行集**上求值（候选点集 = 该组内的
+        `(行, 点)` 对，组内只有 1 行时分组聚合即该行自身取值），不是整份报告口径。
         """
         row_by_point_id = {
             id(point): row for row, point in zip(self.rows, self.grid.points)
