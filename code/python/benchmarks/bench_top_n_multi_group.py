@@ -771,14 +771,14 @@ def bench_multi_group_global() -> None:
 
 
 class _SynthPoint:
-    """合成网格点：具备 `params`（分组键）与 `summary`（指标值），口径与 WhatIfPoint 一致。"""
+    """合成网格点：具备 `params`（分组键）与 `summary`（指标值，`tier` 同时作为指标与分组键），口径与 WhatIfPoint 一致。"""
 
     __slots__ = ("idx", "params", "summary")
 
     def __init__(self, idx: int, arm: int, tier: int, cost: int, gain: int) -> None:
         self.idx = idx
         self.params = {"arm": arm, "tier": tier}
-        self.summary = {"cost": cost, "gain": gain}
+        self.summary = {"tier": tier, "cost": cost, "gain": gain}
 
 
 def _synth_points(n: int) -> list:
