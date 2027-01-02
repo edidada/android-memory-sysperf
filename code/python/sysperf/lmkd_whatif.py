@@ -53,6 +53,7 @@ from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Seque
 from .lmkd_policy import LmkdConfig
 from .lmkd_props import PROPERTY_SPECS
 from .memcg_global_filter import (
+    MetricAggregate,
     MetricAll,
     MetricAny,
     MetricBetween,

@@ -69,7 +69,7 @@ jobs:
           python benchmarks/bench_memcg_global_pivot_metrics.py
           python benchmarks/bench_memcg_global_metric_filter.py
           python benchmarks/bench_whatif_filter_grid.py
-          python benchmarks/bench_filter_logic.py && python benchmarks/bench_top_n_rank.py && python benchmarks/bench_filter_sugar.py && python benchmarks/bench_top_n_multi_group.py && python benchmarks/bench_filter_arith.py && python benchmarks/bench_filter_func.py
+          python benchmarks/bench_filter_logic.py && python benchmarks/bench_top_n_rank.py && python benchmarks/bench_filter_sugar.py && python benchmarks/bench_top_n_multi_group.py && python benchmarks/bench_filter_arith.py && python benchmarks/bench_filter_func.py && python benchmarks/bench_filter_agg.py
 
   c-tests:
     name: C PSI 解析器 (gcc)

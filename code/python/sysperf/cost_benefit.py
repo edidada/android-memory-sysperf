@@ -74,6 +74,7 @@ from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Seque
 
 from .lmkd_whatif import WhatIfPoint, WhatIfResult, canonical_axis_name, run_grid
 from .memcg_global_filter import (
+    MetricAggregate,
     MetricAll,
     MetricAny,
     MetricBetween,

@@ -64,6 +64,7 @@ from .memcg import (
     MemcgSimulator,
 )
 from .memcg_global_filter import (
+    MetricAggregate,
     MetricAll,
     MetricAny,
     MetricBetween,

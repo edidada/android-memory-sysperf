@@ -106,6 +106,29 @@
 - 写法与旧契约：`MetricCompare` 两侧仍是算术操作数，六个 `filter_grid` 一行不改即支持；`FILTER_OPS` /
   `FILTER_ARITH_OPS` / 语法糖 / `MetricWhere` / `normalize_where` 旧契约与 7.47 报错文案不变；六个模块同样导出
   `MetricCall`（常量 `FILTER_FUNC_ARITY / FILTER_FUNC_NAMES` 在 `memcg_global_filter`）。
+
+7.49 给算术操作数加跨点聚合子表达式（闭合 7.47 报告 §6 遗留 1 的另一半「`filter_grid` 仍缺聚合子表达式」）：
+- `FILTER_AGG_FUNCS = ("min", "max", "sum", "avg", "count")`（顺序即报错可选列表）；
+- frozen 节点 `MetricAggregate(name, metric)`：`name` ∈ `FILTER_AGG_FUNCS`（未知报
+  `未知聚合函数 'median'（可选: 'min', 'max', 'sum', 'avg', 'count'）`），`metric` 为非空字符串（报
+  `聚合函数的指标名必须是非空字符串，得到 ...`），构造期只校验函数名与指标名（指标是否存在由 `metric_getter` 判定）；
+  也是算术操作数（可嵌进 `MetricBinary` / `MetricCall` / `MetricCompare`），**不能直接当过滤条件**
+  （`normalize_filter` 报 `聚合节点 avg(kills) 不能直接作为过滤条件，请用 MetricCompare 比较`）；
+- 语义（`compute_aggregates(expr, points, *, metric_getter)` 与 `_aggregate_value`）：聚合基准是**候选点集**
+  （`filter_by_metrics` 收到的全部点；what-if 侧 `criteria` 先经 `subset()` 收窄、整机联动报告侧 `criteria` 先经
+  `slice_grid()` 收窄后的子集）；表达式里每个不同的 `MetricAggregate` 节点在逐点过滤前**只求值一次**（单趟，不随过滤
+  迭代收敛）：`min / max / sum / avg` 跳过取值为 `None` 的点，`bool` / 非数值 / `NaN` 报与 `_arith_value` 相同的
+  7.47 文案（`指标 'flag' 的取值 True 是 bool，不能用算术表达式` 等），一个数值都没有报
+  `聚合函数 'avg' 的指标 'nil' 在候选点集里没有任何数值（共 3 个点）`；`count` 统计取值不为 `None` 的点数（不要求
+  数值，`bool` / 字符串照数），空候选集为 `0.0`；
+- 求值：`_arith_value(operand, point, metric_getter, aggregates=None)` 遇 `MetricAggregate` 直接返回
+  `aggregates[node]`（没有上下文报 `聚合函数 avg(kills) 需要在候选点集上求值（请通过 filter_by_metrics / compute_aggregates 使用）`）；
+  `aggregates` 经 `filter_by_metrics` → `_eval_node` → `_compare_matches` → `_arith_value` / `_call_value` 逐层透传，
+  旧调用方（不传 `aggregates`）行为不变；`_describe_arith` 把 `MetricAggregate` 写成 `名(指标)`（如 `avg(kills)`、
+  `(kills - avg(kills)) >= 1`、`clamp(kills, 0, floor(steps)) == 2`）；
+- 六个 `filter_grid` 一行不改即获得跨点聚合（都经 `normalize_filter` / `check_filter_expr` + `filter_by_metrics`），
+  六个模块同样导出 `MetricAggregate`（常量 `FILTER_AGG_FUNCS` 在 `memcg_global_filter`）；`FILTER_FUNC_ARITY` /
+  `FILTER_FUNC_NAMES` / `FILTER_ARITH_OPS` / `FILTER_OPS` / 语法糖 / `MetricWhere` / `normalize_where` 旧契约不变。
 """
 from __future__ import annotations
 
@@ -140,6 +163,9 @@ FILTER_FUNC_ARITY = {
 
 FILTER_FUNC_NAMES = tuple(FILTER_FUNC_ARITY)
 """7.48：标量函数名（按 `FILTER_FUNC_ARITY` 定义顺序，报错可选列表用）。"""
+
+FILTER_AGG_FUNCS = ("min", "max", "sum", "avg", "count")
+"""7.49：过滤表达式跨点聚合子表达式的聚合函数（顺序即报错可选列表），用于 `MetricAggregate`。"""
 
 FILTER_MAX_DEPTH = 32
 """7.43：原始写法（映射 / 序列）的逻辑嵌套层数上限，超过报 `指标条件嵌套超过最大深度 32`。"""
@@ -648,9 +674,9 @@ def sugar_matches(actual: Any, node: Any) -> bool:
 
 
 def _check_arith_operand(value: Any) -> None:
-    """校验算术操作数（7.47；7.48 起 `MetricCall` 也算）：非空指标名 / 有限数值（`bool` 不算）/ `MetricBinary` /
-    `MetricCall` 节点，其它一律报错（文案沿用 7.47，不列出 `MetricCall`）。"""
-    if isinstance(value, (MetricBinary, MetricCall)):
+    """校验算术操作数（7.47；7.48 起 `MetricCall` 也算；7.49 起 `MetricAggregate` 也算）：非空指标名 / 有限数值（`bool` 不算）/
+    `MetricBinary` / `MetricCall` / `MetricAggregate` 节点，其它一律报错（文案沿用 7.47，不列出 `MetricCall` / `MetricAggregate`）。"""
+    if isinstance(value, (MetricBinary, MetricCall, MetricAggregate)):
         return
     if isinstance(value, str):
         if not value:
@@ -733,11 +759,42 @@ class MetricCall:
 
 
 @dataclass(frozen=True)
+class MetricAggregate:
+    """跨点聚合子表达式节点（7.49）：`name(metric)`，`name` ∈ `FILTER_AGG_FUNCS`。
+
+    - `name`：聚合函数名 `min / max / sum / avg / count`（大小写敏感；未知或非 `str` 报
+      `未知聚合函数 'median'（可选: 'min', 'max', 'sum', 'avg', 'count'）`）；
+    - `metric`：被聚合的指标名（非空字符串；报 `聚合函数的指标名必须是非空字符串，得到 ...`），构造期只校验函数名
+      （先）与指标名（后），不校验指标是否存在（由 `metric_getter` 判定）；
+    - 语义（求值见 `compute_aggregates` / `_aggregate_value`）：聚合基准是调用时的**候选点集**（`filter_by_metrics`
+      收到的全部点；what-if 侧 `criteria` 先经 `subset()` 收窄、整机联动报告侧 `criteria` 先经 `slice_grid()` 收窄后的
+      子集）；每个不同的 `MetricAggregate` 节点在逐点过滤前只求值一次（不随过滤迭代收敛）：`min / max / sum / avg`
+      跳过取值为 `None` 的点，`bool` / 非数值 / `NaN` 报与 `_arith_value` 相同的 7.47 文案，一个数值都没有报
+      `聚合函数 'avg' 的指标 'nil' 在候选点集里没有任何数值（共 3 个点）`；`count` 统计取值不为 `None` 的点数
+      （不要求数值，`bool` / 字符串照数），空候选集为 `0.0`；
+    - `MetricAggregate` 只是数值操作数，**不能直接当过滤条件**（`normalize_filter` 报
+      `聚合节点 avg(kills) 不能直接作为过滤条件，请用 MetricCompare 比较`），请放进 `MetricCompare` 的一侧。
+    """
+
+    name: str
+    metric: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.name, str) or self.name not in FILTER_AGG_FUNCS:
+            raise ValueError(
+                "未知聚合函数 "
+                f"{self.name!r}（可选: {', '.join(repr(n) for n in FILTER_AGG_FUNCS)}）"
+            )
+        if not isinstance(self.metric, str) or not self.metric:
+            raise ValueError(f"聚合函数的指标名必须是非空字符串，得到 {self.metric!r}")
+
+
+@dataclass(frozen=True)
 class MetricCompare:
     """跨指标 / 算术表达式比较节点（7.47）：`left <op> right`，`op` ∈ `FILTER_OPS`（6 个比较运算符）。
 
-    - `left` / `right`：算术操作数（非空指标名 / 有限数值 / `MetricBinary` / `MetricCall`），校验口径与报错文案同 `MetricBinary`；
-      字符串一律视作指标名（字符串常量比较仍用 `MetricWhere`）；未知运算符报
+    - `left` / `right`：算术操作数（非空指标名 / 有限数值 / `MetricBinary` / `MetricCall` / `MetricAggregate`（7.49）），
+      校验口径与报错文案同 `MetricBinary`；字符串一律视作指标名（字符串常量比较仍用 `MetricWhere`）；未知运算符报
       `未知比较运算符 '~'（可选: '==', '!=', '<', '<=', '>', '>='）`；
     - 求值见 `_compare_matches`：两侧各按 `_arith_value` 取成 `float` 后按 `op` 比较；指标取值为 `None` / `bool` /
       非数值 / `NaN`、`/` 右侧为 0 都抛 `ValueError`（`算术表达式除数不能为 0`）；
@@ -758,21 +815,36 @@ class MetricCompare:
         _check_arith_operand(self.right)
 
 
-def _arith_value(operand: Any, point: Any, metric_getter: Callable[[Any, str], Any]) -> float:
-    """求算术操作数在 `point` 上的数值（7.47；7.48 起支持 `MetricCall`）。
+def _arith_value(
+    operand: Any,
+    point: Any,
+    metric_getter: Callable[[Any, str], Any],
+    aggregates: Optional[Mapping[MetricAggregate, float]] = None,
+) -> float:
+    """求算术操作数在 `point` 上的数值（7.47；7.48 起支持 `MetricCall`；7.49 起支持 `MetricAggregate`）。
 
-    - `MetricCall`：交给 `_call_value`（实参先左后右求值，左侧报错优先，再按函数名计算）；
+    - `MetricAggregate`：从 `aggregates`（候选点集上由 `compute_aggregates` 预先求出的 `节点 → float`）取值，不依赖
+      `point`；没有求值上下文（`aggregates is None` 或不含该节点）报
+      `聚合函数 avg(kills) 需要在候选点集上求值（请通过 filter_by_metrics / compute_aggregates 使用）`；
+    - `MetricCall`：交给 `_call_value`（实参先左后右求值，左侧报错优先，再按函数名计算；`aggregates` 逐层透传）；
     - `MetricBinary`：先求左再求右（左操作数的报错优先），`/` 且右侧数值 == 0 报 `算术表达式除数不能为 0`；
     - `str`（指标名）：经 `metric_getter` 取实际值；`None` → `指标 '...' 在该点为 None，不能用于算术表达式`；
       `bool` → `指标 '...' 的取值 True 是 bool，不能用算术表达式`；非数值 →
       `指标 '...' 的取值 'x' 不是数值，不能用算术表达式`；`NaN` → `指标 '...' 在该点为 NaN，不能用于算术表达式`；
     - 数值常量（构造期已校验有限）→ `float(operand)`。
     """
+    if isinstance(operand, MetricAggregate):
+        if aggregates is None or operand not in aggregates:
+            raise ValueError(
+                f"聚合函数 {_describe_arith(operand)} 需要在候选点集上求值"
+                "（请通过 filter_by_metrics / compute_aggregates 使用）"
+            )
+        return aggregates[operand]
     if isinstance(operand, MetricCall):
-        return _call_value(operand, point, metric_getter)
+        return _call_value(operand, point, metric_getter, aggregates)
     if isinstance(operand, MetricBinary):
-        left = _arith_value(operand.left, point, metric_getter)
-        right = _arith_value(operand.right, point, metric_getter)
+        left = _arith_value(operand.left, point, metric_getter, aggregates)
+        right = _arith_value(operand.right, point, metric_getter, aggregates)
         if operand.op == "+":
             return left + right
         if operand.op == "-":
@@ -797,16 +869,19 @@ def _arith_value(operand: Any, point: Any, metric_getter: Callable[[Any, str], A
 
 
 def _call_value(
-    call: MetricCall, point: Any, metric_getter: Callable[[Any, str], Any]
+    call: MetricCall,
+    point: Any,
+    metric_getter: Callable[[Any, str], Any],
+    aggregates: Optional[Mapping[MetricAggregate, float]] = None,
 ) -> float:
-    """求标量函数子表达式 `MetricCall` 在 `point` 上的数值（7.48）。
+    """求标量函数子表达式 `MetricCall` 在 `point` 上的数值（7.48；7.49 起 `aggregates` 逐层透传给 `_arith_value`）。
 
     实参先左后右递归 `_arith_value` 求成 `float`（左侧报错优先），再按 `call.name` 计算：`abs` / `round`（Python
     内置 round 的银行家舍入，`float(round(x))`）/ `floor` / `ceil` / `sqrt`（负数报
     `算术函数 'sqrt' 的参数不能为负，得到 ...`）/ `min` / `max` / `clamp`（`lo > hi` 报
     `算术函数 'clamp' 的下界 ... 不能大于上界 ...`）。
     """
-    values = [_arith_value(arg, point, metric_getter) for arg in call.args]
+    values = [_arith_value(arg, point, metric_getter, aggregates) for arg in call.args]
     name = call.name
     if name == "abs":
         return abs(values[0])
@@ -831,12 +906,119 @@ def _call_value(
     return min(max(value, low), high)
 
 
+def _aggregate_value(
+    node: MetricAggregate,
+    points: Sequence[Any],
+    metric_getter: Callable[[Any, str], Any],
+) -> float:
+    """在候选点集 `points` 上求一个 `MetricAggregate` 的值（7.49，由 `compute_aggregates` 调用）。
+
+    - `count`：统计 `metric_getter(point, node.metric)` 不为 `None` 的点数（不要求数值），任何取值报错原样抛出，
+      空候选集返回 `0.0`；
+    - `min / max / sum / avg`：跳过取值为 `None` 的点；`bool` / 非数值 / `NaN` 报与 `_arith_value` 相同的 7.47 文案
+      （`指标 'flag' 的取值 True 是 bool，不能用算术表达式` / `指标 'text' 的取值 'x' 不是数值，不能用算术表达式` /
+      `指标 'nan' 在该点为 NaN，不能用于算术表达式`）；一个数值都没有报
+      `聚合函数 'avg' 的指标 'nil' 在候选点集里没有任何数值（共 3 个点）`；`avg` = `sum / 个数`。
+    """
+    if node.name == "count":
+        count = 0
+        for point in points:
+            if metric_getter(point, node.metric) is not None:
+                count += 1
+        return float(count)
+    numbers: List[float] = []
+    for point in points:
+        actual = metric_getter(point, node.metric)
+        if actual is None:
+            continue
+        if isinstance(actual, bool):
+            raise ValueError(
+                f"指标 {node.metric!r} 的取值 {actual!r} 是 bool，不能用算术表达式"
+            )
+        if not isinstance(actual, (int, float)):
+            raise ValueError(
+                f"指标 {node.metric!r} 的取值 {actual!r} 不是数值，不能用算术表达式"
+            )
+        if isinstance(actual, float) and math.isnan(actual):
+            raise ValueError(
+                f"指标 {node.metric!r} 在该点为 NaN，不能用于算术表达式"
+            )
+        numbers.append(float(actual))
+    if not numbers:
+        raise ValueError(
+            f"聚合函数 {node.name!r} 的指标 {node.metric!r} 在候选点集里没有任何数值"
+            f"（共 {len(points)} 个点）"
+        )
+    if node.name == "min":
+        return min(numbers)
+    if node.name == "max":
+        return max(numbers)
+    total = sum(numbers)
+    if node.name == "sum":
+        return total
+    return total / len(numbers)
+
+
+def _collect_arith_aggregates(operand: Any, out: List[MetricAggregate]) -> None:
+    """按先左后右顺序收集算术操作数里的 `MetricAggregate`（去重、保持首次出现的顺序，7.49）。"""
+    if isinstance(operand, MetricAggregate):
+        if operand not in out:
+            out.append(operand)
+    elif isinstance(operand, MetricBinary):
+        _collect_arith_aggregates(operand.left, out)
+        _collect_arith_aggregates(operand.right, out)
+    elif isinstance(operand, MetricCall):
+        for arg in operand.args:
+            _collect_arith_aggregates(arg, out)
+
+
+def _collect_aggregates(node: Any, out: List[MetricAggregate]) -> None:
+    """收集归一后的过滤表达式里的全部 `MetricAggregate`（`MetricCompare` 两侧 + 逻辑节点递归，7.49）。"""
+    if isinstance(node, MetricCompare):
+        _collect_arith_aggregates(node.left, out)
+        _collect_arith_aggregates(node.right, out)
+    elif isinstance(node, MetricNot):
+        _collect_aggregates(node.child, out)
+    elif isinstance(node, (MetricAll, MetricAny)):
+        for child in node.children:
+            _collect_aggregates(child, out)
+
+
+def compute_aggregates(
+    expr: Any,
+    points: Iterable[Any],
+    *,
+    metric_getter: Callable[[Any, str], Any],
+) -> Dict[MetricAggregate, float]:
+    """在候选点集 `points` 上预先求出过滤表达式 `expr` 里全部 `MetricAggregate` 节点的值（7.49）。
+
+    - `expr` 先经 `normalize_filter` 归一（`None` / 空 → `{}`）；按表达式先左后右首次出现的顺序逐个求值
+      （某个聚合求值报错时，先出现的先报），返回 `节点 → float` 字典；返回的字典供 `filter_by_metrics` 逐点过滤时
+      透传（`_arith_value` / `_call_value` / `_compare_matches` / `_eval_node` 的 `aggregates` 参数）；
+    - `points` 可以是任意可迭代对象（内部先转成元组，只遍历一次聚合 + 一次过滤）；一个聚合都没有时直接返回 `{}`，
+      不遍历 `points`；
+    - 语义见 `MetricAggregate` 与 `_aggregate_value`（`None` 跳过、`count` 数非 `None` 点数、空数值集报
+      `聚合函数 'avg' 的指标 'nil' 在候选点集里没有任何数值（共 3 个点）`）。
+    """
+    node = normalize_filter(expr)
+    out: List[MetricAggregate] = []
+    if node is not None:
+        _collect_aggregates(node, out)
+    if not out:
+        return {}
+    points_tuple = tuple(points)
+    return {agg: _aggregate_value(agg, points_tuple, metric_getter) for agg in out}
+
+
 def _compare_matches(
-    node: MetricCompare, point: Any, metric_getter: Callable[[Any, str], Any]
+    node: MetricCompare,
+    point: Any,
+    metric_getter: Callable[[Any, str], Any],
+    aggregates: Optional[Mapping[MetricAggregate, float]] = None,
 ) -> bool:
-    """判定 `MetricCompare` 在 `point` 上是否成立（7.47）：两侧各求成 `float` 后按 `op` 比较（先左后右）。"""
-    left = _arith_value(node.left, point, metric_getter)
-    right = _arith_value(node.right, point, metric_getter)
+    """判定 `MetricCompare` 在 `point` 上是否成立（7.47；7.49 起 `aggregates` 逐层透传）：两侧各求成 `float` 后按 `op` 比较（先左后右）。"""
+    left = _arith_value(node.left, point, metric_getter, aggregates)
+    right = _arith_value(node.right, point, metric_getter, aggregates)
     if node.op == "==":
         return left == right
     if node.op == "!=":
@@ -851,8 +1033,11 @@ def _compare_matches(
 
 
 def _describe_arith(node: Any) -> str:
-    """算术操作数文案（7.47；7.48 起含 `MetricCall`）：指标名原样、数值用 `repr`、`MetricBinary` → `(左 op 右)`
-    （嵌套二元子式自己带括号）、`MetricCall` → `名(参1, 参2, ...)`（实参按 `_describe_arith` 各自描述）。"""
+    """算术操作数文案（7.47；7.48 起含 `MetricCall`；7.49 起含 `MetricAggregate`）：指标名原样、数值用 `repr`、
+    `MetricBinary` → `(左 op 右)`（嵌套二元子式自己带括号）、`MetricCall` → `名(参1, 参2, ...)`（实参按 `_describe_arith`
+    各自描述）、`MetricAggregate` → `名(指标)`（如 `avg(kills)`、`count(nil)`）。"""
+    if isinstance(node, MetricAggregate):
+        return f"{node.name}({node.metric})"
     if isinstance(node, MetricCall):
         return f"{node.name}({', '.join(_describe_arith(arg) for arg in node.args)})"
     if isinstance(node, MetricBinary):
@@ -941,6 +1126,10 @@ def _normalize_filter(where: Any, depth: int) -> Optional[Any]:
         raise ValueError(
             f"算术节点 {_describe_arith(where)} 不能直接作为过滤条件，请用 MetricCompare 比较"
         )
+    if isinstance(where, MetricAggregate):
+        raise ValueError(
+            f"聚合节点 {_describe_arith(where)} 不能直接作为过滤条件，请用 MetricCompare 比较"
+        )
     if _is_sugar_node(where):
         return where
     if isinstance(where, MetricNot):
@@ -990,6 +1179,9 @@ def normalize_filter(where: Any) -> Optional[Any]:
 
     7.48 起 `MetricCall` 同样不能直接当条件（或放进 `all` / `any` / 序列），报
     `算术节点 abs(kills) 不能直接作为过滤条件，请用 MetricCompare 比较`。
+
+    7.49 起 `MetricAggregate` 不能直接当条件（或放进 `all` / `any` / 序列），报
+    `聚合节点 avg(kills) 不能直接作为过滤条件，请用 MetricCompare 比较`。
     """
     return _normalize_filter(where, 0)
 
@@ -1000,7 +1192,8 @@ def check_filter_expr(where: Any) -> Any:
     `normalize_filter(where)` 归一后为 `None`（`None` / `[]` / `()` / `set()` / 空迭代器）→
     `ValueError("filter_grid 至少需要一个指标条件（where）")`；否则返回归一后的表达式节点
     （`MetricWhere` / `MetricNot` / `MetricAll` / `MetricAny`，7.45 起含五个语法糖节点，7.47 起含 `MetricCompare`）；
-    直接传 `MetricBinary` / `MetricCall` 报 `算术节点 ... 不能直接作为过滤条件，请用 MetricCompare 比较`。
+    直接传 `MetricBinary` / `MetricCall` 报 `算术节点 ... 不能直接作为过滤条件，请用 MetricCompare 比较`；
+    7.49 起直接传 `MetricAggregate` 报 `聚合节点 ... 不能直接作为过滤条件，请用 MetricCompare 比较`。
     """
     expr = normalize_filter(where)
     if expr is None:
@@ -1052,6 +1245,8 @@ def describe_filter(node: Any) -> str:
       写成 `(左 op 右)`，如 `(kills + backpressure_steps) > 9`），与 `MetricWhere` 一样按叶子处理；
     - 7.48 `MetricCall`：`_describe_arith` 写成 `名(参1, 参2, ...)`（实参里的算术子式保留自己的括号，如
       `abs((kills - 1))`、`clamp((kills + steps), 0, 10)`、`max(min(a, b), abs(c))`）；
+    - 7.49 `MetricAggregate`：`_describe_arith` 写成 `名(指标)`（如 `kills > avg(kills)`、`(kills - avg(kills)) >= 1`、
+      `clamp(kills, 0, floor(steps)) == 2`）；
     - 平铺条件（叶子或叶子组成的 `MetricAll`）的输出与 `describe_where` 逐字符一致。
     """
     expr = normalize_filter(node)
@@ -1060,23 +1255,28 @@ def describe_filter(node: Any) -> str:
     return _describe_node(expr)
 
 
-def _eval_node(node: Any, point: Any, metric_getter: Callable[[Any, str], Any]) -> bool:
+def _eval_node(
+    node: Any,
+    point: Any,
+    metric_getter: Callable[[Any, str], Any],
+    aggregates: Optional[Mapping[MetricAggregate, float]] = None,
+) -> bool:
     if isinstance(node, MetricWhere):
         return metric_matches(metric_getter(point, node.metric), node)
     if _is_sugar_node(node):
         return sugar_matches(metric_getter(point, node.metric), node)
     if isinstance(node, MetricCompare):
-        return _compare_matches(node, point, metric_getter)
+        return _compare_matches(node, point, metric_getter, aggregates)
     if isinstance(node, MetricNot):
-        return not _eval_node(node.child, point, metric_getter)
+        return not _eval_node(node.child, point, metric_getter, aggregates)
     if isinstance(node, MetricAll):
         for child in node.children:
-            if not _eval_node(child, point, metric_getter):
+            if not _eval_node(child, point, metric_getter, aggregates):
                 return False
         return True
     if isinstance(node, MetricAny):
         for child in node.children:
-            if _eval_node(child, point, metric_getter):
+            if _eval_node(child, point, metric_getter, aggregates):
                 return True
         return False
     raise ValueError(_unsupported_where(node))
@@ -1088,19 +1288,26 @@ def filter_by_metrics(
     *,
     metric_getter: Callable[[Any, str], Any],
 ) -> Tuple[Any, ...]:
-    """按指标条件 / 布尔表达式过滤点序列（7.41；7.43 支持 all / any / not 嵌套组合）。
+    """按指标条件 / 布尔表达式过滤点序列（7.41；7.43 支持 all / any / not 嵌套组合；7.49 支持跨点聚合子表达式）。
 
     `points` 任意可迭代对象（点 / 行的顺序即结果顺序，对象直接复用）；`where` 经 `normalize_filter` 统一
     （`None` / 空序列 → 全部保留且不求值）；`metric_getter(point, metric)` 返回该点的指标取值（未知指标由它
     自己抛错，文案与 `values()` 一致）。求值短路：`MetricAll` 遇到假、`MetricAny` 遇到真、叶子失败后都不再
     求值后续分支的指标。返回元组；不改入参。
+
+    7.49 起表达式里含 `MetricAggregate`（如 `kills > avg(kills)`）时，先把 `points` 转成元组并在**整个候选点集**上
+    用 `compute_aggregates(expr, points, metric_getter=metric_getter)` 把每个不同的聚合节点求值一次（单趟，不随过滤
+    迭代收敛；聚合求值先于逐点过滤，其报错先抛出），再把 `聚合节点 → float` 字典经 `_eval_node` → `_compare_matches`
+    → `_arith_value` / `_call_value` 逐层透传；表达式里没有任何聚合节点时不遍历候选点集、行为与 7.47 / 7.48 逐字节一致。
     """
     expr = normalize_filter(where)
     if expr is None:
         return tuple(points)
+    points_tuple = tuple(points)
+    aggregates = compute_aggregates(expr, points_tuple, metric_getter=metric_getter)
     kept: List[Any] = []
-    for point in points:
-        if _eval_node(expr, point, metric_getter):
+    for point in points_tuple:
+        if _eval_node(expr, point, metric_getter, aggregates):
             kept.append(point)
     return tuple(kept)
 

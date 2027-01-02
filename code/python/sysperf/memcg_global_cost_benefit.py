@@ -158,6 +158,7 @@ from .memcg import MemcgCharge, MemcgConfig, MemcgGroupConfig, MemcgMember
 from .memcg_global import GlobalLinkConfig, GlobalLinkKill
 from .memcg_global_export import export_result_view
 from .memcg_global_filter import (
+    MetricAggregate,
     MetricAll,
     MetricAny,
     MetricBetween,
