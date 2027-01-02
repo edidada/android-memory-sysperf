@@ -61,6 +61,17 @@
     `kill_records(params)`（都委托 `find(params)`）与 `detail_rows()`（按 `points` 顺序把明细展开成表格行：
     `{**点参数, lmkd_kills, lmkd_killed_pids（list 副本）, lmkd_blocked_reason_counts（dict 副本）, lmkd_kill_records
     （kill_record_dict 列表）}`，与只出标量指标的 `rows(metrics)` 互补、互不修改内部状态）；
+  - **跨点汇总视图（7.33，按 pid 聚合 / 击杀时间轴，闭合 7.32 报告遗留「明细缺跨点汇总视图」）**：7.32 的明细是
+    「逐点 / 逐行」展开的，看不出一张网格里「哪个 pid 反复被杀、每个时间点各杀了几刀」。`kills_by_pid()` 把全部点的
+    `lmkd_kill_records` 按 pid 聚合：`pid → {pid, name, group, oom_score_adj, kills, freed_kb_total, ts_ms}`（键序 =
+    `KILLS_BY_PID_KEYS`，pid 按在网格里**首次被杀的先后**插入；`name / group / oom_score_adj` 取首次出现值；`kills` =
+    跨点累计击杀次数——同一网格点内一个 pid 至多被杀一次，所以也等于杀过它的网格点数；`freed_kb_total` = 释放量合计 kB；
+    `ts_ms` = 每次击杀时间戳按网格顺序 + 击杀序的元组，跨点重复出现时保留重复）；`kill_timeline()` 按 `ts_ms` 升序汇总：
+    每条 `{ts_ms, kills, freed_kb_total, pids, points}`（键序 = `KILL_TIMELINE_KEYS`；`kills` / `freed_kb_total` 是该 ts 上
+    跨全部点的合计；`pids` 是**去重保序**的 pid 元组；`points` 是该 ts 上有击杀的网格点数，同一点同一步连杀多刀只算 1 点）。
+    两个视图由模块级纯函数 `aggregate_kills_by_pid(point_kills)` / `aggregate_kill_timeline(point_kills)` 实现（入参是
+    「每点一个击杀序列」的任意可迭代对象，便于单测与复用）；没有任何击杀时 `{}` / `[]`；每次都返回全新字典 / 列表；
+    不改 `summary` / `_row_summary` / `pareto` / `score` 的标量口径，也不改 `detail_rows()`；
 - `MemcgGlobalWhatIfResult` 提供 `find / values / best / marginal / pivot / pivot3 / pivot_n / pareto / score / rows`，
   实现全部委托公共模块 `whatif_query.py`（与 `memcg_whatif` / `lmkd_whatif` 共用同一份实现，见 knowledge/12 7.15 节）。
 
@@ -156,6 +167,20 @@ DERIVED_METRICS = ("first_under_min_step",)
 
 # 7.32：点级 LMKD 击杀明细字段名（非标量，不进扁平化 summary / pareto / score；`detail_rows()` 展开成可 JSON 化的副本）
 LMKD_DETAIL_KEYS = ("lmkd_killed_pids", "lmkd_blocked_reason_counts", "lmkd_kill_records")
+
+# 7.33：跨点汇总视图（按 pid 聚合 / 击杀时间轴）的条目键序：
+#   - `kills_by_pid()` 的值字典：pid → 条目（键序固定如下；`ts_ms` 是每次击杀时间戳的元组）；
+#   - `kill_timeline()` 的每条：按 ts_ms 升序（`pids` 去重保序元组、`points` 是该 ts 上有击杀的网格点数）。
+KILLS_BY_PID_KEYS = (
+    "pid",
+    "name",
+    "group",
+    "oom_score_adj",
+    "kills",
+    "freed_kb_total",
+    "ts_ms",
+)
+KILL_TIMELINE_KEYS = ("ts_ms", "kills", "freed_kb_total", "pids", "points")
 
 DEFAULT_MAX_POINTS = 256
 
@@ -327,6 +352,98 @@ def kill_record_dict(kill: GlobalLinkKill) -> Dict[str, Any]:
         "freed_kb": kill.freed_kb,
         "reason": kill.reason,
     }
+
+
+def aggregate_kills_by_pid(
+    point_kills: Iterable[Sequence[GlobalLinkKill]],
+) -> Dict[int, Dict[str, Any]]:
+    """跨点按 pid 聚合 LMKD 击杀（7.33；`MemcgGlobalWhatIfResult.kills_by_pid()` 与代价-收益报告的实现）。
+
+    `point_kills`：每个网格点一个击杀序列（如 `[p.lmkd_kill_records for p in points]`），按网格顺序遍历。
+
+    返回 `pid → 条目`（键序 = `KILLS_BY_PID_KEYS`：`pid / name / group / oom_score_adj / kills / freed_kb_total / ts_ms`）：
+
+    - 外层 dict 按该 pid 在整个网格里**首次被杀的先后**插入（不是按 pid 排序）；
+    - `name / group / oom_score_adj` 取该 pid 首次出现时的值；
+    - `kills`：该 pid 跨网格被杀的次数——同一网格点内一个 pid 至多被杀一次（`MemcgMember.killed` 之后不会再被
+      `lmkd.select_victim` 选中），所以它也等于「杀过它的网格点数」；
+    - `freed_kb_total`：该 pid 每次击杀释放量（`GlobalLinkKill.freed_kb`）的合计 kB；
+    - `ts_ms`：每次击杀时间戳按网格顺序 + 击杀序的**元组**（跨点重复出现时保留重复，长度恒等于 `kills`）。
+
+    没有任何击杀（空输入 / 各点都没有记录）→ `{}`。每次调用都新建字典，改返回值不影响调用方。
+    """
+    entries: Dict[int, Dict[str, Any]] = {}
+    stamps: Dict[int, List[int]] = {}
+    for kills in point_kills:
+        for kill in kills:
+            entry = entries.get(kill.pid)
+            if entry is None:
+                entries[kill.pid] = {
+                    "pid": kill.pid,
+                    "name": kill.name,
+                    "group": kill.group,
+                    "oom_score_adj": kill.oom_score_adj,
+                    "kills": 1,
+                    "freed_kb_total": kill.freed_kb,
+                    "ts_ms": (),
+                }
+                stamps[kill.pid] = [kill.ts_ms]
+                continue
+            entry["kills"] += 1
+            entry["freed_kb_total"] += kill.freed_kb
+            stamps[kill.pid].append(kill.ts_ms)
+    for pid, entry in entries.items():
+        entry["ts_ms"] = tuple(stamps[pid])
+    return entries
+
+
+def aggregate_kill_timeline(
+    point_kills: Iterable[Sequence[GlobalLinkKill]],
+) -> List[Dict[str, Any]]:
+    """跨点按击杀时间戳 `ts_ms` 汇总 LMKD 击杀记录（7.33；`kill_timeline()` 的实现）。
+
+    `point_kills`：每个网格点一个击杀序列（同上）。返回按 `ts_ms` **升序**的列表，每条键序 = `KILL_TIMELINE_KEYS`：
+
+    - `ts_ms`：击杀发生的步时间戳（毫秒，来自 `GlobalLinkKill.ts_ms`）；
+    - `kills`：该 ts 上跨全部网格点的击杀总次数；
+    - `freed_kb_total`：该 ts 上释放量合计 kB；
+    - `pids`：该 ts 上被杀 pid 的**去重保序**元组（按网格顺序 + 击杀序首次出现）；
+    - `points`：该 ts 上有击杀的网格点数（同一个点在同一步连杀多刀只算 1 个点）。
+
+    没有任何击杀 → `[]`。每次调用都新建列表与字典，改返回值不影响调用方。
+    """
+    buckets: Dict[int, Dict[str, Any]] = {}
+    pid_order: Dict[int, List[int]] = {}
+    seen: Dict[int, set] = {}
+    point_sets: Dict[int, set] = {}
+    for idx, kills in enumerate(point_kills):
+        for kill in kills:
+            bucket = buckets.get(kill.ts_ms)
+            if bucket is None:
+                bucket = {
+                    "ts_ms": kill.ts_ms,
+                    "kills": 0,
+                    "freed_kb_total": 0,
+                    "pids": (),
+                    "points": 0,
+                }
+                buckets[kill.ts_ms] = bucket
+                pid_order[kill.ts_ms] = []
+                seen[kill.ts_ms] = set()
+                point_sets[kill.ts_ms] = set()
+            bucket["kills"] += 1
+            bucket["freed_kb_total"] += kill.freed_kb
+            if kill.pid not in seen[kill.ts_ms]:
+                seen[kill.ts_ms].add(kill.pid)
+                pid_order[kill.ts_ms].append(kill.pid)
+            point_sets[kill.ts_ms].add(idx)
+    out: List[Dict[str, Any]] = []
+    for ts_ms in sorted(buckets):
+        bucket = buckets[ts_ms]
+        bucket["pids"] = tuple(pid_order[ts_ms])
+        bucket["points"] = len(point_sets[ts_ms])
+        out.append(bucket)
+    return out
 
 
 @dataclass(frozen=True)
@@ -525,6 +642,24 @@ class MemcgGlobalWhatIfResult:
             ]
             out.append(row)
         return out
+
+    # ---------- 7.33：跨点 LMKD 击杀汇总视图（按 pid 聚合 / 击杀时间轴） ----------
+    def kills_by_pid(self) -> Dict[int, Dict[str, Any]]:
+        """把全部点的 LMKD 击杀记录按 pid 聚合（7.33，跨点汇总视图）。
+
+        返回 `pid → {pid, name, group, oom_score_adj, kills, freed_kb_total, ts_ms}`（键序 = `KILLS_BY_PID_KEYS`；
+        pid 按网格里首次被杀的先后插入）；没有任何击杀 → `{}`。实现见 `aggregate_kills_by_pid`（每次新建字典）。
+        """
+        return aggregate_kills_by_pid(p.lmkd_kill_records for p in self.points)
+
+    def kill_timeline(self) -> List[Dict[str, Any]]:
+        """把全部点的 LMKD 击杀记录按 `ts_ms` 汇成击杀时间轴（7.33，跨点汇总视图）。
+
+        返回按 `ts_ms` 升序的列表，每条 `{ts_ms, kills, freed_kb_total, pids, points}`（键序 =
+        `KILL_TIMELINE_KEYS`；`pids` 去重保序、`points` = 该 ts 上有击杀的网格点数）；没有任何击杀 → `[]`。
+        实现见 `aggregate_kill_timeline`（每次新建列表与字典）。
+        """
+        return aggregate_kill_timeline(p.lmkd_kill_records for p in self.points)
 
 
 def run_memcg_global_grid(

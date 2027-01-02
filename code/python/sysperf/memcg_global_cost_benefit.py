@@ -56,7 +56,15 @@
   lmkd_killed_pids（list 副本）, lmkd_blocked_reason_counts（dict 副本）, lmkd_kill_records（kill_record_dict 列表）}`）
   与 `grid`（底层 `MemcgGlobalWhatIfResult`，可继续做 `marginal / pivot / pivot_n` 与 7.32 的
   `killed_pids / blocked_reason_counts / kill_records / detail_rows`）；`pareto / score` 委托公共查询层
-  `whatif_query.py`（与 `lmkd_whatif` / `memcg_whatif` / `memcg_cost_benefit` 同一份实现，报错文案一致）。
+  `whatif_query.py`（与 `lmkd_whatif` / `memcg_whatif` / `memcg_cost_benefit` 同一份实现，报错文案一致）；
+- 7.33 跨点汇总视图（闭合 7.32 报告遗留「明细缺跨点汇总视图」）——报告新增 `kills_by_pid()` / `kill_timeline()`：
+  取自 `rows[*].lmkd_kill_records`、委托 `memcg_global_whatif.aggregate_kills_by_pid / aggregate_kill_timeline`
+  （与 `grid.kills_by_pid() / grid.kill_timeline()` 逐字段一致，行 ↔ 点 1:1）：按 pid 聚合返回
+  `pid → {pid, name, group, oom_score_adj, kills, freed_kb_total, ts_ms}`（键序 `KILLS_BY_PID_KEYS`，pid 按网格里首次
+  被杀的先后，`kills` = 跨行被杀的次数 = 杀过它的行数，`ts_ms` = 每次击杀时间戳元组）；时间轴返回按 `ts_ms` 升序的
+  `[{ts_ms, kills, freed_kb_total, pids, points}]`（键序 `KILL_TIMELINE_KEYS`，`pids` 去重保序、`points` = 该 ts 上
+  有击杀的网格点数）；没有任何击杀时 `{}` / `[]`；`_row_summary` / `PARETO_METRICS` / `OPTIONAL_AXES` /
+  `detail_rows()` 与 7.29 ~ 7.32 的既有口径全部不变。
 
 注意 `PARETO_METRICS` 默认是 `under_min_peak_kb / compress_ms / swap_cost_some / zram_peak_kb / zram_compress_ms /
 zram_compress_cost_some`（全部越小越好；7.27 把非线性两本账补进默认前沿——未配置 `link.zram_compress` 时它们恒 0.0、
@@ -75,6 +83,8 @@ from .memcg_global import GlobalLinkConfig, GlobalLinkKill
 from .memcg_global_whatif import (
     MemcgGlobalWhatIfPoint,
     MemcgGlobalWhatIfResult,
+    aggregate_kill_timeline,
+    aggregate_kills_by_pid,
     kill_record_dict,
     run_memcg_global_grid,
 )
@@ -380,6 +390,25 @@ class MemcgGlobalCostBenefitReport:
             ]
             out.append(detail)
         return out
+
+    # ---------- 7.33：跨行（跨网格点）LMKD 击杀汇总视图 ----------
+    def kills_by_pid(self) -> Dict[int, Dict[str, Any]]:
+        """把全部行（= 全部网格点）的 LMKD 击杀记录按 pid 聚合（7.33，跨点汇总视图）。
+
+        取自 `rows[*].lmkd_kill_records`（与 `grid.kills_by_pid()` 逐字段一致，行 ↔ 点 1:1）：
+        返回 `pid → {pid, name, group, oom_score_adj, kills, freed_kb_total, ts_ms}`（键序 = `KILLS_BY_PID_KEYS`，
+        pid 按首次被杀的先后）；没有任何击杀 → `{}`。实现见 `memcg_global_whatif.aggregate_kills_by_pid`。
+        """
+        return aggregate_kills_by_pid(row.lmkd_kill_records for row in self.rows)
+
+    def kill_timeline(self) -> List[Dict[str, Any]]:
+        """把全部行（= 全部网格点）的 LMKD 击杀记录按 `ts_ms` 汇成击杀时间轴（7.33，跨点汇总视图）。
+
+        取自 `rows[*].lmkd_kill_records`（与 `grid.kill_timeline()` 逐字段一致）：返回按 `ts_ms` 升序的列表，
+        每条 `{ts_ms, kills, freed_kb_total, pids, points}`（键序 = `KILL_TIMELINE_KEYS`）；没有任何击杀 → `[]`。
+        实现见 `memcg_global_whatif.aggregate_kill_timeline`。
+        """
+        return aggregate_kill_timeline(row.lmkd_kill_records for row in self.rows)
 
 
 def _row_from_point(
