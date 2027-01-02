@@ -771,9 +771,8 @@ def test_p50_p95_stds_pure_layer():
             _val_err(lambda x=agg: _arith_value(x, a, _synth_getter, {}))
             == f"聚合函数 {name}(kills) 需要在候选点集上求值{NO_CONTEXT}"
         )
-    ctx = compute_aggregates(
-        MetricCompare(stds_node, ">=", 0), pts3, metric_getter=_synth_getter
-    )
+    ctx = compute_aggregates(multi_expr, pts3, metric_getter=_synth_getter)
+    assert list(ctx) == [p50_node, p95_node, stds_node]
     assert math.isclose(_arith_value(stds_node, a, _synth_getter, ctx), STD_S_KILLS_3, rel_tol=1e-12)
     assert _arith_value(p50_node, a, _synth_getter, ctx) == P50_KILLS_3
     assert _arith_value(p95_node, a, _synth_getter, ctx) == P95_KILLS_3
