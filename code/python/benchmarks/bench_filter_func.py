@@ -27,7 +27,7 @@ clamp`，可嵌套并嵌进 `MetricBinary` / `MetricCompare`）、`_call_value`�
   `all(ceil(total_reclaimed_kb / free_floor_kb) == 1, not(max(compress_ms, 3) > 3))`（行 4 / 5 / 6 / 8 / 9 / 10 / 11））；
 - filter_func_pure：合成 3 点表（`kills [4, 0, 2.5]`、`steps [2, 5, 2]`、`free [10, 3, 5]`、`zero [0, 0, 0]`、
   `flag [True, False, False]`、`text ['x', 'y', 'z']`、`nil` 全 `None`、`nan` 全 `NaN`）；2000 轮 × 6 次
-  `filter_by_metrics`（`abs(kills - steps) >= 2` → a / b、`clamp(kills, 1, 3) == 3` → a / c、
+  `filter_by_metrics`（`abs(kills - steps) >= 2` → a / b、`clamp(kills, 1, 3) == 3` → a（4 → 3；2.5 在区间内保持 2.5）、
   `floor(free / steps) >= 2` → a / c、`round(2.5) == 2` → 全留（银行家舍入）、`sqrt(steps) >= 2` → b、
   `min(kills, free) >= 3` → a）并对每轮结果断言，另每轮 1 次 `describe_filter`
   （`kills >= 1 且 clamp((kills + steps), 0, 10) >= 5`）与 1 次 `normalize_filter`（含 `MetricCall` 的 `MetricCompare`
@@ -741,7 +741,7 @@ def bench_filter_func_pure() -> None:
     # 参照结果（计时外构建）
     keep = lambda where: filter_by_metrics(points, where, metric_getter=_synth_getter)  # noqa: E731
     assert keep(abs_diff_where) == (a, b)
-    assert keep(clamp_where) == (a, c)
+    assert keep(clamp_where) == (a,)
     assert keep(floor_div_where) == (a, c)
     assert keep(banker_where) == (a, b, c)
     assert keep(sqrt_where) == (b,)
@@ -758,9 +758,9 @@ def bench_filter_func_pure() -> None:
         # 1) abs(kills - steps) >= 2 → a / b
         kept = filter_by_metrics(points, abs_diff_where, metric_getter=_synth_getter)
         assert len(kept) == 2 and kept[0] is a and kept[1] is b
-        # 2) clamp(kills, 1, 3) == 3 → a / c
+        # 2) clamp(kills, 1, 3) == 3 → a（4 夹到 3；2.5 保持 2.5）
         kept = filter_by_metrics(points, clamp_where, metric_getter=_synth_getter)
-        assert len(kept) == 2 and kept[0] is a and kept[1] is c
+        assert len(kept) == 1 and kept[0] is a
         # 3) floor(free / steps) >= 2 → a / c
         kept = filter_by_metrics(points, floor_div_where, metric_getter=_synth_getter)
         assert len(kept) == 2 and kept[0] is a and kept[1] is c
@@ -788,7 +788,7 @@ def bench_filter_func_pure() -> None:
         f"avg {elapsed / PURE_ROUNDS:.4f} ms/round; "
         f"calls per round=6 filter_by_metrics (abs+sub=1, clamp=1, floor+div=1, round-const=1, sqrt=1, min=1) "
         f"+ 1 describe_filter + 1 normalize_filter, "
-        f"kept per round=2+2+2+3+1+1=11, points=3"
+        f"kept per round=2+1+2+3+1+1=10, points=3"
     )
     check_budget("filter_func_pure", elapsed, PURE_BUDGET_MS, detail)
 

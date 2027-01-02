@@ -660,8 +660,9 @@ def test_filter_func_pure_layer():
     )
     assert names(keep(MetricCompare(MetricCall("min", "kills", "free"), ">=", 3))) == ["a"]
     assert names(keep(MetricCompare(MetricCall("max", "kills", 3), "==", 4))) == ["a"]
-    assert names(keep(MetricCompare(MetricCall("clamp", "kills", 1, 3), "==", 3))) == ["a", "c"]
-    assert keep(MetricCompare(MetricCall("clamp", "kills", 1, 3), "==", 3)) == (a, c)
+    # clamp(kills, 1, 3) == 3 → 仅 a（a: 4 → 3；c: 2.5 在 [1, 3] 内保持 2.5）
+    assert names(keep(MetricCompare(MetricCall("clamp", "kills", 1, 3), "==", 3))) == ["a"]
+    assert keep(MetricCompare(MetricCall("clamp", "kills", 1, 3), "==", 3)) == (a,)
     assert (
         names(keep(MetricCompare(MetricCall("floor", MetricBinary("/", "free", "steps")), ">=", 2)))
         == ["a", "c"]
