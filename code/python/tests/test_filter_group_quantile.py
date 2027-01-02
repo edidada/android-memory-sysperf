@@ -828,7 +828,7 @@ def test_group_quantile_pure_layer():
             [edge[0], edge[4]],
             metric_getter=_synth_getter,
         )[expr_minus_zero]
-        == {"A": 2.0}
+        == {"A": 2.0, "C": 7.0}
     )
     assert (
         _val_err(
