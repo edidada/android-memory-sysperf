@@ -35,7 +35,7 @@
   `between [599, 600]` → P0 / P1（闭区间命中端点 599 = 600 - 1）、五种写法等价、`not`、`all` 组合、指标位分组聚合
   `backpressure_steps - avg_by(THRASH, backpressure_steps)`（`[1, 1, 1, 1]`，`>= 0` → P2 / P3）、指标位跨点聚合
   `reclaimed_file_kb - avg(reclaimed_file_kb) >= 0` → P2 / P3、`first_kill_step` 为 `None` 报算术文案、空结果文案
-  `按指标条件 (backpressure_steps - avg_by(lmkd.thrashing_limit, backpressure_steps)) >= 1 过滤后没有任何点（当前网格共 4 个点）`、
+  `按指标条件 (backpressure_steps - avg_by(lmkd.thrashing_limit, backpressure_steps)) >= 2 过滤后没有任何点（当前网格共 4 个点）`、
   字符串语法糖拒绝节点、未知运算符 / 未知指标、旧 `str` 条件不变、原网格不变；
 - KW 整机联动 CP 2×2 `MemcgGlobalWhatIfResult.filter_grid`（`lmkd_kills [2, 2, 1, 1]`、`lmkd_blocked_steps [0, 2, 3, 3]`、
   `first_under_min_step [None, 1, 1, 1]`）：`lmkd_kills + lmkd_blocked_steps >= 4` → 后三点、
@@ -427,7 +427,7 @@ def test_metric_expr_normalize_describe_fold():
     assert normalize_filter((node, ">=", 2)) == ref
     assert normalize_filter([node, ">=", 2]) == ref
     assert normalize_filter({"metric": node, "op": ">=", "value": 2}) == ref
-    assert normalize_filter({"all": [(node, ">=", 2)]}) == ref
+    assert normalize_filter({"all": [(node, ">=", 2)]}) == MetricAll((ref,))
     assert normalize_filter([(node, ">=", 2)]) == ref
     assert normalize_filter((node, ">=", 2)) is not ref
     assert normalize_filter({"not": (node, ">=", 2)}) == MetricNot(ref)
@@ -812,18 +812,18 @@ def test_metric_expr_on_walkthrough_d_lmkd_filter_grid():
     assert _ids(below_avg.points) == (id(p0), id(p1))
     assert below_avg.values("reclaimed_file_kb") == [600, 600]
 
-    # 8) 空结果文案回显表达式描述
+    # 8) 空结果文案回显表达式描述（bp - 组均值 = [-1, -1, 1, 1]，>= 2 才无点；>= 1 会命中 P2 / P3）
     assert (
         _val_err(
             lambda: res.filter_grid(
                 MetricWhere(
                     MetricBinary("-", "backpressure_steps", MetricGroupAggregate("avg_by", THRASH, "backpressure_steps")),
                     ">=",
-                    1,
+                    2,
                 )
             )
         )
-        == "按指标条件 (backpressure_steps - avg_by(lmkd.thrashing_limit, backpressure_steps)) >= 1 过滤后没有任何点（当前网格共 4 个点）"
+        == "按指标条件 (backpressure_steps - avg_by(lmkd.thrashing_limit, backpressure_steps)) >= 2 过滤后没有任何点（当前网格共 4 个点）"
     )
 
     # 9) first_kill_step 为 None：表达式节点报算术文案（裸指标名 between 仍跳过 None）
@@ -944,8 +944,9 @@ def test_metric_expr_on_global_cp_filter_grid():
     )
 
     # 7) first_under_min_step 为 None：表达式节点报算术文案；裸指标名 between 仍跳过 None
+    # 注意：x - 0 归一时会折成裸指标名 first_under_min_step（str 口径跳过 None），故用 x - 1 保持节点口径
     assert (
-        _val_err(lambda: res.filter_grid(MetricBetween(MetricBinary("-", "first_under_min_step", 0), 1, 1)))
+        _val_err(lambda: res.filter_grid(MetricBetween(MetricBinary("-", "first_under_min_step", 1), 0, 0)))
         == "指标 'first_under_min_step' 在该点为 None，不能用于算术表达式"
     )
     assert _ids(res.filter_grid(MetricBetween("first_under_min_step", 1, 1)).points) == (
