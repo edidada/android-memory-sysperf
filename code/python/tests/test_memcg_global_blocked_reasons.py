@@ -577,7 +577,7 @@ def test_aggregate_blocked_reasons_pure_function():
     flipped = aggregate_blocked_reasons([{"no_victim": 1, "kill_timeout": 2}])
     assert list(flipped.keys()) == ["no_victim", "kill_timeout"]
     assert flipped["no_victim"] == _reason_entry("no_victim", 1, 1, 1, 0.333333)
-    assert flipped["kill_timeout"] == _reason_entry("kill_timeout", 2, 1, 1, 0.666667)
+    assert flipped["kill_timeout"] == _reason_entry("kill_timeout", 2, 1, 2, 0.666667)
 
     # 副本隔离：改返回值不影响下一次调用
     agg["kill_timeout"]["steps"] = 99
