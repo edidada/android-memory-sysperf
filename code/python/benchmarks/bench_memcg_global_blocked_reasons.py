@@ -17,7 +17,7 @@
   `[r.lmkd_blocked_steps for r in report.rows] == [0, 2, 3]`、`report.blocked_reasons() == {kill_timeout: (steps 5,
   points 2, max 3, share 1.0)}`（== `report.grid.blocked_reasons()` 但不是同一对象）、`blocked_reason_attribution()`
   2 行（timeout [1000, 2000]、blocked_steps [2, 3]）；`subset(lmkd_kill_timeout_ms=2000)`：`{kill_timeout: (3, 1, 3,
-  1.0)}` + 1 行；`subset(lmkd_kill_timeout_ms=0)`：`{}` + `[]`；每轮 2 次 subset / 3 个原因条目 / 3 条归属行
+  1.0)}` + 1 行；`subset(lmkd_kill_timeout_ms=0)`：`{}` + `[]`；每轮 2 次 subset / 2 个原因条目（全报告 1 + 子报告 1）/ 3 条归属行 / 8 步被挡（全报告 5 + 子报告 3）
 - memcg_global_blocked_reasons_scale：放大网格 `link.lmkd.min_adj [800, 850, 950] × link.lmkd.kill_timeout_ms
   [0, 1000]`（CI 底座，6 点：点序 (800,0)/(800,1000)/(850,0)/(850,1000)/(950,0)/(950,1000)）；每轮断言
   `values("lmkd_blocked_steps") == [0, 2, 3, 3, 3, 3]`、`blocked_reasons()` `{kill_timeout: (4, 2, 2, 0.285714),
