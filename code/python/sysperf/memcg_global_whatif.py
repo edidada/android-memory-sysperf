@@ -104,10 +104,21 @@
     的纯函数（`VIEW_KINDS / EXPORT_FORMATS / view_records / view_columns / encode_cell / export_view / export_json /
     export_csv / export_all_views / export_result_view`），只读、不写文件、不碰模拟器，不改 `summary / pareto /
     score / detail_rows()`；子网格 `subset()` 上同名导出只含子网格的点，`lmkd=None` 时导出空视图文本；
+  - **跨点网格的区间 / 多取值切片（7.37，闭合 7.36 遗留「`subset` 只支持等值切片，不支持区间 / 多取值集合」）**：
+    `MemcgGlobalWhatIfResult.slice_grid(criteria=None, **kwargs)` 是 `subset()` 的推广——条件仍是「轴 → 取值」，
+    但取值除了标量等值，还接受多取值集合（`list / tuple / set / frozenset`，内部 OR）、`range`（Python 半开区间，
+    可带步长 / 负步长）与 `AxisWindow` 区间（显式 `lo / hi`、默认两端闭、`None` 表示该端不设界）；多轴之间仍是 AND。
+    返回**新的** `MemcgGlobalWhatIfResult`（`axis_names` 原样保留、`axis_values` 收窄为该轴在子网格里实际出现过的取值
+    且保持原顺序、`points` 保持原网格顺序并复用不可变点对象；原结果不被修改），子网格上 `find / values / marginal /
+    pivot / pivot_n / pareto / score / rows / 详情 / 跨点视图 / export / subset / slice_grid` 全部照常可用。实现是
+    `memcg_global_slice.py` 的纯函数（`AxisWindow` / `spec_matches` / `slice_points`，只依赖 `whatif_query.format_params`，
+    不 import whatif 避免循环依赖）；`range` 与 `AxisWindow` 只匹配非 bool 数值取值（bool / 字符串轴匹配不到会报
+    `没有匹配任何取值`），报错文案见该模块 docstring 与 knowledge/04 4.22；
 - `MemcgGlobalWhatIfResult` 提供 `find / values / best / marginal / pivot / pivot3 / pivot_n / pareto / score / rows`，
   实现全部委托公共模块 `whatif_query.py`（与 `memcg_whatif` / `lmkd_whatif` 共用同一份实现，见 knowledge/12 7.15 节）；
   7.34 另加 `subset`（模块级 `select_subgrid`）与 `kill_attribution`；7.35 另加 `blocked_reasons`（模块级
-  `aggregate_blocked_reasons`）与 `blocked_reason_attribution`；7.36 另加 `export`（模块级 `memcg_global_export`）。
+  `aggregate_blocked_reasons`）与 `blocked_reason_attribution`；7.36 另加 `export`（模块级 `memcg_global_export`）；
+  7.37 另加 `slice_grid`（模块级 `memcg_global_slice.slice_points`）。
 
 约束（都会抛 `ValueError`，信息里带出错的轴或组合）：
 - `axes` 不能为空；每个轴的取值不能为空；轴名归一后不能重复；总点数不能超过 `max_points`（默认 256）；
@@ -129,6 +140,7 @@ from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Seque
 from .memcg import MemcgCharge, MemcgConfig, MemcgGroupConfig, MemcgMember
 from .memcg_global import GlobalLinkConfig, GlobalLinkKill, LinkLmkdConfig, MemcgGlobalLink
 from .memcg_global_export import export_result_view
+from .memcg_global_slice import slice_points
 from .memcg_whatif import flatten_memcg_summary
 from .zram_compress import ZramCompressConfig
 from .whatif_query import (
@@ -889,6 +901,46 @@ class MemcgGlobalWhatIfResult:
         实现委托模块级 `export_result_view`（见 `memcg_global_export.py` 与 knowledge/04 4.21）。
         """
         return export_result_view(self, kind, fmt=fmt, indent=indent)
+
+    # ---------- 7.37：跨点网格的区间 / 多取值切片（subset 的推广） ----------
+    def slice_grid(
+        self,
+        criteria: Optional[Mapping[str, Any]] = None,
+        **kwargs: Any,
+    ) -> "MemcgGlobalWhatIfResult":
+        """按「轴 → 切片条件」切出子网格（7.37，闭合 7.36 遗留「subset 只支持等值切片」）。
+
+        条件写法（`criteria` 映射与关键字参数都可用，同名轴以关键字参数为准）：
+        - 标量等值：`{"link.lmkd.min_adj": 850}`（与 `subset` 同语义）；
+        - 多取值集合：`{"link.lmkd.min_adj": [800, 900]}`（`list / tuple / set / frozenset`，内部 OR，逐个须在轴取值序列里）；
+        - `range`：`{"link.lmkd.kill_timeout_ms": range(0, 501, 500)}`（Python 半开区间，只匹配非 bool 数值）；
+        - `AxisWindow`（`memcg_global_slice.AxisWindow`）：`AxisWindow(800, 850)` / `AxisWindow(lo=850)` /
+          `AxisWindow(lo=800, hi=850, hi_inclusive=False)`（显式区间，`None` 表示该端不设界，只匹配非 bool 数值）。
+        多轴之间是 AND。返回**新的** `MemcgGlobalWhatIfResult`：`axis_names` 原样保留；`axis_values` 收窄为该轴在子网格里
+        实际出现过的取值（仍按原 `axis_values` 顺序）；`points` 保持原网格顺序并复用点对象；原结果不被修改；子网格上
+        `find / values / marginal / pivot / pivot_n / pareto / score / rows / 详情 / 跨点视图 / export / subset /
+        slice_grid` 全部照常可用。报错都是 `ValueError`（没有任何轴条件 `slice_grid 至少需要一个轴条件`、条件不是映射
+        `切片条件必须是 轴名 → 取值 映射`、轴名无法解析 / 轴不属于本网格 `未知轴 ...`、标量 / 多取值越界
+        `轴 ... 的取值 ... 不在本网格里（可选: [...]）`、空集合 `轴 ... 的多取值切片不能为空`、`range` / `AxisWindow` 无匹配
+        `轴 ... 的 range|区间切片 ... 没有匹配任何取值（可选: [...]）`、不支持的切片条件 `切片条件 ... 不支持`、过滤后为空
+        `按条件 {...} 过滤后没有任何点`）。实现委托模块级 `slice_points`（见 `memcg_global_slice.py` 与 knowledge/04 4.22）。
+        """
+        merged: Dict[str, Any] = {}
+        if criteria is not None:
+            if not isinstance(criteria, Mapping):
+                raise ValueError("切片条件必须是 轴名 → 取值 映射")
+            merged.update(criteria)
+        merged.update(kwargs)
+        kept, narrowed = slice_points(
+            self.points,
+            self.axis_names,
+            self.axis_values,
+            merged,
+            canonicalize=canonical_global_axis_name,
+        )
+        return MemcgGlobalWhatIfResult(
+            axis_names=self.axis_names, axis_values=narrowed, points=kept
+        )
 
 
 def run_memcg_global_grid(

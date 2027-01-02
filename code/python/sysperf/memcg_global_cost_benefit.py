@@ -104,6 +104,21 @@
   空明细只剩归属尾键）。实现委托 `memcg_global_export.export_result_view`（纯标准库、只读、不写文件），与
   `grid.export(...)` 只在参数键集合上不同（行参数快照 vs 点参数）；`_row_summary` / `PARETO_METRICS` / `OPTIONAL_AXES` /
   `detail_rows()` 与 7.29 ~ 7.35 的既有口径全部不变。
+- 7.37 跨点网格的区间 / 多取值切片（闭合 7.36 遗留「`subset` 只支持等值切片」）——报告新增
+  `slice_grid(criteria=None, **kwargs)`：`criteria`（`行字段 → 切片条件` 映射）与关键字参数都可用（同名以其一
+  后出现的为准），条件写法同 `memcg_global_whatif.MemcgGlobalWhatIfResult.slice_grid`——标量等值、多取值
+  `list / tuple / set / frozenset`、`range`、`AxisWindow`（区间对象在 `memcg_global_slice` 模块）；11 个行字段
+  `REPORT_SLICE_FIELDS`（`low_kb / protect_low / compress_ms_per_mb / swap_cost_some_per_mb / zram_compress_ms_per_mb /
+  zram_compress_incompressible_ms_per_mb / zram_compress_some_per_compress_ms / group_compressibility / lmkd_min_adj /
+  lmkd_kill_timeout_ms / lmkd_kill_heaviest`）经 `REPORT_FIELD_AXES`（`group_compressibility` 另按
+  `compressibility_group` 拼 `group.<组名>.compressibility`）映射成网格轴名 → 委托 `self.grid.slice_grid(grid_criteria)`
+  → 返回**新的** `MemcgGlobalCostBenefitReport`（`rows` 用 `memcg_global_slice.spec_matches` 只留满足 `wanted` 的行、
+  原行对象不可变直接复用；`grid` = 子网格；各轴元组属性收窄为子网格里出现过的取值；`compressibility_group` 不变；
+  原报告不被修改）。报错都是 `ValueError`：没有任何条件（`slice_grid 至少需要一个轴条件`）、条件不是映射
+  （`切片条件必须是 行字段 → 取值 映射`）、未知行字段（`未知的行字段 '...'（可用: ...）`）、`group_compressibility` 切片
+  但本次扫描没指定 `compressibility_group`（`group_compressibility 切片需要本次扫描指定了 compressibility_group`）、
+  切片轴本次没扫（`本次扫描没有扫轴 '...'（已扫轴: ...）`），以及 `grid.slice_grid` 的取值 / 区间 / 无匹配 / 过滤为空文案
+  （见 knowledge/04 4.22）；`subset()` 等既有口径全部不变。
 
 注意 `PARETO_METRICS` 默认是 `under_min_peak_kb / compress_ms / swap_cost_some / zram_peak_kb / zram_compress_ms /
 zram_compress_cost_some`（全部越小越好；7.27 把非线性两本账补进默认前沿——未配置 `link.zram_compress` 时它们恒 0.0、
@@ -129,6 +144,7 @@ from .memcg_global_whatif import (
     kill_record_dict,
     run_memcg_global_grid,
 )
+from .memcg_global_slice import spec_matches
 from .whatif_query import (
     pareto as pareto_query,
     score as score_query,
@@ -196,6 +212,22 @@ REPORT_FIELD_AXES: Dict[str, str] = {
     "lmkd_kill_timeout_ms": LMKD_KILL_TIMEOUT_AXIS,
     "lmkd_kill_heaviest": LMKD_KILL_HEAVIEST_AXIS,
 }
+
+# 7.37：`MemcgGlobalCostBenefitReport.slice_grid()` 可用的 11 个行字段（顺序 = `_row_view(row).params` 键序；
+# `group_compressibility` 不在 REPORT_FIELD_AXES 里：按 `compressibility_group` 拼 `group.<组名>.compressibility`）
+REPORT_SLICE_FIELDS: Tuple[str, ...] = (
+    "low_kb",
+    "protect_low",
+    "compress_ms_per_mb",
+    "swap_cost_some_per_mb",
+    "zram_compress_ms_per_mb",
+    "zram_compress_incompressible_ms_per_mb",
+    "zram_compress_some_per_compress_ms",
+    "group_compressibility",
+    "lmkd_min_adj",
+    "lmkd_kill_timeout_ms",
+    "lmkd_kill_heaviest",
+)
 
 
 @dataclass(frozen=True)
@@ -604,6 +636,77 @@ class MemcgGlobalCostBenefitReport:
         实现委托模块级 `export_result_view`（见 `memcg_global_export.py` 与 knowledge/04 4.21）。
         """
         return export_result_view(self, kind, fmt=fmt, indent=indent)
+
+    # ---------- 7.37：跨点网格的区间 / 多取值切片（subset 的推广） ----------
+    def slice_grid(
+        self,
+        criteria: Optional[Mapping[str, Any]] = None,
+        **kwargs: Any,
+    ) -> "MemcgGlobalCostBenefitReport":
+        """按「行字段 → 切片条件」切出子报告（7.37，闭合 7.36 遗留「subset 只支持等值切片」）。
+
+        - `criteria`（`行字段 → 条件` 映射）与关键字参数都可用（如 `slice_grid(lmkd_kill_timeout_ms=[0, 2000])`）；
+        - 行字段 ∈ `REPORT_SLICE_FIELDS` 11 个（`low_kb / protect_low / compress_ms_per_mb / swap_cost_some_per_mb /
+          zram_compress_ms_per_mb / zram_compress_incompressible_ms_per_mb / zram_compress_some_per_compress_ms /
+          group_compressibility / lmkd_min_adj / lmkd_kill_timeout_ms / lmkd_kill_heaviest`），经 `REPORT_FIELD_AXES`
+          （`group_compressibility` 另按 `compressibility_group` 拼 `group.<组名>.compressibility`）映射成底层网格轴名；
+        - 条件写法同 `MemcgGlobalWhatIfResult.slice_grid`：标量等值、多取值 `list / tuple / set / frozenset`、`range`、
+          `AxisWindow`（`memcg_global_slice.AxisWindow`，区间只匹配非 bool 数值）；多字段之间 AND；
+        - 返回**新的** `MemcgGlobalCostBenefitReport`：`rows` 用 `spec_matches` 只留满足条件的行（复用原行对象）、
+          `grid` = 子网格、各轴元组属性收窄为子网格里实际出现过的取值（未扫轴仍是空元组）、`compressibility_group`
+          不变；原报告不被修改；子报告上 `find / pareto / score / detail_rows / 跨点视图 / export / subset / slice_grid`
+          照常可用；
+        - 报错都是 `ValueError`：没有任何条件（`slice_grid 至少需要一个轴条件`）、条件不是映射（`切片条件必须是
+          行字段 → 取值 映射`）、未知行字段（`未知的行字段 ...（可用: ...）`）、`group_compressibility` 切片但没指定
+          `compressibility_group`（`group_compressibility 切片需要本次扫描指定了 compressibility_group`）、切片轴本次没扫
+          （`本次扫描没有扫轴 '...'（已扫轴: ...）`），其余（取值越界 / 空集合 / range·区间无匹配 / 过滤后为空）委托
+          `grid.slice_grid`（文案见 `memcg_global_slice` 与 knowledge/04 4.22）。
+        """
+        wanted: Dict[str, Any] = {}
+        if criteria is not None:
+            if not isinstance(criteria, Mapping):
+                raise ValueError("切片条件必须是 行字段 → 取值 映射")
+            wanted.update(criteria)
+        wanted.update(kwargs)
+        if not wanted:
+            raise ValueError("slice_grid 至少需要一个轴条件")
+        grid_criteria: Dict[str, Any] = {}
+        for field_name, spec in wanted.items():
+            if field_name == "group_compressibility":
+                if self.compressibility_group is None:
+                    raise ValueError(
+                        "group_compressibility 切片需要本次扫描指定了 compressibility_group"
+                    )
+                axis = group_compressibility_axis(self.compressibility_group)
+            elif field_name in REPORT_FIELD_AXES:
+                axis = REPORT_FIELD_AXES[field_name]
+            else:
+                raise ValueError(
+                    f"未知的行字段 {field_name!r}（可用: {', '.join(REPORT_SLICE_FIELDS)}）"
+                )
+            if axis not in self.grid.axis_names:
+                raise ValueError(
+                    f"本次扫描没有扫轴 {axis!r}（已扫轴: {', '.join(self.grid.axis_names)}）"
+                )
+            grid_criteria[axis] = spec
+        grid_sub = self.grid.slice_grid(grid_criteria)
+        rows_sub = tuple(
+            row
+            for row in self.rows
+            if all(
+                spec_matches(spec, _row_view(row).params.get(name))
+                for name, spec in wanted.items()
+            )
+        )
+        updates: Dict[str, Any] = {}
+        for field_name, axis in REPORT_FIELD_AXES.items():
+            if axis in grid_sub.axis_values:
+                updates[field_name] = grid_sub.axis_values[axis]
+        if self.compressibility_group is not None:
+            group_axis = group_compressibility_axis(self.compressibility_group)
+            if group_axis in grid_sub.axis_values:
+                updates["group_compressibility"] = grid_sub.axis_values[group_axis]
+        return replace(self, grid=grid_sub, rows=rows_sub, **updates)
 
 
 def _row_from_point(
