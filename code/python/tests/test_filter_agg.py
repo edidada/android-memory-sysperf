@@ -59,11 +59,11 @@
   `first_under_min_step [None, 1, 1, 1]`——`lmkd_kills > avg` → (800, 0) / (800, 1 000)、`<= avg` → (850, 0) / (850, 1 000)、
   `blocked > avg` → (850, 0) / (850, 1 000)、`blocked >= avg` → (800, 1 000) / (850, 0) / (850, 1 000)、
   `kills >= max` → (800, 0) / (800, 1 000)、`all + not` 组合、`first_under_min_step` 聚合跳过 None（`count == 3` /
-  `avg == 1` → 全留）但比较 None 点报错、`criteria={TIMEOUT: 1000}` 上聚合基准是收窄后的 2 点子集
-  （`blocked > avg` → (800, 1 000) 无 criteria 时 3 点；`>= avg` → (850, 1 000) 1 点）与 `criteria={TIMEOUT: 0}` 子集 →
-  (850, 0)、空结果（4 点 / 2 点子集）、未知指标、直接当条件被拒、只给轴条件、原网格不变）与代价-收益报告 DI 3 行
+  `avg == 1` → 全留）但比较 None 点报错、`criteria={TIMEOUT: 1000}` 上聚合基准是收窄后的 2 点子集（blocked 2 / 3，
+  avg 2.5：`>= avg` 与 `> avg` 都只剩 (850, 1 000)，无 criteria 时 `>= avg` 是 3 点）与 `criteria={TIMEOUT: 0}` 子集
+  （blocked 0 / 3，avg 1.5 → `>= avg` 只剩 (850, 0)）、空结果（4 点 / 2 点子集）、未知指标、直接当条件被拒、只给轴条件、原网格不变）与代价-收益报告 DI 3 行
   （`lmkd_kills [2, 2, 1]`、`lmkd_blocked_steps [0, 2, 3]`、`lmkd_blocked_kill_timeout [0, 2, 3]`——`lmkd_kills > avg` →
-  R0 / R1、`blocked > avg` → R2、`blocked >= avg` → R1 / R2、`kill_timeout >= max` → R2、
+  R0 / R1、`blocked > avg` → R1 / R2、`blocked >= avg` → R1 / R2、`kill_timeout >= max` → R2、
   `all(kills >= avg(kills), blocked <= avg(blocked))` → R0、`count(blocked) == 3` → 全留、空结果、子报告聚合重算：
   行 1 / 行 2 子报告上 `blocked >= avg(blocked)` → 行 2；单行子报告上 `blocked > avg(blocked)` → 空结果；
   未知指标、直接当条件被拒、原报告不变）。
@@ -718,7 +718,7 @@ def test_agg_filter_pure_layer():
     for name in ("min", "max", "sum", "avg"):
         assert (
             _val_err(lambda n=name: agg_value(MetricAggregate(n, "nil")))
-            == f"聚合函数 {n!r} 的指标 'nil' 在候选点集里没有任何数值（共 3 个点）"
+            == f"聚合函数 {name!r} 的指标 'nil' 在候选点集里没有任何数值（共 3 个点）"
         )
     assert agg_value(MetricAggregate("count", "nil")) == 0.0
     for name in ("min", "max", "sum", "avg"):
@@ -1132,7 +1132,7 @@ def test_agg_filter_on_walkthrough_o_and_p_memcg():
         MetricCompare("group.bg.swapped_kb", "<", MetricAggregate("avg", "group.bg.swapped_kb"))
     )
     assert _ids(swapped_low.points) == (id(o0), id(o1), id(o2), id(o4))
-    assert swapped_low.axis_values == {BG_HIGH: (0, 1_000, 1_600), ZRAM: (0,)}
+    assert swapped_low.axis_values == {BG_HIGH: (0, 1_000, 1_600), ZRAM: (0, 1_000)}
     assert swapped_low.values("group.bg.swapped_kb") == [0, 0, 0, 0]
 
     # 5) free_kb [2700, 2700, 2900, 3350, 2900, 3200]：sum 17750 / avg 2958.333…；> avg → O3 / O5；<= avg → O0 / O1 / O2 / O4
@@ -1745,16 +1745,16 @@ def test_agg_filter_on_global_whatif_and_report():
     assert [r.lmkd_kills for r in rk_high.rows] == [2, 2]
     assert rk_high.grid.axis_values == {LOW: (500,), PROTECT: (True,), TIMEOUT: (0, 1_000)}
 
-    # 12) lmkd_blocked_steps [0, 2, 3]：sum 5 / avg 5/3；> avg → 行 2；>= avg → 行 1 / 行 2
+    # 12) lmkd_blocked_steps [0, 2, 3]：sum 5 / avg 5/3 ≈ 1.6667；> avg → 行 1 / 行 2（2 与 3 都 > 5/3）；>= avg → 行 1 / 行 2
     blk_high = rep.filter_grid(
         MetricCompare("lmkd_blocked_steps", ">", MetricAggregate("avg", "lmkd_blocked_steps"))
     )
-    assert len(blk_high) == 1
-    assert _ids(blk_high.rows) == (id(R[2]),)
-    assert _ids(blk_high.grid.points) == (id(GP[2]),)
-    assert blk_high.lmkd_kill_timeout_ms == (2_000,)
-    assert blk_high.grid.axis_values == {LOW: (500,), PROTECT: (True,), TIMEOUT: (2_000,)}
-    assert [r.lmkd_blocked_steps for r in blk_high.rows] == [3]
+    assert len(blk_high) == 2
+    assert _ids(blk_high.rows) == (id(R[1]), id(R[2]))
+    assert _ids(blk_high.grid.points) == (id(GP[1]), id(GP[2]))
+    assert blk_high.lmkd_kill_timeout_ms == (1_000, 2_000)
+    assert blk_high.grid.axis_values == {LOW: (500,), PROTECT: (True,), TIMEOUT: (1_000, 2_000)}
+    assert [r.lmkd_blocked_steps for r in blk_high.rows] == [2, 3]
     blk_ge = rep.filter_grid(
         MetricCompare("lmkd_blocked_steps", ">=", MetricAggregate("avg", "lmkd_blocked_steps"))
     )
