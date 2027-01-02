@@ -666,11 +666,11 @@ def test_modpow_pure_layer():
     ) == "kills >= (-min(free) * 2)"
     assert describe_filter(
         MetricCompare(
-            MetricBinary("-", MetricNeg(MetricAggregate("avg", "kills")), MetricAggregate("avg", "kills")),
+            MetricBinary("+", MetricNeg(MetricAggregate("avg", "kills")), MetricAggregate("avg", "kills")),
             "==",
             0,
         )
-    ) == "(-avg(kills) - avg(kills)) == 0"
+    ) == "(-avg(kills) + avg(kills)) == 0"
     assert describe_filter([cmp_mod, cmp_neg]) == "(kills % 2) == 0 且 -kills <= -2"
     assert describe_filter({"not": cmp_neg}) == "非(-kills <= -2)"
     assert (
@@ -756,7 +756,7 @@ def test_modpow_pure_layer():
     assert aggs[MetricAggregate("max", "kills")] == 4.0
     assert aggs[MetricAggregate("avg", "kills")] == 6.5 / 3
     dedup = MetricCompare(
-        MetricBinary("-", MetricNeg(MetricAggregate("avg", "kills")), MetricAggregate("avg", "kills")),
+        MetricBinary("+", MetricNeg(MetricAggregate("avg", "kills")), MetricAggregate("avg", "kills")),
         "==",
         0,
     )
