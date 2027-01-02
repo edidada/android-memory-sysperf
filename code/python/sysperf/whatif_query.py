@@ -62,6 +62,15 @@ pareto / score / rows`。本模块把这些查询抽成不依赖具体 Point 类
   `maximize 含有不在 metrics 中的指标: ...` / `... weights ...` 用 `describe_sort_key` 文本（`_maximize_extra_error`）；`score` 的
   `weights` 键可为 frozen 节点，归一后重复报 `weights 含有重复指标 ...`；`metrics` / `weights` 全是指标名（含折叠成指标名的节点）时走
   旧路径，旧文案逐字不变。
+
+查询展示侧六入口（7.67，闭合 7.66 报告 §6 遗留第 1 条前半的展示侧与第 3 条）：`values` 的 `metric`、`marginal` / `pivot` / `pivot3` /
+`pivot_n` 的 `metric`、`rows` 的 `metrics` 每项除指标名字符串外还接受 7.65 的十类排序键表达式节点（六个函数各新增末尾可选参数
+`axis_getter`，默认 `point_axis`）；节点先经 `_normalize_rank_key` 归一 —— 折成指标名 → 指标名口径（`values` / `rows` 取
+`metric_value` 原始值；`marginal` / `pivot*` 逐点 `numeric_metric`），折成数值常量 → 逐点同值列，其余折叠后节点经 `sort_key_values`
+在整个 `points` 上求一条 `float` 列（见 `_metric_column`）；`rows` 里节点列的名字是指标名（折成指标名时，与指标名列同键同值）或
+`describe_sort_key` 文本（`avg_by(g, kills)`、`(kills - avg_by(g, kills))`、`0.0`）；`rows` 的 `metrics` 全为非节点（指标名 / 非法值）
+时走旧行循环、文案逐字不变，含节点时逐列先取整列再拼行；指标名字符串与非节点的非法值逐字沿用旧口径（`未知指标 ...`、
+`指标 '...' 不是数值: ...`、轴校验顺序不变）。
 """
 from __future__ import annotations
 
@@ -137,10 +146,30 @@ def find_point(
 
 
 def values(
-    points: Sequence[Any], metric: str, *, metric_value: MetricGetter
+    points: Sequence[Any],
+    metric: Any,
+    *,
+    metric_value: MetricGetter,
+    axis_getter: Optional[Callable[[Any, str], Any]] = None,
 ) -> List[Any]:
-    """按 `points` 顺序列出各点的指标值（见调用方的 `metric_value`）。"""
-    return [metric_value(p, metric) for p in points]
+    """按 `points` 顺序列出各点的指标值（见调用方的 `metric_value`）。
+
+    7.67：`metric` 还可传排序键表达式节点（十类，可任意嵌套，如 `avg_by(g, kills)`、`kills - avg_by(g, kills)`、`kills * 0`）：
+    节点先经 `_normalize_rank_key` 归一后由 `_metric_column` 取整列 —— 折成指标名（`kills + 0` → `"kills"`）走指标名口径逐点
+    `metric_value` 返回**原始值**（与 `values("kills")` 逐元素相同）、折成数值常量（`kills - kills` → `0.0`）每点同值，其余节点经
+    `sort_key_values` 在**整个 `points`** 上求一条 `float` 列（`axis_getter` 透传，默认 `point_axis`；逐点 `None` 按算术表达式文案
+    报 `指标 'kills' 在该点为 None，不能用于算术表达式`，裸聚合空点集按 `sort_key_values` 文案报「没有任何数值」）。指标名字符串与
+    任何非节点的非法值（如 `123`、`None`、过滤器节点）逐字沿用旧口径：直接 `metric_value(p, metric)`（`未知指标 ...`）；`points`
+    为空时节点路径按 `sort_key_values` 边界返回 `[]`（裸聚合 `avg(kills)` 除外）。
+    """
+    if isinstance(metric, str) or not is_sort_key_node(metric):
+        return [metric_value(p, metric) for p in points]
+    return _metric_column(
+        list(points),
+        _normalize_rank_key(metric),
+        metric_getter=metric_value,
+        axis_getter=axis_getter,
+    )
 
 
 def best_point(
@@ -635,16 +664,34 @@ def marginal(
     axis_values: Mapping[str, Tuple[Any, ...]],
     points: Sequence[Any],
     axis: str,
-    metric: str,
+    metric: Any,
     *,
     canonicalize: Canonicalizer,
     metric_value: MetricGetter,
+    axis_getter: Optional[Callable[[Any, str], Any]] = None,
 ) -> Dict[Any, float]:
-    """单轴主效应：该轴每个取值下指标的算术均值（在其余所有轴的取值上平均）。"""
+    """单轴主效应：该轴每个取值下指标的算术均值（在其余所有轴的取值上平均）。
+
+    7.67：`metric` 还可传排序键表达式节点（十类，可任意嵌套）：先 `require_axis` 校验轴，再经 `_normalize_rank_key` +
+    `_metric_column` 在**整张 `points`** 上取整列（聚合 / 分组节点基准是整个候选点集，不是单个分组），逐点 `numeric_metric(raw,
+    label)`（`None` / 非数值 / bool 报 `指标 ... 不是数值: ...`，主语是归一后指标名或 `describe_sort_key` 文本）后按
+    `p.params[canon]` 分桶求算术均值（空桶 0.0）；折成指标名的节点（`kills + 0`）与指标名同列同值，折成常量（`kills - kills`）
+    每点同值。指标名字符串与非节点非法值逐字沿用旧口径（循环内 `metric_value` → `未知指标 ...` / 非数值文案）。
+    """
     canon = require_axis(axis_names, axis, canonicalize=canonicalize)
     buckets: Dict[Any, List[float]] = {v: [] for v in axis_values[canon]}
-    for p in points:
-        buckets[p.params[canon]].append(numeric_metric(metric_value(p, metric), metric))
+    if isinstance(metric, str) or not is_sort_key_node(metric):
+        for p in points:
+            buckets[p.params[canon]].append(numeric_metric(metric_value(p, metric), metric))
+    else:
+        key = _normalize_rank_key(metric)
+        label = _key_label(key)
+        items = list(points)
+        column = _metric_column(
+            items, key, metric_getter=metric_value, axis_getter=axis_getter
+        )
+        for p, raw in zip(items, column):
+            buckets[p.params[canon]].append(numeric_metric(raw, label))
     return {v: (sum(vals) / len(vals) if vals else 0.0) for v, vals in buckets.items()}
 
 
@@ -652,14 +699,32 @@ def _pivot_cells(
     axis_values: Mapping[str, Tuple[Any, ...]],
     points: Sequence[Any],
     canon_axes: Tuple[str, ...],
-    metric: str,
+    metric: Any,
     metric_value: MetricGetter,
+    *,
+    axis_getter: Optional[Callable[[Any, str], Any]] = None,
 ) -> Dict[Tuple[Any, ...], float]:
-    """通用交叉表内核：按 `canon_axes` 分组求指标均值，键按 `axis_values` 顺序做 product 展开。"""
+    """通用交叉表内核：按 `canon_axes` 分组求指标均值，键按 `axis_values` 顺序做 product 展开。
+
+    7.67：`metric` 还可传排序键表达式节点 —— 节点先经 `_normalize_rank_key` + `_metric_column` 在**整张 `points`** 上取整列
+    （聚合 / 分组节点基准是整个候选点集），再逐点 `numeric_metric(raw, label)` 落进对应 (轴取值) 格（空桶 0.0）；指标名与
+    非节点非法值逐字沿用旧循环（循环内 `metric_value` → 旧文案）。
+    """
     cells: Dict[Tuple[Any, ...], List[float]] = {}
-    for p in points:
-        key = tuple(p.params[c] for c in canon_axes)
-        cells.setdefault(key, []).append(numeric_metric(metric_value(p, metric), metric))
+    if isinstance(metric, str) or not is_sort_key_node(metric):
+        for p in points:
+            key = tuple(p.params[c] for c in canon_axes)
+            cells.setdefault(key, []).append(numeric_metric(metric_value(p, metric), metric))
+    else:
+        rank_key = _normalize_rank_key(metric)
+        label = _key_label(rank_key)
+        items = list(points)
+        column = _metric_column(
+            items, rank_key, metric_getter=metric_value, axis_getter=axis_getter
+        )
+        for p, raw in zip(items, column):
+            cell = tuple(p.params[c] for c in canon_axes)
+            cells.setdefault(cell, []).append(numeric_metric(raw, label))
     out: Dict[Tuple[Any, ...], float] = {}
     for combo in itertools.product(*(axis_values[c] for c in canon_axes)):
         vals = cells.get(combo, [])
@@ -673,17 +738,24 @@ def pivot(
     points: Sequence[Any],
     axis_a: str,
     axis_b: str,
-    metric: str,
+    metric: Any,
     *,
     canonicalize: Canonicalizer,
     metric_value: MetricGetter,
+    axis_getter: Optional[Callable[[Any, str], Any]] = None,
 ) -> Dict[Tuple[Any, Any], float]:
-    """两轴交互表：`(axis_a 取值, axis_b 取值) → 指标均值`（按 `axis_values` 的顺序展开）。"""
+    """两轴交互表：`(axis_a 取值, axis_b 取值) → 指标均值`（按 `axis_values` 的顺序展开）。
+
+    7.67：`metric` 还可传排序键表达式节点（委托 `_pivot_cells`：先校验两轴不同，再在整张 `points` 上取节点列后逐格求均值；
+    `axis_getter` 透传，默认 `point_axis`）；指标名字符串走旧口径，报错文案逐字不变。
+    """
     ca = require_axis(axis_names, axis_a, canonicalize=canonicalize)
     cb = require_axis(axis_names, axis_b, canonicalize=canonicalize)
     if ca == cb:
         raise ValueError("pivot 需要两个不同的轴")
-    return _pivot_cells(axis_values, points, (ca, cb), metric, metric_value)
+    return _pivot_cells(
+        axis_values, points, (ca, cb), metric, metric_value, axis_getter=axis_getter
+    )
 
 
 def pivot3(
@@ -693,18 +765,25 @@ def pivot3(
     axis_a: str,
     axis_b: str,
     axis_c: str,
-    metric: str,
+    metric: Any,
     *,
     canonicalize: Canonicalizer,
     metric_value: MetricGetter,
+    axis_getter: Optional[Callable[[Any, str], Any]] = None,
 ) -> Dict[Tuple[Any, Any, Any], float]:
-    """三轴交叉表：`(a 取值, b 取值, c 取值) → 指标均值`（其余轴取均值；键按 `axis_values` 顺序展开）。"""
+    """三轴交叉表：`(a 取值, b 取值, c 取值) → 指标均值`（其余轴取均值；键按 `axis_values` 顺序展开）。
+
+    7.67：`metric` 还可传排序键表达式节点（委托 `_pivot_cells`：先校验三轴互不相同，再在整张 `points` 上取节点列后逐格
+    求均值；`axis_getter` 透传，默认 `point_axis`）；指标名字符串走旧口径，报错文案逐字不变。
+    """
     ca = require_axis(axis_names, axis_a, canonicalize=canonicalize)
     cb = require_axis(axis_names, axis_b, canonicalize=canonicalize)
     cc = require_axis(axis_names, axis_c, canonicalize=canonicalize)
     if len({ca, cb, cc}) != 3:
         raise ValueError("pivot3 需要三个不同的轴")
-    return _pivot_cells(axis_values, points, (ca, cb, cc), metric, metric_value)
+    return _pivot_cells(
+        axis_values, points, (ca, cb, cc), metric, metric_value, axis_getter=axis_getter
+    )
 
 
 def pivot_n(
@@ -712,17 +791,20 @@ def pivot_n(
     axis_values: Mapping[str, Tuple[Any, ...]],
     points: Sequence[Any],
     axes: Sequence[str],
-    metric: str,
+    metric: Any,
     *,
     canonicalize: Canonicalizer,
     metric_value: MetricGetter,
+    axis_getter: Optional[Callable[[Any, str], Any]] = None,
 ) -> Dict[Tuple[Any, ...], float]:
     """通用 N 轴交叉表：`(a 取值, …, n 取值) → 指标均值`（未选中的轴取均值；键按 `axis_values` 顺序展开）。
 
     - `axes` 必须是非空轴名序列（传单个字符串如 `"sim.compress_ratio"` 会 `ValueError`，须写成 `["sim.compress_ratio"]`）；
     - 每个轴必须属于本网格，且归一后不能重复（`pivot_n 需要 N 个不同的轴`）；
     - 1 个轴与 `marginal` 等价；2 个轴与 `pivot` 等价；3 个轴与 `pivot3` 等价；
-    - 键列顺序按 `axes` 给定顺序（第 1 个轴最外层），每个轴按 `axis_values` 顺序展开。
+    - 键列顺序按 `axes` 给定顺序（第 1 个轴最外层），每个轴按 `axis_values` 顺序展开；
+    - 7.67：`metric` 还可传排序键表达式节点（`axes` 校验之后委托 `_pivot_cells`：在整张 `points` 上取节点列后逐格求均值；
+      `axis_getter` 透传，默认 `point_axis`）；指标名字符串与非节点非法值走旧口径，报错文案逐字不变。
     """
     if isinstance(axes, str):
         raise ValueError(
@@ -739,7 +821,9 @@ def pivot_n(
                 f"pivot_n 需要 {len(axis_list)} 个不同的轴（{a!r} 重复）"
             )
         canon_axes.append(ca)
-    return _pivot_cells(axis_values, points, tuple(canon_axes), metric, metric_value)
+    return _pivot_cells(
+        axis_values, points, tuple(canon_axes), metric, metric_value, axis_getter=axis_getter
+    )
 
 
 def pareto(
@@ -906,13 +990,54 @@ def score(
 
 
 def rows(
-    points: Sequence[Any], metrics: Sequence[str], *, metric_value: MetricGetter
+    points: Sequence[Any],
+    metrics: Sequence[Any],
+    *,
+    metric_value: MetricGetter,
+    axis_getter: Optional[Callable[[Any, str], Any]] = None,
 ) -> List[Dict[str, Any]]:
-    """展开成表格行：每行 = 各轴取值 + 指定指标（按 `points` 顺序）。"""
+    """展开成表格行：每行 = 各轴取值 + 指定指标（按 `points` 顺序）。
+
+    7.67：`metrics` 每项还可为排序键表达式节点（十类，可任意嵌套）：
+
+    - `metrics` 全是指标名字符串 / 非节点值时走旧行循环（逐点逐项 `metric_value(p, m)`，报错时机与文案逐字不变；空点集
+      返回 `[]` 且不求值）；
+    - 含至少一个排序键节点时走列路径：每个节点先经 `_normalize_rank_key` + `_metric_column` 在**整张 `points`** 上取整列
+      （聚合 / 分组节点基准是整个候选点集；`axis_getter` 透传，默认 `point_axis`），列名（字典键）是归一后的指标名
+      （`kills + 0` → `"kills"`，与指标名列同键同值）或 `describe_sort_key` 文本（`avg_by(g, kills)`、
+      `(kills - avg_by(g, kills))`、`0.0`）；指标名列与非法非节点列仍逐点 `metric_value(p, m)`（原样作键）；同名后写的列
+      覆盖先写的（与旧 `rows(["kills", "kills"])` 行为一致）；列按 `metrics` 给定顺序逐列求值，列间不做公共子表达式复用；
+    - 空点集上节点列按 `sort_key_values` 边界（逐点表达式得 `[]`、裸聚合如 `avg(kills)` 报「没有任何数值」）。
+    """
+    metrics_list = list(metrics)
+    if all(isinstance(m, str) or not is_sort_key_node(m) for m in metrics_list):
+        out: List[Dict[str, Any]] = []
+        for p in points:
+            row: Dict[str, Any] = dict(p.params)
+            for m in metrics_list:
+                row[m] = metric_value(p, m)
+            out.append(row)
+        return out
+    items = list(points)
+    columns: List[Tuple[Any, List[Any]]] = []
+    for m in metrics_list:
+        if isinstance(m, str) or not is_sort_key_node(m):
+            columns.append((m, [metric_value(p, m) for p in items]))
+            continue
+        key = _normalize_rank_key(m)
+        name = key if isinstance(key, str) else _key_label(key)
+        columns.append(
+            (
+                name,
+                _metric_column(
+                    items, key, metric_getter=metric_value, axis_getter=axis_getter
+                ),
+            )
+        )
     out: List[Dict[str, Any]] = []
-    for p in points:
+    for index, p in enumerate(items):
         row: Dict[str, Any] = dict(p.params)
-        for m in metrics:
-            row[m] = metric_value(p, m)
+        for name, column in columns:
+            row[name] = column[index]
         out.append(row)
     return out

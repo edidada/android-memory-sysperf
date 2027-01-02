@@ -316,8 +316,14 @@ class WhatIfResult:
             self.points, self.axis_names, params, canonicalize=canonical_axis_name
         )
 
-    def values(self, metric: str) -> List[Any]:
-        """按 `points` 顺序列出各点的指标值（见 `metric_value`）。"""
+    def values(self, metric: Any) -> List[Any]:
+        """按 `points` 顺序列出各点的指标值（见 `metric_value`）。
+
+        7.67：`metric` 还可传排序键表达式节点（十类，可任意嵌套，如 `avg_by(组轴, 指标)`、`kills - avg_by(组轴, 指标)`），
+        委托 `whatif_query.values`：节点经 `_normalize_rank_key` + `_metric_column` 在整个 `points` 上取整列（折成指标名 →
+        原始值、折成数值常量 → 每点同值、其余经 `sort_key_values` 得 `float` 列，`axis_getter` 用默认 `point_axis`）；
+        指标名字符串走旧口径，报错文案逐字不变。
+        """
         return values_query(self.points, metric, metric_value=metric_value)
 
     def best(self, metric: Any, *, minimize: bool = True) -> WhatIfPoint:
@@ -331,8 +337,13 @@ class WhatIfResult:
             self.points, metric, minimize=minimize, metric_value=metric_value
         )
 
-    def marginal(self, axis: str, metric: str) -> Dict[Any, float]:
-        """单轴主效应：该轴每个取值下指标的算术均值（在其余所有轴的取值上平均）。"""
+    def marginal(self, axis: str, metric: Any) -> Dict[Any, float]:
+        """单轴主效应：该轴每个取值下指标的算术均值（在其余所有轴的取值上平均）。
+
+        7.67：`metric` 还可传排序键表达式节点（十类，可任意嵌套）：委托 `whatif_query.marginal`，先校验轴，再在整张
+        `points` 上取节点列后逐点 `numeric_metric` 分桶求均值（`axis_getter` 用默认 `point_axis`）；指标名字符串走旧口径，
+        报错文案逐字不变。
+        """
         return marginal_query(
             self.axis_names,
             self.axis_values,
@@ -343,8 +354,12 @@ class WhatIfResult:
             metric_value=metric_value,
         )
 
-    def pivot(self, axis_a: str, axis_b: str, metric: str) -> Dict[Tuple[Any, Any], float]:
-        """两轴交互表：`(axis_a 取值, axis_b 取值) → 指标均值`（按 `axis_values` 的顺序展开）。"""
+    def pivot(self, axis_a: str, axis_b: str, metric: Any) -> Dict[Tuple[Any, Any], float]:
+        """两轴交互表：`(axis_a 取值, axis_b 取值) → 指标均值`（按 `axis_values` 的顺序展开）。
+
+        7.67：`metric` 还可传排序键表达式节点（委托 `whatif_query.pivot`：先校验两轴不同，再在整张 `points` 上取节点列后
+        逐格求均值；`axis_getter` 用默认 `point_axis`）；指标名字符串走旧口径，报错文案逐字不变。
+        """
         return pivot_query(
             self.axis_names,
             self.axis_values,
@@ -357,9 +372,13 @@ class WhatIfResult:
         )
 
     def pivot3(
-        self, axis_a: str, axis_b: str, axis_c: str, metric: str
+        self, axis_a: str, axis_b: str, axis_c: str, metric: Any
     ) -> Dict[Tuple[Any, Any, Any], float]:
-        """三轴交叉表：`(a 取值, b 取值, c 取值) → 指标均值`（其余轴取均值；键按 `axis_values` 顺序展开）。"""
+        """三轴交叉表：`(a 取值, b 取值, c 取值) → 指标均值`（其余轴取均值；键按 `axis_values` 顺序展开）。
+
+        7.67：`metric` 还可传排序键表达式节点（委托 `whatif_query.pivot3`：先校验三轴互不相同，再在整张 `points` 上取
+        节点列后逐格求均值；`axis_getter` 用默认 `point_axis`）；指标名字符串走旧口径，报错文案逐字不变。
+        """
         return pivot3_query(
             self.axis_names,
             self.axis_values,
@@ -373,12 +392,15 @@ class WhatIfResult:
         )
 
     def pivot_n(
-        self, axes: Sequence[str], metric: str
+        self, axes: Sequence[str], metric: Any
     ) -> Dict[Tuple[Any, ...], float]:
         """通用 N 轴交叉表：`(a 取值, …, n 取值) → 指标均值`（未选中的轴取均值；键按 `axis_values` 顺序展开）。
 
         `axes` 为非空轴名序列（1 个轴等价 `marginal`、2 个等价 `pivot`、3 个等价 `pivot3`）；轴须属于本网格且
         归一后不重复，否则 `ValueError`；未知指标 / 非数值指标同样 `ValueError`。
+
+        7.67：`metric` 还可传排序键表达式节点（`axes` 校验之后委托 `whatif_query.pivot_n` 的 `_pivot_cells`：在整张
+        `points` 上取节点列后逐格求均值；`axis_getter` 用默认 `point_axis`）；指标名字符串走旧口径，报错文案逐字不变。
         """
         return pivot_n_query(
             self.axis_names,
@@ -431,8 +453,13 @@ class WhatIfResult:
             self.points, weights, maximize=maximize, metric_value=metric_value
         )
 
-    def rows(self, metrics: Sequence[str]) -> List[Dict[str, Any]]:
-        """展开成表格行：每行 = 各轴取值 + 指定指标（按 `points` 顺序）。"""
+    def rows(self, metrics: Sequence[Any]) -> List[Dict[str, Any]]:
+        """展开成表格行：每行 = 各轴取值 + 指定指标（按 `points` 顺序）。
+
+        7.67：`metrics` 每项还可为排序键表达式节点（十类，可任意嵌套）：委托 `whatif_query.rows`，含节点时逐列在整张
+        `points` 上取整列再拼行，表达式列名（字典键）是归一后的指标名或 `describe_sort_key` 文本；全部是指标名时走旧行
+        循环，报错时机与文案逐字不变。
+        """
         return rows_query(self.points, metrics, metric_value=metric_value)
 
     def filter_grid(self, where: Any = None) -> "WhatIfResult":
