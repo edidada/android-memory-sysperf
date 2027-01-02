@@ -839,7 +839,21 @@ def test_weighted_agg_pure_layer():
     )
     assert list(got_two) == [W, W2]
     assert len(calls) == 12
-    assert calls[:4] == [("a", "kills"), ("a", "steps"), ("a", "reclaimed"), ("a", "free")]
+    # compute_aggregates 按节点逐个扫完候选点集：先 W 的 3 点，再 W2 的 3 点
+    assert calls == [
+        ("a", "kills"),
+        ("a", "steps"),
+        ("b", "kills"),
+        ("b", "steps"),
+        ("c", "kills"),
+        ("c", "steps"),
+        ("a", "reclaimed"),
+        ("a", "free"),
+        ("b", "reclaimed"),
+        ("b", "free"),
+        ("c", "reclaimed"),
+        ("c", "free"),
+    ]
     calls.clear()
     assert compute_aggregates(MetricCompare("kills", ">=", 0), pts, metric_getter=counting_getter) == {}
     assert calls == []
