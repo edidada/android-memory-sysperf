@@ -67,6 +67,25 @@
   （不加圆括号）；`_describe_operand` 把五个语法糖节点与 `MetricWhere` 一样视为叶子；
 - 六个 `filter_grid` 一行不改即获得语法糖（都经 `normalize_filter` / `check_filter_expr` + `filter_by_metrics`），
   六个模块同样导出 `MetricBetween / MetricContains / MetricStartswith / MetricEndswith / MetricRegex`。
+
+7.47 给过滤表达式加算术子表达式与跨指标比较（闭合 7.46 报告 §6 遗留「`filter_grid` 只能拿单个指标和字面量比」）：
+- `FILTER_ARITH_OPS = ("+", "-", "*", "/")`；两个 frozen 节点：`MetricBinary(op, left, right)`（算术子表达式，操作数是
+  非空指标名 / 有限数值 / 另一个 `MetricBinary`；未知运算符、空指标名、`bool`、`NaN` / `inf`、其它类型构造期报
+  `ValueError`）与 `MetricCompare(left, op, right)`（`op` ∈ `FILTER_OPS` 的跨指标 / 表达式比较；两侧是同样的算术
+  操作数，字符串一律视作指标名，字符串常量比较仍用 `MetricWhere`）；
+- `_arith_value(operand, point, metric_getter)`（`_compare_matches` 调用）：指标名经 `metric_getter` 取成 `float`，
+  `None` → `指标 '...' 在该点为 None，不能用于算术表达式`、`bool` → `... 是 bool，不能用算术表达式`、非数值 →
+  `... 不是数值，不能用算术表达式`、`NaN` → `指标 '...' 在该点为 NaN，不能用于算术表达式`；`MetricBinary` 先左后右
+  递归求值（左操作数报错优先），`/` 且右侧 == 0 → `算术表达式除数不能为 0`；
+- 写法：直接传 `MetricCompare` 节点（可放进 `all / any / not` 映射与序列任意嵌套），`normalize_filter` 对
+  `MetricCompare` 原样返回、`_is_filter_item` 认识它；`MetricBinary` 不能直接当过滤条件（`normalize_filter` 报
+  `算术节点 (kills + 1) 不能直接作为过滤条件，请用 MetricCompare 比较`）；`normalize_where` 平铺契约仍不接受
+  `MetricCompare`（`指标条件 MetricCompare(...) 不支持（...）`）；
+- `describe_filter` / `_describe_node` 追加 `MetricCompare`：`_describe_arith` 把指标名原样、数值 `repr`、`MetricBinary`
+  写成 `(左 op 右)` 再拼 `左 op 右`（如 `(kills + backpressure_steps) > 9`、`free_kb >= (3250 / 2)`）；`_describe_operand`
+  把 `MetricCompare` 当叶子（在 `all / any` 里不加圆括号）；
+- 六个 `filter_grid` 一行不改即获得算术子表达式与跨指标比较（都经 `normalize_filter` / `check_filter_expr` +
+  `filter_by_metrics`），六个模块同样导出 `MetricBinary / MetricCompare`（常量 `FILTER_ARITH_OPS` 在 `memcg_global_filter`）。
 """
 from __future__ import annotations
 
@@ -83,6 +102,9 @@ FILTER_SUGAR_OPS = ("between", "contains", "startswith", "endswith", "regex")
 
 FILTER_LOGIC_KEYS = ("all", "any", "not")
 """7.43：布尔组合条件的映射写法关键字（`{"all": [...]}` AND / `{"any": [...]}` OR / `{"not": <条件>}` NOT）。"""
+
+FILTER_ARITH_OPS = ("+", "-", "*", "/")
+"""7.47：过滤表达式算术子表达式的运算符（加 / 减 / 乘 / 除），用于 `MetricBinary` 与 `MetricCompare` 的数值操作数树。"""
 
 FILTER_MAX_DEPTH = 32
 """7.43：原始写法（映射 / 序列）的逻辑嵌套层数上限，超过报 `指标条件嵌套超过最大深度 32`。"""
@@ -169,8 +191,8 @@ def _is_condition_item(item: Any) -> bool:
 
 
 def _is_filter_item(item: Any) -> bool:
-    """7.43：`item` 能否作为过滤表达式序列里的一个元素（叶子 / 节点 / 逻辑映射 / 三元组）；7.45 起五个语法糖节点也算。"""
-    if isinstance(item, (MetricWhere, MetricNot, MetricAll, MetricAny, Mapping)):
+    """7.43：`item` 能否作为过滤表达式序列里的一个元素（叶子 / 节点 / 逻辑映射 / 三元组）；7.45 起五个语法糖节点也算；7.47 起 `MetricCompare` 也算。"""
+    if isinstance(item, (MetricWhere, MetricCompare, MetricNot, MetricAll, MetricAny, Mapping)):
         return True
     if _is_sugar_node(item):
         return True
@@ -585,6 +607,147 @@ def sugar_matches(actual: Any, node: Any) -> bool:
     raise ValueError(f"不支持的语法糖节点 {node!r}")
 
 
+# ---------------------------------------------------------------------------
+# 7.47：算术子表达式（MetricBinary）与跨指标 / 表达式比较（MetricCompare）
+# ---------------------------------------------------------------------------
+
+
+def _check_arith_operand(value: Any) -> None:
+    """校验算术操作数（7.47）：非空指标名 / 有限数值（`bool` 不算）/ `MetricBinary` 节点，其它一律报错。"""
+    if isinstance(value, MetricBinary):
+        return
+    if isinstance(value, str):
+        if not value:
+            raise ValueError(f"算术表达式里的指标名必须是非空字符串，得到 {value!r}")
+        return
+    if isinstance(value, bool):
+        raise ValueError(f"算术表达式操作数不能是 bool，得到 {value!r}")
+    if isinstance(value, (int, float)):
+        if not math.isfinite(value):
+            raise ValueError(f"算术表达式操作数必须是有限数值，得到 {value!r}")
+        return
+    raise ValueError(
+        f"算术表达式操作数必须是指标名、数值或 MetricBinary 节点，得到 {value!r}"
+    )
+
+
+@dataclass(frozen=True)
+class MetricBinary:
+    """算术子表达式节点（7.47）：`left <op> right`，`op` ∈ `FILTER_ARITH_OPS`（`+` / `-` / `*` / `/`）。
+
+    - `left` / `right`：算术操作数 —— 非空字符串（指标名）、有限数值（`int` / `float`，`bool` 不算）或另一个
+      `MetricBinary` 节点；`left` / `right` 只是描述用字段名，构造顺序是 `MetricBinary(op, left, right)`；
+    - 构造期报错：未知运算符 `未知算术运算符 '%'（可选: '+', '-', '*', '/'）`；空指标名
+      `算术表达式里的指标名必须是非空字符串，得到 ''`；`bool` `算术表达式操作数不能是 bool，得到 True`；
+      `NaN` / `inf` `算术表达式操作数必须是有限数值，得到 nan`；其它类型
+      `算术表达式操作数必须是指标名、数值或 MetricBinary 节点，得到 None`；
+    - `MetricBinary` 只是数值操作数，**不能直接当过滤条件**（请用 `MetricCompare` 比较，否则 `normalize_filter`
+      报 `算术节点 (kills + 1) 不能直接作为过滤条件，请用 MetricCompare 比较`）。
+    """
+
+    op: str
+    left: Any
+    right: Any
+
+    def __post_init__(self) -> None:
+        if self.op not in FILTER_ARITH_OPS:
+            raise ValueError(
+                "未知算术运算符 "
+                f"{self.op!r}（可选: {', '.join(repr(op) for op in FILTER_ARITH_OPS)}）"
+            )
+        _check_arith_operand(self.left)
+        _check_arith_operand(self.right)
+
+
+@dataclass(frozen=True)
+class MetricCompare:
+    """跨指标 / 算术表达式比较节点（7.47）：`left <op> right`，`op` ∈ `FILTER_OPS`（6 个比较运算符）。
+
+    - `left` / `right`：算术操作数（非空指标名 / 有限数值 / `MetricBinary`），校验口径与报错文案同 `MetricBinary`；
+      字符串一律视作指标名（字符串常量比较仍用 `MetricWhere`）；未知运算符报
+      `未知比较运算符 '~'（可选: '==', '!=', '<', '<=', '>', '>='）`；
+    - 求值见 `_compare_matches`：两侧各按 `_arith_value` 取成 `float` 后按 `op` 比较；指标取值为 `None` / `bool` /
+      非数值 / `NaN`、`/` 右侧为 0 都抛 `ValueError`（`算术表达式除数不能为 0`）；
+    - 可作为 `normalize_filter` / `check_filter_expr` 的表达式（原样返回），并放进 `all` / `any` / `not` 与序列任意嵌套。
+    """
+
+    left: Any
+    op: str
+    right: Any
+
+    def __post_init__(self) -> None:
+        if self.op not in FILTER_OPS:
+            raise ValueError(
+                "未知比较运算符 "
+                f"{self.op!r}（可选: {', '.join(repr(op) for op in FILTER_OPS)}）"
+            )
+        _check_arith_operand(self.left)
+        _check_arith_operand(self.right)
+
+
+def _arith_value(operand: Any, point: Any, metric_getter: Callable[[Any, str], Any]) -> float:
+    """求算术操作数在 `point` 上的数值（7.47）。
+
+    - `MetricBinary`：先求左再求右（左操作数的报错优先），`/` 且右侧数值 == 0 报 `算术表达式除数不能为 0`；
+    - `str`（指标名）：经 `metric_getter` 取实际值；`None` → `指标 '...' 在该点为 None，不能用于算术表达式`；
+      `bool` → `指标 '...' 的取值 True 是 bool，不能用算术表达式`；非数值 →
+      `指标 '...' 的取值 'x' 不是数值，不能用算术表达式`；`NaN` → `指标 '...' 在该点为 NaN，不能用于算术表达式`；
+    - 数值常量（构造期已校验有限）→ `float(operand)`。
+    """
+    if isinstance(operand, MetricBinary):
+        left = _arith_value(operand.left, point, metric_getter)
+        right = _arith_value(operand.right, point, metric_getter)
+        if operand.op == "+":
+            return left + right
+        if operand.op == "-":
+            return left - right
+        if operand.op == "*":
+            return left * right
+        if right == 0:
+            raise ValueError("算术表达式除数不能为 0")
+        return left / right
+    if isinstance(operand, str):
+        actual = metric_getter(point, operand)
+        if actual is None:
+            raise ValueError(f"指标 {operand!r} 在该点为 None，不能用于算术表达式")
+        if isinstance(actual, bool):
+            raise ValueError(f"指标 {operand!r} 的取值 {actual!r} 是 bool，不能用算术表达式")
+        if not isinstance(actual, (int, float)):
+            raise ValueError(f"指标 {operand!r} 的取值 {actual!r} 不是数值，不能用算术表达式")
+        if isinstance(actual, float) and math.isnan(actual):
+            raise ValueError(f"指标 {operand!r} 在该点为 NaN，不能用于算术表达式")
+        return float(actual)
+    return float(operand)
+
+
+def _compare_matches(
+    node: MetricCompare, point: Any, metric_getter: Callable[[Any, str], Any]
+) -> bool:
+    """判定 `MetricCompare` 在 `point` 上是否成立（7.47）：两侧各求成 `float` 后按 `op` 比较（先左后右）。"""
+    left = _arith_value(node.left, point, metric_getter)
+    right = _arith_value(node.right, point, metric_getter)
+    if node.op == "==":
+        return left == right
+    if node.op == "!=":
+        return left != right
+    if node.op == "<":
+        return left < right
+    if node.op == "<=":
+        return left <= right
+    if node.op == ">":
+        return left > right
+    return left >= right
+
+
+def _describe_arith(node: Any) -> str:
+    """算术操作数文案（7.47）：指标名原样、数值用 `repr`、`MetricBinary` → `(左 op 右)`（嵌套二元子式自己带括号）。"""
+    if isinstance(node, MetricBinary):
+        return f"({_describe_arith(node.left)} {node.op} {_describe_arith(node.right)})"
+    if isinstance(node, str):
+        return node
+    return repr(node)
+
+
 def _filter_from_triple(item: Any) -> Any:
     """7.45：表达式三元组 `(metric, op, value)`——`op` ∈ `FILTER_SUGAR_OPS` 构造语法糖节点，否则交给 `_from_triple`（`MetricWhere`）。"""
     if not isinstance(item, (tuple, list)) or len(item) != 3 or not isinstance(item[0], str):
@@ -658,6 +821,12 @@ def _normalize_filter(where: Any, depth: int) -> Optional[Any]:
         return None
     if isinstance(where, MetricWhere):
         return where
+    if isinstance(where, MetricCompare):
+        return where
+    if isinstance(where, MetricBinary):
+        raise ValueError(
+            f"算术节点 {_describe_arith(where)} 不能直接作为过滤条件，请用 MetricCompare 比较"
+        )
     if _is_sugar_node(where):
         return where
     if isinstance(where, MetricNot):
@@ -700,6 +869,10 @@ def normalize_filter(where: Any) -> Optional[Any]:
     `MetricRegex`）原样返回（幂等），以及 `op` ∈ `FILTER_SUGAR_OPS` 的三元组 `(metric, op, value)` 与映射
     `{"metric", "op", "value"}`（构造对应语法糖节点，`between` 的 value 为 `(下界, 上界)` 二元组）；
     语法糖节点可放进 `all` / `any` / `not` 与序列（隐式 AND）任意嵌套。
+
+    7.47 起还接受 `MetricCompare` 节点（原样返回，幂等），可放进 `all` / `any` / `not` 与序列任意嵌套；直接传
+    `MetricBinary`（或把它放进 `all` / `any` / 序列）报
+    `算术节点 (kills + 1) 不能直接作为过滤条件，请用 MetricCompare 比较`。
     """
     return _normalize_filter(where, 0)
 
@@ -709,7 +882,7 @@ def check_filter_expr(where: Any) -> Any:
 
     `normalize_filter(where)` 归一后为 `None`（`None` / `[]` / `()` / `set()` / 空迭代器）→
     `ValueError("filter_grid 至少需要一个指标条件（where）")`；否则返回归一后的表达式节点
-    （`MetricWhere` / `MetricNot` / `MetricAll` / `MetricAny`，7.45 起含五个语法糖节点）。
+    （`MetricWhere` / `MetricNot` / `MetricAll` / `MetricAny`，7.45 起含五个语法糖节点，7.47 起含 `MetricCompare`）。
     """
     expr = normalize_filter(where)
     if expr is None:
@@ -719,7 +892,7 @@ def check_filter_expr(where: Any) -> Any:
 
 def _describe_operand(node: Any) -> str:
     text = _describe_node(node)
-    if isinstance(node, MetricWhere) or _is_sugar_node(node):
+    if isinstance(node, (MetricWhere, MetricCompare)) or _is_sugar_node(node):
         return text
     return f"({text})"
 
@@ -727,6 +900,8 @@ def _describe_operand(node: Any) -> str:
 def _describe_node(node: Any) -> str:
     if isinstance(node, MetricWhere):
         return f"{node.metric} {node.op} {node.value!r}"
+    if isinstance(node, MetricCompare):
+        return f"{_describe_arith(node.left)} {node.op} {_describe_arith(node.right)}"
     if isinstance(node, MetricBetween):
         return f"{node.metric} between [{node.low!r}, {node.high!r}]"
     if isinstance(node, MetricContains):
@@ -755,6 +930,8 @@ def describe_filter(node: Any) -> str:
     - 入参先经 `normalize_filter` 归一（映射 / 序列写法与节点写法输出一致；双重取反消去后再格式化）；
     - 7.45 语法糖节点：`m between [lo, hi]`（`None` 边界输出 `None`）/ `m contains 'x'` / `m startswith 'x'` /
       `m endswith 'x'` / `m regex '^x'`，与 `MetricWhere` 一样按叶子处理（在 `all` / `any` 里不加圆括号）；
+    - 7.47 `MetricCompare`：`_describe_arith(左) op _describe_arith(右)`（指标名原样、数值 `repr`、`MetricBinary`
+      写成 `(左 op 右)`，如 `(kills + backpressure_steps) > 9`），与 `MetricWhere` 一样按叶子处理；
     - 平铺条件（叶子或叶子组成的 `MetricAll`）的输出与 `describe_where` 逐字符一致。
     """
     expr = normalize_filter(node)
@@ -768,6 +945,8 @@ def _eval_node(node: Any, point: Any, metric_getter: Callable[[Any, str], Any]) 
         return metric_matches(metric_getter(point, node.metric), node)
     if _is_sugar_node(node):
         return sugar_matches(metric_getter(point, node.metric), node)
+    if isinstance(node, MetricCompare):
+        return _compare_matches(node, point, metric_getter)
     if isinstance(node, MetricNot):
         return not _eval_node(node.child, point, metric_getter)
     if isinstance(node, MetricAll):
