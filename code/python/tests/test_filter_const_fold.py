@@ -913,9 +913,11 @@ def test_fold_constants_on_cost_benefit_reports():
     assert [r.total_reclaimed_kb for r in qge3.rows] == [1_100, 1_100]
     assert [r.compress_ms for r in qge3.rows] == [0.0, 4.5]
 
-    # 4) total_reclaimed_kb // 1000 == 0 → 行 0 ~ 5、8、9（8 行）
+    # 4) total_reclaimed_kb // 1000 == 0 → 行 0 ~ 5、8 ~ 11（10 行：0/200/200/800 / 1000 == 0）
     qw4 = MetricCompare(MetricBinary("//", "total_reclaimed_kb", 1000), "==", 0)
-    assert _ids(mq.filter_grid(qw4).rows) == tuple(id(R[i]) for i in (0, 1, 2, 3, 4, 5, 8, 9))
+    assert _ids(mq.filter_grid(qw4).rows) == tuple(
+        id(R[i]) for i in (0, 1, 2, 3, 4, 5, 8, 9, 10, 11)
+    )
 
     # 5) 空结果 / 错误 / 原报告不变
     assert _val_err(
@@ -1010,8 +1012,8 @@ def test_fold_constants_on_global_whatif_and_report():
     GP = rep.grid.points
     all_rows = (id(R[0]), id(R[1]), id(R[2]))
 
-    # 1) lmkd_kill_timeout_ms // 1000 >= 1 → [0, 1, 2] → 行 1 / 2
-    rw1 = MetricCompare(MetricBinary("//", "lmkd_kill_timeout_ms", 1000), ">=", 1)
+    # 1) lmkd_blocked_kill_timeout // 2 >= 1 → [0, 1, 1] → 行 1 / 2
+    rw1 = MetricCompare(MetricBinary("//", "lmkd_blocked_kill_timeout", 2), ">=", 1)
     rge1 = rep.filter_grid(rw1)
     assert isinstance(rge1, MemcgGlobalCostBenefitReport) and rge1 is not rep
     assert len(rge1) == 2
@@ -1021,13 +1023,17 @@ def test_fold_constants_on_global_whatif_and_report():
     assert rge1.low_kb == (500,)
     assert rge1.protect_low == (True,)
     assert rge1.grid.axis_values == {LOW: (500,), PROTECT: (True,), TIMEOUT: (1_000, 2_000)}
-    assert describe_filter(rw1) == "(lmkd_kill_timeout_ms // 1000) >= 1"
+    assert [r.lmkd_blocked_kill_timeout for r in rge1.rows] == [2, 3]
+    assert describe_filter(rw1) == "(lmkd_blocked_kill_timeout // 2) >= 1"
 
-    # 2) lmkd_blocked_steps // 2 == 1 → [0, 1, 1] → 行 1 / 2
-    rw2 = MetricCompare(MetricBinary("//", "lmkd_blocked_steps", 2), "==", 1)
+    # 2) lmkd_blocked_steps // 3 == 1 → [0, 0, 1] → 仅行 2
+    rw2 = MetricCompare(MetricBinary("//", "lmkd_blocked_steps", 3), "==", 1)
+    assert describe_filter(rw2) == "(lmkd_blocked_steps // 3) == 1"
     rge2 = rep.filter_grid(rw2)
-    assert _ids(rge2.rows) == (id(R[1]), id(R[2]))
-    assert [r.lmkd_blocked_steps for r in rge2.rows] == [2, 3]
+    assert _ids(rge2.rows) == (id(R[2]),)
+    assert _ids(rge2.grid.points) == (id(GP[2]),)
+    assert rge2.lmkd_kill_timeout_ms == (2_000,)
+    assert [r.lmkd_blocked_steps for r in rge2.rows] == [3]
 
     # 3) lmkd_kills // 2 == 1 → [1, 1, 0] → 行 0 / 1
     rw3 = MetricCompare(MetricBinary("//", "lmkd_kills", 2), "==", 1)
@@ -1036,15 +1042,15 @@ def test_fold_constants_on_global_whatif_and_report():
     assert rge3.lmkd_kill_timeout_ms == (0, 1_000)
     assert [r.lmkd_kills for r in rge3.rows] == [2, 2]
 
-    # 4) lmkd_kill_timeout_ms > (1000 * 1) → > 1000.0 → 仅行 2
-    rw4 = MetricCompare("lmkd_kill_timeout_ms", ">", MetricBinary("*", 1000, 1))
-    assert describe_filter(rw4) == "lmkd_kill_timeout_ms > 1000.0"
+    # 4) lmkd_blocked_steps >= (5 // 2) → >= 2.0 → [0, 2, 3] → 行 1 / 2
+    rw4 = MetricCompare("lmkd_blocked_steps", ">=", MetricBinary("//", 5, 2))
+    assert describe_filter(rw4) == "lmkd_blocked_steps >= 2.0"
     rge4 = rep.filter_grid(rw4)
-    assert _ids(rge4.rows) == (id(R[2]),)
-    assert rge4.lmkd_kill_timeout_ms == (2_000,)
-    assert [r.lmkd_kill_timeout_ms for r in rge4.rows] == [2_000]
+    assert _ids(rge4.rows) == (id(R[1]), id(R[2]))
+    assert rge4.lmkd_kill_timeout_ms == (1_000, 2_000)
+    assert [r.lmkd_blocked_steps for r in rge4.rows] == [2, 3]
 
-    # 5) 链式：先 // 1000 >= 1（行 1 / 2，kills [2, 1]）再 // 2 == 1 → 仅行 1
+    # 5) 链式：先 lmkd_blocked_kill_timeout // 2 >= 1（行 1 / 2，kills [2, 1]）再 // 2 == 1 → 仅行 1
     chained_rep = rge1.filter_grid(rw3)
     assert chained_rep is not rge1
     assert len(chained_rep) == 1
