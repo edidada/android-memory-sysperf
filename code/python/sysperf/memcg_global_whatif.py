@@ -194,6 +194,8 @@ from .whatif_query import (
     rows as rows_query,
     score as score_query,
     top_points,
+    top_points_by_group,
+    top_points_multi,
     values as values_query,
 )
 
@@ -1064,6 +1066,75 @@ class MemcgGlobalWhatIfResult:
         return MemcgGlobalWhatIfResult(
             axis_names=self.axis_names, axis_values=narrowed, points=kept
         )
+
+    # ---------- 7.46：多指标字典序 Top-N 与按轴分组每组 Top-N（top_grid 的排序侧增强） ----------
+    def top_grid_multi(
+        self, metrics: Sequence[str], n: int, *, maximize: Sequence[str] = ()
+    ) -> "MemcgGlobalWhatIfResult":
+        """按多个数值指标做字典序排序取前 N 名的子网格（7.46，闭合 7.45 报告 §6 遗留「`top_grid` 单指标无多指标字典序」）。
+
+        - `metrics`：非空指标名序列（字典序：先比第 1 个，相等再比下一个），每个指标口径同 `top_grid(metric, ...)`
+          （`values()` / `best(metric)`：扁平化 summary 字段如 `lmkd_kills` / `under_min_steps` / `free_floor_kb` /
+          `sys_psi_peak_some_avg10` / `global_donor_steps_total`，或派生指标 `first_under_min_step`；未知指标报
+          `未知指标 '...'（可用扁平化 summary 字段、first_under_min_step）`）；传单个字符串报
+          `metrics 必须是指标名序列（如 [...]），不能只传一个字符串 '...'`；空序列报 `metrics 不能为空`；某项不是非空
+          字符串报 `metrics 里的每个指标名必须是非空字符串，得到 ...`；重复指标报 `metrics 不能有重复指标 '...'`；
+        - `maximize`：指标名序列或单个指标名（默认 `()` = 全部越小越好；与 `pareto` / `score` 同一约定），列在其中的
+          指标越大越好；非序列 / 含 bool 等报 `maximize 必须是指标名序列或单个指标名，得到 ...`，某项不是非空字符串
+          报 `maximize 里的每个指标名必须是非空字符串，得到 ...`，含不在 `metrics` 里的指标报
+          `maximize 含有不在 metrics 中的指标: '...'`；
+        - `n`：`>= 1` 的整数（`bool` 不算），否则 `n 必须是 >= 1 的整数，得到 ...`；`n` 大于点数时返回全部点的全排序；
+        - 校验顺序：`metrics` → `maximize` → `n` → `points` 不能为空；取值 `None` / `NaN` / 非数值 / 未知指标报错口径同 `top_grid`；
+        - 并列稳定：整个指标向量完全并列时保持原网格顺序；返回**新的** `MemcgGlobalWhatIfResult`：`points` 按**排名顺序**
+          复用原不可变点对象、`axis_names` 保留、`axis_values` 按保留点收窄（仍按原顺序、不删轴）；原结果不被修改；单指标且
+          `maximize=()` 时与 `top_grid(metric, n, maximize=False)` 同序。实现委托 `whatif_query.top_points_multi`
+          （见 knowledge/04 4.31 节）。
+        """
+        ranked = top_points_multi(
+            self.points, metrics, n, maximize=maximize, metric_value=metric_value
+        )
+        kept = tuple(point for point, _values in ranked)
+        narrowed = narrow_axis_values(self.axis_names, self.axis_values, kept)
+        return MemcgGlobalWhatIfResult(
+            axis_names=self.axis_names, axis_values=narrowed, points=kept
+        )
+
+    def top_grid_by(
+        self, group_by: Sequence[str], metric: str, n: int, *, maximize: bool = False
+    ) -> "MemcgGlobalWhatIfResult":
+        """按轴分组、每组内按单个数值指标取前 N 名的子网格（7.46，闭合 7.45 报告 §6 遗留「`top_grid` 无分组 Top-N」）。
+
+        - `group_by`：非空轴名序列（可一个轴如 `["link.lmkd.min_adj"]`，或多个轴；轴写法同 `parse_global_axis`，经
+          `canonical_global_axis_name` 归一）；规则同 `pivot_n`：传单个字符串 / bytes / 映射 / 非可迭代报
+          `group_by 必须是轴名序列（如 [...]），不能只传一个字符串 '...'` / `group_by 必须是轴名序列，得到 ...`，空序列
+          `group_by 不能为空`，每个轴名必须是非空字符串（否则 `group_by 里的每个轴名必须是非空字符串，得到 ...`），未知轴
+          `未知轴 '...'（本网格的轴: ...）` / `无法识别的轴名 ...`，归一后重复 `group_by 需要 N 个不同的轴（'...' 重复）`；
+        - `metric` / `maximize` / `n` 口径同 `top_grid`（单指标、默认越小越好、`maximize` 必须是 bool、`n >= 1` 的 int）；
+          校验顺序：`metric` → `maximize` → `n` → `group_by` → `points` 不能为空；
+        - 分组与顺序：分组键 = 点在 `group_by` 各轴上的取值元组；各组按 `group_by` 轴顺序对 `axis_values` 做笛卡尔展开
+          （第 1 个轴最外层）依次输出、没有点的组跳过；组内用 `rank_points` 稳定排序取前 `min(n, 组内点数)` 名（并列保持
+          原顺序）；返回 `[(point, float(指标值)), ...]` 展平后的扁平顺序；
+        - 返回**新的** `MemcgGlobalWhatIfResult`：`points` 按上述顺序复用原不可变点对象、`axis_names` 保留、`axis_values`
+          按保留点收窄（仍按原顺序、不删轴）；原结果不被修改；子网格上既有查询 / 跨点视图 / 导出照常可用。实现委托
+          `whatif_query.top_points_by_group`（见 knowledge/04 4.31 节）。
+        """
+        ranked = top_points_by_group(
+            self.points,
+            metric,
+            n,
+            group_by,
+            axis_names=self.axis_names,
+            axis_values=self.axis_values,
+            canonicalize=canonical_global_axis_name,
+            maximize=maximize,
+            metric_value=metric_value,
+        )
+        kept = tuple(point for point, _value in ranked)
+        narrowed = narrow_axis_values(self.axis_names, self.axis_values, kept)
+        return MemcgGlobalWhatIfResult(
+            axis_names=self.axis_names, axis_values=narrowed, points=kept
+        )
+
 
     # ---------- 7.38：跨点视图的阻断原因 × 参数轴透视（7.40 加 metric 多口径） ----------
     def blocked_reason_pivot(

@@ -28,6 +28,14 @@ pareto / score / rows`。本模块把这些查询抽成不依赖具体 Point 类
   （`n` 为 `>= 1` 的整数、`n` 大于点数时返回全部点的全排序）；`metric` 非空字符串 / `maximize` 必须 bool /
   指标为 `None` 或 `NaN` / 非数值各有明确 `ValueError`，校验口径与 `best_point` / `numeric_metric` 对齐；
   六个 what-if / 代价-收益结果类的 `top_grid(metric, n, *, maximize=False)` 一行委托本模块。
+- `check_rank_metrics` / `rank_points_multi` / `top_points_multi` / `top_points_by_group`（7.46，闭合 7.45 报告遗留
+  「`top_grid` 单指标无多指标字典序 / 分组 Top-N」）：多指标字典序稳定排序（默认全部越小越好、`maximize` 里的指标
+  越大越好，`metrics` 必须是非空且不重复的指标名序列、`maximize` 可给单个指标名或序列；取值 `None` / `NaN` / 非数值
+  文案与 `rank_points` 逐字一致；返回 `[(point, (指标值, ...)), ...]`，指标值按 `metrics` 顺序且不取负号）与按轴分组
+  每组内 Top-N（`group_by` 规则同 `pivot_n`：非空轴名序列、经 `require_axis` 归一且不重复；组序按 `group_by` 轴顺序对
+  `axis_values` 做 `itertools.product`、没有点的组跳过、组内 `rank_points` 稳定取前 `n`，返回扁平 `[(point, 指标值), ...]`）；
+  六个 what-if / 代价-收益结果类的 `top_grid_multi(metrics, n, *, maximize=())` 与
+  `top_grid_by(group_by, metric, n, *, maximize=False)` 一行委托本模块。
 
 所有函数只读 `point.params` 与 `metric_value(point, name)`，不要求具体 dataclass 类型：
 `lmkd_whatif.WhatIfResult` 与 `memcg_whatif.MemcgWhatIfResult` 的同名方法都是一行委托到本模块，
@@ -203,6 +211,191 @@ def top_points(
     _check_rank_args(metric, maximize)
     check_top_n(n)
     return rank_points(points, metric, maximize=maximize, metric_value=metric_value)[:n]
+
+
+def _name_sequence(value: Any, label: str, noun: str) -> List[Any]:
+    """7.46：把 `metrics` / `group_by` 这类「名字序列」入参规范成 list（单个字符串 / bytes / 映射 / 非可迭代报错）。"""
+    if isinstance(value, str):
+        raise ValueError(
+            f"{label} 必须是{noun}序列（如 [{value!r}]），不能只传一个字符串 {value!r}"
+        )
+    if isinstance(value, (bytes, bytearray, Mapping)):
+        raise ValueError(f"{label} 必须是{noun}序列，得到 {value!r}")
+    try:
+        return list(value)
+    except TypeError:
+        raise ValueError(f"{label} 必须是{noun}序列，得到 {value!r}") from None
+
+
+def check_rank_metrics(metrics: Any) -> Tuple[str, ...]:
+    """校验多指标排序（7.46）的 `metrics`：非空、每项为非空字符串、不能重复；返回 `tuple[str, ...]`。
+
+    - 单个字符串（如 `"kills"`）报 `metrics 必须是指标名序列（如 ['kills']），不能只传一个字符串 'kills'`；
+      bytes / 映射 / 非可迭代对象报 `metrics 必须是指标名序列，得到 ...`；
+    - 空序列报 `metrics 不能为空`；某项不是非空字符串报 `metrics 里的每个指标名必须是非空字符串，得到 ...`；
+    - 重复指标报 `metrics 不能有重复指标 'kills'`。
+    """
+    items = _name_sequence(metrics, "metrics", "指标名")
+    if not items:
+        raise ValueError("metrics 不能为空")
+    names: List[str] = []
+    for item in items:
+        if not isinstance(item, str) or not item:
+            raise ValueError(f"metrics 里的每个指标名必须是非空字符串，得到 {item!r}")
+        if item in names:
+            raise ValueError(f"metrics 不能有重复指标 {item!r}")
+        names.append(item)
+    return tuple(names)
+
+
+def _maximize_names(maximize: Any, names: Sequence[str]) -> "frozenset[str]":
+    """校验多指标排序（7.46）的 `maximize`：单个指标名或指标名序列（默认 `()` = 全部越小越好）。
+
+    - 单个字符串（如 `"kills"`）等价于 `["kills"]`；bytes / 映射 / 非可迭代（含 `True`、`None`）报
+      `maximize 必须是指标名序列或单个指标名，得到 ...`；
+    - 某项不是非空字符串报 `maximize 里的每个指标名必须是非空字符串，得到 ...`；
+    - 含不在 `metrics` 里的指标报 `maximize 含有不在 metrics 中的指标: 'x'`（与 `pareto` / `score` 同文案）。
+    """
+    if isinstance(maximize, str):
+        raw: List[Any] = [maximize]
+    elif isinstance(maximize, (bytes, bytearray, Mapping)):
+        raise ValueError(f"maximize 必须是指标名序列或单个指标名，得到 {maximize!r}")
+    else:
+        try:
+            raw = list(maximize)
+        except TypeError:
+            raise ValueError(
+                f"maximize 必须是指标名序列或单个指标名，得到 {maximize!r}"
+            ) from None
+    for item in raw:
+        if not isinstance(item, str) or not item:
+            raise ValueError(f"maximize 里的每个指标名必须是非空字符串，得到 {item!r}")
+    max_set = set(raw)
+    extra = sorted(max_set - set(names))
+    if extra:
+        raise ValueError(f"maximize 含有不在 metrics 中的指标: {extra[0]!r}")
+    return frozenset(max_set)
+
+
+def _metric_float(value: Any, metric: str) -> float:
+    """多指标排序（7.46）的单值口径：`None` / 非数值 / `NaN` 与 `rank_points` 逐字一致。"""
+    if value is None:
+        raise ValueError(
+            f"指标 {metric!r} 在该点为 None（如无 kill 时 first_kill_step），无法比较"
+        )
+    num = numeric_metric(value, metric)
+    if math.isnan(num):
+        raise ValueError(f"指标 {metric!r} 在该点为 NaN，无法排序")
+    return num
+
+
+def rank_points_multi(
+    points: Sequence[Any],
+    metrics: Any,
+    *,
+    maximize: Any = (),
+    metric_value: MetricGetter,
+) -> List[Tuple[Any, Tuple[float, ...]]]:
+    """按多个数值指标做字典序全排序（7.46），返回 `[(point, (指标值, ...)), ...]`（指标值按 `metrics` 顺序的 float）。
+
+    - 校验顺序：`metrics`（`check_rank_metrics`：非空、每项非空字符串、不重复）→ `maximize`（`_maximize_names`：指标名
+      序列或单个指标名，必须都在 `metrics` 里）→ `points` 不能为空；全部是 `ValueError`；
+    - 方向：默认所有指标越小越好；列在 `maximize` 里的指标越大越好（与 `pareto` / `score` 同一约定）；
+    - 字典序：先比 `metrics[0]`，相等再比 `metrics[1]`，依此类推；整个指标向量完全并列时保持 `points` 原有先后；
+    - 取值口径同 `rank_points`：`None` → `指标 '...' 在该点为 None（如无 kill 时 first_kill_step），无法比较`、
+      非数值 → `numeric_metric`、`NaN` → `指标 '...' 在该点为 NaN，无法排序`；
+    - 稳定排序、点 / 行对象直接复用、不改入参；返回的指标值元组按 `metrics` 顺序、不取负号（`maximize` 只影响排序方向）。
+    """
+    names = check_rank_metrics(metrics)
+    max_set = _maximize_names(maximize, names)
+    items = list(points)
+    if not items:
+        raise ValueError("points 不能为空")
+    scored: List[Tuple[Tuple[float, ...], int, Any, Tuple[float, ...]]] = []
+    for index, point in enumerate(items):
+        vals = tuple(_metric_float(metric_value(point, m), m) for m in names)
+        key = tuple(-v if m in max_set else v for m, v in zip(names, vals))
+        scored.append((key, index, point, vals))
+    scored.sort(key=lambda item: (item[0], item[1]))
+    return [(point, vals) for _key, _index, point, vals in scored]
+
+
+def top_points_multi(
+    points: Sequence[Any],
+    metrics: Any,
+    n: int,
+    *,
+    maximize: Any = (),
+    metric_value: MetricGetter,
+) -> List[Tuple[Any, Tuple[float, ...]]]:
+    """按多个数值指标做字典序取前 `n` 名（7.46），返回 `[(point, (指标值, ...)), ...]`。
+
+    校验顺序：`metrics` → `maximize` → `n`（`check_top_n`：`>= 1` 的 int、`bool` 不算）→ `points` 不能为空；
+    排序与报错口径同 `rank_points_multi`；`n` 大于点数时返回全部点的全排序（不报错）；不改入参。
+    """
+    names = check_rank_metrics(metrics)
+    max_set = _maximize_names(maximize, names)
+    check_top_n(n)
+    return rank_points_multi(
+        points, names, maximize=tuple(sorted(max_set)), metric_value=metric_value
+    )[:n]
+
+
+def top_points_by_group(
+    points: Sequence[Any],
+    metric: str,
+    n: int,
+    group_by: Any,
+    *,
+    axis_names: Sequence[str],
+    axis_values: Mapping[str, Tuple[Any, ...]],
+    canonicalize: Canonicalizer,
+    maximize: bool = False,
+    metric_value: MetricGetter,
+) -> List[Tuple[Any, float]]:
+    """按一个或多个轴分组、每组内按单个数值指标取前 `n` 名（7.46），返回展平的 `[(point, 指标值), ...]`。
+
+    - 校验顺序：`metric` 非空字符串 → `maximize` 必须是 bool（`_check_rank_args`）→ `n`（`check_top_n`）→
+      `group_by` → `points` 不能为空；
+    - `group_by` 规则同 `pivot_n`：单个字符串 / bytes / 映射 / 非可迭代报 `group_by 必须是轴名序列（如 [...]），不能
+      只传一个字符串 '...'` / `group_by 必须是轴名序列，得到 ...`；空序列报 `group_by 不能为空`；每个轴名必须是非空
+      字符串（否则 `group_by 里的每个轴名必须是非空字符串，得到 ...`）；轴名经 `require_axis` 归一且须属于本网格
+      （`未知轴 '...'（本网格的轴: ...）` / `无法识别的轴名 ...`）；归一后重复报
+      `group_by 需要 N 个不同的轴（'...' 重复）`；
+    - 分组与顺序：分组键 = 点在 `group_by` 各轴上的取值元组；各组按 `group_by` 轴顺序对 `axis_values` 做
+      `itertools.product`（第 1 个轴最外层）依次输出、没有点的组跳过；组内用 `rank_points` 稳定排序取前
+      `min(n, 组内点数)` 名（并列保持原顺序），返回展平后的扁平顺序；
+    - 报错口径同 `rank_points`：`None` / 非数值 / `NaN` / 未知指标 / `n` / `maximize` / `metric` 逐字一致；
+    - 只读：点 / 行对象直接复用、不改 `points` 与 `axis_values`。
+    """
+    _check_rank_args(metric, maximize)
+    check_top_n(n)
+    raw_axes = _name_sequence(group_by, "group_by", "轴名")
+    if not raw_axes:
+        raise ValueError("group_by 不能为空")
+    canon_axes: List[str] = []
+    for raw in raw_axes:
+        if not isinstance(raw, str) or not raw:
+            raise ValueError(f"group_by 里的每个轴名必须是非空字符串，得到 {raw!r}")
+        canon = require_axis(axis_names, raw, canonicalize=canonicalize)
+        if canon in canon_axes:
+            raise ValueError(f"group_by 需要 {len(raw_axes)} 个不同的轴（{raw!r} 重复）")
+        canon_axes.append(canon)
+    items = list(points)
+    if not items:
+        raise ValueError("points 不能为空")
+    buckets: Dict[Tuple[Any, ...], List[Any]] = {}
+    for point in items:
+        key = tuple(point.params[c] for c in canon_axes)
+        buckets.setdefault(key, []).append(point)
+    out: List[Tuple[Any, float]] = []
+    for combo in itertools.product(*(axis_values[c] for c in canon_axes)):
+        group = buckets.get(combo)
+        if not group:
+            continue
+        ranked = rank_points(group, metric, maximize=maximize, metric_value=metric_value)
+        out.extend(ranked[:n])
+    return out
 
 
 def marginal(
