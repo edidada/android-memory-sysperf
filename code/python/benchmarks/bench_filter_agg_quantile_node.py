@@ -1,4 +1,4 @@
-!/usr/bin/env python3
+#!/usr/bin/env python3
 """过滤表达式跨点聚合的任意整数分位节点 `MetricQuantile(metric, q)` 微基准（7.53）：由 GitHub Actions 运行。
 
 覆盖 knowledge/04 4.38 节（7.53，走查 HT ~ HS）——`memcg_global_filter` 新增 frozen 节点 `MetricQuantile(metric, q)`
