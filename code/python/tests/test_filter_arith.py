@@ -432,7 +432,7 @@ def _synth_getter(point, metric):
 def test_filter_arith_pure_layer():
     """走查 GP：算术子表达式节点 / 跨指标比较的构造、求值、归一、描述与过滤纯层行为。"""
     # 1) 常量与六个模块导出同一对象
-    assert FILTER_ARITH_OPS == ("+", "-", "*", "/")
+    assert FILTER_ARITH_OPS == ("+", "-", "*", "/", "%", "**")
     assert FILTER_OPS == ("==", "!=", "<", "<=", ">", ">=")
     for op in FILTER_ARITH_OPS:
         assert op not in FILTER_OPS
@@ -481,8 +481,8 @@ def test_filter_arith_pure_layer():
 
     # 3) 构造校验与报错文案
     assert (
-        _val_err(lambda: MetricBinary("%", "kills", 1))
-        == "未知算术运算符 '%'（可选: '+', '-', '*', '/'）"
+        _val_err(lambda: MetricBinary("//", "kills", 1))
+        == "未知算术运算符 '//'（可选: '+', '-', '*', '/', '%', '**'）"
     )
     assert (
         _val_err(lambda: MetricBinary("+", "", 1))

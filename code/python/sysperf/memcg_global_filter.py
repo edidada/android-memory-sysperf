@@ -129,6 +129,24 @@
 - 六个 `filter_grid` 一行不改即获得跨点聚合（都经 `normalize_filter` / `check_filter_expr` + `filter_by_metrics`），
   六个模块同样导出 `MetricAggregate`（常量 `FILTER_AGG_FUNCS` 在 `memcg_global_filter`）；`FILTER_FUNC_ARITY` /
   `FILTER_FUNC_NAMES` / `FILTER_ARITH_OPS` / `FILTER_OPS` / 语法糖 / `MetricWhere` / `normalize_where` 旧契约不变。
+
+7.50 补齐算术表达式剩余运算符（闭合 7.47 / 7.48 / 7.49 三份报告 §6 遗留「算术表达式缺取模 / 幂 / 一元负号」）：
+- `FILTER_ARITH_OPS = ("+", "-", "*", "/", "%", "**")`：`%` 取模（右侧为 0 报 `算术表达式取模的除数不能为 0`，结果符号
+  跟随除数，如 `-4.0 % 2 == 0.0`、`-2.5 % 2 == 1.5`），`**` 幂（`_power_value`：底数 0 取负数次幂报
+  `算术表达式幂运算中底数 0 不能取负数次幂（指数 -1.0）`，负底数配非整数指数得复数报
+  `算术表达式幂运算的结果不是实数（底数 -4.0，指数 0.5）`，溢出报 `算术表达式幂运算溢出（底数 4.0，指数 1000.0）`，
+  `0.0 ** 0 == 1.0`）；`未知算术运算符` 文案的可选列表随元组一起变长（示例从 `'%'` 换成 `'//'`）；
+- frozen 节点 `MetricNeg(operand)`（一元负号）：`operand` 走 `_check_arith_operand`（7.47 报错文案不变），可套指标名 /
+  数值 / `MetricBinary` / `MetricCall` / `MetricAggregate` / 另一个 `MetricNeg` 任意嵌套；也是算术操作数（可嵌进
+  `MetricBinary` / `MetricCall` 的实参与 `MetricCompare` 两侧）；**不能直接当过滤条件**（`normalize_filter` 报
+  `算术节点 -kills 不能直接作为过滤条件，请用 MetricCompare 比较`）；
+- 求值：`_arith_value` 新增 `MetricNeg` 分支 `-_arith_value(operand, ...)`（`aggregates` 逐层透传，`-avg(kills)` 先在
+  候选点集上求 `avg(kills)` 再取负）；`_collect_arith_aggregates` 递归进 `MetricNeg.operand`；
+- 描述：`_describe_arith(MetricNeg)` → `-` + 内层描述；内层是 `MetricNeg` 或负数值时加圆括号（`-(-kills)`、`-(-2.5)`），
+  其余直接拼接（`-kills`、`-(kills + 1)`、`-abs(kills)`、`-avg(kills)`、`-2.5`）；描述只是展示用，不保证可回读优先级；
+- 写法与旧契约：六个 `filter_grid` 一行不改即支持，六个模块同样导出 `MetricNeg`；`FILTER_OPS` / 语法糖 /
+  `MetricWhere` / `normalize_where` / 7.47 ~ 7.49 其余报错文案不变（仅 `FILTER_ARITH_OPS` 元组与 `未知算术运算符`
+  的可选列表演进，旧测试随契约同步更新）。
 """
 from __future__ import annotations
 
@@ -146,8 +164,8 @@ FILTER_SUGAR_OPS = ("between", "contains", "startswith", "endswith", "regex")
 FILTER_LOGIC_KEYS = ("all", "any", "not")
 """7.43：布尔组合条件的映射写法关键字（`{"all": [...]}` AND / `{"any": [...]}` OR / `{"not": <条件>}` NOT）。"""
 
-FILTER_ARITH_OPS = ("+", "-", "*", "/")
-"""7.47：过滤表达式算术子表达式的运算符（加 / 减 / 乘 / 除），用于 `MetricBinary` 与 `MetricCompare` 的数值操作数树。"""
+FILTER_ARITH_OPS = ("+", "-", "*", "/", "%", "**")
+"""7.47：过滤表达式算术子表达式的运算符（加 / 减 / 乘 / 除），用于 `MetricBinary` 与 `MetricCompare` 的数值操作数树；7.50 追加取模 `%` 与幂 `**`（顺序即报错可选列表）。"""
 
 FILTER_FUNC_ARITY = {
     "abs": 1,
@@ -674,9 +692,10 @@ def sugar_matches(actual: Any, node: Any) -> bool:
 
 
 def _check_arith_operand(value: Any) -> None:
-    """校验算术操作数（7.47；7.48 起 `MetricCall` 也算；7.49 起 `MetricAggregate` 也算）：非空指标名 / 有限数值（`bool` 不算）/
-    `MetricBinary` / `MetricCall` / `MetricAggregate` 节点，其它一律报错（文案沿用 7.47，不列出 `MetricCall` / `MetricAggregate`）。"""
-    if isinstance(value, (MetricBinary, MetricCall, MetricAggregate)):
+    """校验算术操作数（7.47；7.48 起 `MetricCall` 也算；7.49 起 `MetricAggregate` 也算；7.50 起 `MetricNeg` 也算）：非空指标名 /
+    有限数值（`bool` 不算）/ `MetricBinary` / `MetricCall` / `MetricAggregate` / `MetricNeg` 节点，其它一律报错（文案沿用 7.47，
+    不列出 `MetricCall` / `MetricAggregate` / `MetricNeg`）。"""
+    if isinstance(value, (MetricBinary, MetricCall, MetricAggregate, MetricNeg)):
         return
     if isinstance(value, str):
         if not value:
@@ -695,15 +714,17 @@ def _check_arith_operand(value: Any) -> None:
 
 @dataclass(frozen=True)
 class MetricBinary:
-    """算术子表达式节点（7.47）：`left <op> right`，`op` ∈ `FILTER_ARITH_OPS`（`+` / `-` / `*` / `/`）。
+    """算术子表达式节点（7.47）：`left <op> right`，`op` ∈ `FILTER_ARITH_OPS`（`+` / `-` / `*` / `/`，7.50 起再加 `%` / `**`）。
 
     - `left` / `right`：算术操作数 —— 非空字符串（指标名）、有限数值（`int` / `float`，`bool` 不算）、另一个
-      `MetricBinary` 或 `MetricCall`（7.48）节点；`left` / `right` 只是描述用字段名，构造顺序是
-      `MetricBinary(op, left, right)`；
-    - 构造期报错：未知运算符 `未知算术运算符 '%'（可选: '+', '-', '*', '/'）`；空指标名
+      `MetricBinary` / `MetricCall`（7.48）/ `MetricAggregate`（7.49）/ `MetricNeg`（7.50）节点；`left` / `right` 只是
+      描述用字段名，构造顺序是 `MetricBinary(op, left, right)`；
+    - 构造期报错：未知运算符 `未知算术运算符 '//'（可选: '+', '-', '*', '/', '%', '**'）`；空指标名
       `算术表达式里的指标名必须是非空字符串，得到 ''`；`bool` `算术表达式操作数不能是 bool，得到 True`；
       `NaN` / `inf` `算术表达式操作数必须是有限数值，得到 nan`；其它类型
       `算术表达式操作数必须是指标名、数值或 MetricBinary 节点，得到 None`；
+    - 求值见 `_arith_value`：`/` 右侧为 0 报 `算术表达式除数不能为 0`，`%` 右侧为 0 报 `算术表达式取模的除数不能为 0`，
+      `**` 见 `_power_value`（0 取负数次幂 / 复数结果 / 溢出各有专属 `ValueError`）；
     - `MetricBinary` 只是数值操作数，**不能直接当过滤条件**（请用 `MetricCompare` 比较，否则 `normalize_filter`
       报 `算术节点 (kills + 1) 不能直接作为过滤条件，请用 MetricCompare 比较`）。
     """
@@ -790,14 +811,38 @@ class MetricAggregate:
 
 
 @dataclass(frozen=True)
+class MetricNeg:
+    """一元负号算术子表达式节点（7.50）：`-operand`。
+
+    - `operand`：算术操作数 —— 非空字符串（指标名）、有限数值（`int` / `float`，`bool` 不算）、`MetricBinary` /
+      `MetricCall` / `MetricAggregate` 或另一个 `MetricNeg` 节点；构造期走 `_check_arith_operand`（报错文案沿用 7.47：
+      `算术表达式里的指标名必须是非空字符串，得到 ''` / `算术表达式操作数不能是 bool，得到 True` /
+      `算术表达式操作数必须是有限数值，得到 nan` / `算术表达式操作数必须是指标名、数值或 MetricBinary 节点，得到 None`）；
+    - 语义（求值见 `_arith_value`）：先按 `operand` 求成 `float` 再取相反数（`-0.0 == 0.0` 按 Python 浮点语义，`aggregates`
+      逐层透传，`-avg(kills)` 先在候选点集上求 `avg(kills)` 再取负）；
+    - 描述（`_describe_arith`）：`-` + 内层描述；内层是 `MetricNeg` 或负数值时加圆括号（`MetricNeg(MetricNeg("kills"))`
+      → `-(-kills)`、`MetricNeg(-2.5)` → `-(-2.5)`），其余直接拼接（`-kills`、`-(kills + 1)`、`-abs(kills)`、`-avg(kills)`、
+      `-2.5`）；描述只是展示用，不保证可回读的运算优先级；
+    - `MetricNeg` 只是数值操作数，**不能直接当过滤条件**（`normalize_filter` 报
+      `算术节点 -kills 不能直接作为过滤条件，请用 MetricCompare 比较`），请放进 `MetricCompare` 的一侧。
+    """
+
+    operand: Any
+
+    def __post_init__(self) -> None:
+        _check_arith_operand(self.operand)
+
+
+@dataclass(frozen=True)
 class MetricCompare:
     """跨指标 / 算术表达式比较节点（7.47）：`left <op> right`，`op` ∈ `FILTER_OPS`（6 个比较运算符）。
 
-    - `left` / `right`：算术操作数（非空指标名 / 有限数值 / `MetricBinary` / `MetricCall` / `MetricAggregate`（7.49）），
-      校验口径与报错文案同 `MetricBinary`；字符串一律视作指标名（字符串常量比较仍用 `MetricWhere`）；未知运算符报
-      `未知比较运算符 '~'（可选: '==', '!=', '<', '<=', '>', '>='）`；
+    - `left` / `right`：算术操作数（非空指标名 / 有限数值 / `MetricBinary` / `MetricCall` / `MetricAggregate`（7.49）/
+      `MetricNeg`（7.50）），校验口径与报错文案同 `MetricBinary`；字符串一律视作指标名（字符串常量比较仍用 `MetricWhere`）；
+      未知运算符报 `未知比较运算符 '~'（可选: '==', '!=', '<', '<=', '>', '>='）`；
     - 求值见 `_compare_matches`：两侧各按 `_arith_value` 取成 `float` 后按 `op` 比较；指标取值为 `None` / `bool` /
-      非数值 / `NaN`、`/` 右侧为 0 都抛 `ValueError`（`算术表达式除数不能为 0`）；
+      非数值 / `NaN`、`/` 右侧为 0（`算术表达式除数不能为 0`）、`%` 右侧为 0（`算术表达式取模的除数不能为 0`）、
+      `**` 非法（见 `_power_value`）都抛 `ValueError`；
     - 可作为 `normalize_filter` / `check_filter_expr` 的表达式（原样返回），并放进 `all` / `any` / `not` 与序列任意嵌套。
     """
 
@@ -821,13 +866,16 @@ def _arith_value(
     metric_getter: Callable[[Any, str], Any],
     aggregates: Optional[Mapping[MetricAggregate, float]] = None,
 ) -> float:
-    """求算术操作数在 `point` 上的数值（7.47；7.48 起支持 `MetricCall`；7.49 起支持 `MetricAggregate`）。
+    """求算术操作数在 `point` 上的数值（7.47；7.48 起支持 `MetricCall`；7.49 起支持 `MetricAggregate`；7.50 起支持 `MetricNeg`）。
 
     - `MetricAggregate`：从 `aggregates`（候选点集上由 `compute_aggregates` 预先求出的 `节点 → float`）取值，不依赖
       `point`；没有求值上下文（`aggregates is None` 或不含该节点）报
       `聚合函数 avg(kills) 需要在候选点集上求值（请通过 filter_by_metrics / compute_aggregates 使用）`；
     - `MetricCall`：交给 `_call_value`（实参先左后右求值，左侧报错优先，再按函数名计算；`aggregates` 逐层透传）；
-    - `MetricBinary`：先求左再求右（左操作数的报错优先），`/` 且右侧数值 == 0 报 `算术表达式除数不能为 0`；
+    - `MetricNeg`：先按 `operand` 求成 `float` 再取相反数（7.50；`aggregates` 逐层透传，`-avg(kills)` 先求聚合再取负）；
+    - `MetricBinary`：先求左再求右（左操作数的报错优先），`/` 且右侧数值 == 0 报 `算术表达式除数不能为 0`；`%` 且右侧
+      数值 == 0 报 `算术表达式取模的除数不能为 0`（结果符号跟随除数）；`**` 交给 `_power_value`（0 取负数次幂 /
+      复数结果 / 溢出各有专属 `ValueError`）；
     - `str`（指标名）：经 `metric_getter` 取实际值；`None` → `指标 '...' 在该点为 None，不能用于算术表达式`；
       `bool` → `指标 '...' 的取值 True 是 bool，不能用算术表达式`；非数值 →
       `指标 '...' 的取值 'x' 不是数值，不能用算术表达式`；`NaN` → `指标 '...' 在该点为 NaN，不能用于算术表达式`；
@@ -842,6 +890,8 @@ def _arith_value(
         return aggregates[operand]
     if isinstance(operand, MetricCall):
         return _call_value(operand, point, metric_getter, aggregates)
+    if isinstance(operand, MetricNeg):
+        return -_arith_value(operand.operand, point, metric_getter, aggregates)
     if isinstance(operand, MetricBinary):
         left = _arith_value(operand.left, point, metric_getter, aggregates)
         right = _arith_value(operand.right, point, metric_getter, aggregates)
@@ -851,9 +901,15 @@ def _arith_value(
             return left - right
         if operand.op == "*":
             return left * right
-        if right == 0:
-            raise ValueError("算术表达式除数不能为 0")
-        return left / right
+        if operand.op == "/":
+            if right == 0:
+                raise ValueError("算术表达式除数不能为 0")
+            return left / right
+        if operand.op == "%":
+            if right == 0:
+                raise ValueError("算术表达式取模的除数不能为 0")
+            return left % right
+        return _power_value(left, right)
     if isinstance(operand, str):
         actual = metric_getter(point, operand)
         if actual is None:
@@ -866,6 +922,35 @@ def _arith_value(
             raise ValueError(f"指标 {operand!r} 在该点为 NaN，不能用于算术表达式")
         return float(actual)
     return float(operand)
+
+
+def _power_value(base: float, exp: float) -> float:
+    """计算幂运算 `base ** exp` 并拦截三类非法结果（7.50，由 `_arith_value` 的 `**` 分支调用）。
+
+    - 底数 0 取负数次幂（Python 抛 `ZeroDivisionError`）→ `算术表达式幂运算中底数 0 不能取负数次幂（指数 -1.0）`；
+    - 负底数配非整数指数（Python 得 `complex`）→ `算术表达式幂运算的结果不是实数（底数 -4.0，指数 0.5）`；
+    - 溢出（`OverflowError` 或结果 `inf`）→ `算术表达式幂运算溢出（底数 4.0，指数 1000.0）`；
+    其余返回 `float(base ** exp)`（`0.0 ** 0 == 1.0`、`(-1.0) ** 2 == 1.0` 按 Python 语义）。
+    """
+    try:
+        result = base ** exp
+    except ZeroDivisionError:
+        raise ValueError(
+            f"算术表达式幂运算中底数 0 不能取负数次幂（指数 {exp!r}）"
+        ) from None
+    except OverflowError:
+        raise ValueError(
+            f"算术表达式幂运算溢出（底数 {base!r}，指数 {exp!r}）"
+        ) from None
+    if isinstance(result, complex):
+        raise ValueError(
+            f"算术表达式幂运算的结果不是实数（底数 {base!r}，指数 {exp!r}）"
+        )
+    if isinstance(result, float) and not math.isfinite(result):
+        raise ValueError(
+            f"算术表达式幂运算溢出（底数 {base!r}，指数 {exp!r}）"
+        )
+    return float(result)
 
 
 def _call_value(
@@ -960,7 +1045,7 @@ def _aggregate_value(
 
 
 def _collect_arith_aggregates(operand: Any, out: List[MetricAggregate]) -> None:
-    """按先左后右顺序收集算术操作数里的 `MetricAggregate`（去重、保持首次出现的顺序，7.49）。"""
+    """按先左后右顺序收集算术操作数里的 `MetricAggregate`（去重、保持首次出现的顺序，7.49；7.50 起递归进 `MetricNeg.operand`）。"""
     if isinstance(operand, MetricAggregate):
         if operand not in out:
             out.append(operand)
@@ -970,6 +1055,8 @@ def _collect_arith_aggregates(operand: Any, out: List[MetricAggregate]) -> None:
     elif isinstance(operand, MetricCall):
         for arg in operand.args:
             _collect_arith_aggregates(arg, out)
+    elif isinstance(operand, MetricNeg):
+        _collect_arith_aggregates(operand.operand, out)
 
 
 def _collect_aggregates(node: Any, out: List[MetricAggregate]) -> None:
@@ -1033,13 +1120,21 @@ def _compare_matches(
 
 
 def _describe_arith(node: Any) -> str:
-    """算术操作数文案（7.47；7.48 起含 `MetricCall`；7.49 起含 `MetricAggregate`）：指标名原样、数值用 `repr`、
+    """算术操作数文案（7.47；7.48 起含 `MetricCall`；7.49 起含 `MetricAggregate`；7.50 起含 `MetricNeg`）：指标名原样、数值用 `repr`、
     `MetricBinary` → `(左 op 右)`（嵌套二元子式自己带括号）、`MetricCall` → `名(参1, 参2, ...)`（实参按 `_describe_arith`
-    各自描述）、`MetricAggregate` → `名(指标)`（如 `avg(kills)`、`count(nil)`）。"""
+    各自描述）、`MetricAggregate` → `名(指标)`（如 `avg(kills)`、`count(nil)`）、`MetricNeg` → `-` + 内层描述（内层是
+    `MetricNeg` 或负数值时加圆括号：`-(-kills)`、`-(-2.5)`，其余直接拼接：`-kills`、`-(kills + 1)`、`-abs(kills)`、`-avg(kills)`）。"""
     if isinstance(node, MetricAggregate):
         return f"{node.name}({node.metric})"
     if isinstance(node, MetricCall):
         return f"{node.name}({', '.join(_describe_arith(arg) for arg in node.args)})"
+    if isinstance(node, MetricNeg):
+        inner = _describe_arith(node.operand)
+        if isinstance(node.operand, MetricNeg) or (
+            isinstance(node.operand, (int, float)) and repr(node.operand).startswith("-")
+        ):
+            return f"-({inner})"
+        return f"-{inner}"
     if isinstance(node, MetricBinary):
         return f"({_describe_arith(node.left)} {node.op} {_describe_arith(node.right)})"
     if isinstance(node, str):
@@ -1122,7 +1217,7 @@ def _normalize_filter(where: Any, depth: int) -> Optional[Any]:
         return where
     if isinstance(where, MetricCompare):
         return where
-    if isinstance(where, (MetricBinary, MetricCall)):
+    if isinstance(where, (MetricBinary, MetricCall, MetricNeg)):
         raise ValueError(
             f"算术节点 {_describe_arith(where)} 不能直接作为过滤条件，请用 MetricCompare 比较"
         )
@@ -1182,6 +1277,9 @@ def normalize_filter(where: Any) -> Optional[Any]:
 
     7.49 起 `MetricAggregate` 不能直接当条件（或放进 `all` / `any` / 序列），报
     `聚合节点 avg(kills) 不能直接作为过滤条件，请用 MetricCompare 比较`。
+
+    7.50 起 `MetricNeg`（一元负号）同样不能直接当条件（或放进 `all` / `any` / 序列），报
+    `算术节点 -kills 不能直接作为过滤条件，请用 MetricCompare 比较`。
     """
     return _normalize_filter(where, 0)
 
@@ -1193,7 +1291,8 @@ def check_filter_expr(where: Any) -> Any:
     `ValueError("filter_grid 至少需要一个指标条件（where）")`；否则返回归一后的表达式节点
     （`MetricWhere` / `MetricNot` / `MetricAll` / `MetricAny`，7.45 起含五个语法糖节点，7.47 起含 `MetricCompare`）；
     直接传 `MetricBinary` / `MetricCall` 报 `算术节点 ... 不能直接作为过滤条件，请用 MetricCompare 比较`；
-    7.49 起直接传 `MetricAggregate` 报 `聚合节点 ... 不能直接作为过滤条件，请用 MetricCompare 比较`。
+    7.49 起直接传 `MetricAggregate` 报 `聚合节点 ... 不能直接作为过滤条件，请用 MetricCompare 比较`；
+    7.50 起直接传 `MetricNeg` 报 `算术节点 ... 不能直接作为过滤条件，请用 MetricCompare 比较`。
     """
     expr = normalize_filter(where)
     if expr is None:
@@ -1247,6 +1346,8 @@ def describe_filter(node: Any) -> str:
       `abs((kills - 1))`、`clamp((kills + steps), 0, 10)`、`max(min(a, b), abs(c))`）；
     - 7.49 `MetricAggregate`：`_describe_arith` 写成 `名(指标)`（如 `kills > avg(kills)`、`(kills - avg(kills)) >= 1`、
       `clamp(kills, 0, floor(steps)) == 2`）；
+    - 7.50 `MetricNeg`：`_describe_arith` 写成 `-` + 内层描述（如 `-kills <= -2`、`-(kills + 1) >= 0`、`-(-kills) == 2`、
+      `-abs(kills) >= 0`、`-avg(kills) < 0`、`-(-2.5) > 0`），`%` / `**` 仍按 `MetricBinary` 写成 `(kills % 2)`、`(steps ** 2)`；
     - 平铺条件（叶子或叶子组成的 `MetricAll`）的输出与 `describe_where` 逐字符一致。
     """
     expr = normalize_filter(node)

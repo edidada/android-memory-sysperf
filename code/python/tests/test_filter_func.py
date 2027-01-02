@@ -450,7 +450,7 @@ def test_filter_func_pure_layer():
         "max": 2,
         "clamp": 3,
     }
-    assert FILTER_ARITH_OPS == ("+", "-", "*", "/")
+    assert FILTER_ARITH_OPS == ("+", "-", "*", "/", "%", "**")
     assert FILTER_OPS == ("==", "!=", "<", "<=", ">", ">=")
     assert mgf.FILTER_FUNC_NAMES == FILTER_FUNC_NAMES
     assert mgf.FILTER_FUNC_ARITY is FILTER_FUNC_ARITY

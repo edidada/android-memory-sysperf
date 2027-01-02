@@ -476,7 +476,7 @@ def test_agg_filter_pure_layer():
     assert FILTER_AGG_FUNCS == ("min", "max", "sum", "avg", "count")
     assert FILTER_FUNC_NAMES == ("abs", "round", "floor", "ceil", "sqrt", "min", "max", "clamp")
     assert FILTER_FUNC_ARITY["clamp"] == 3
-    assert FILTER_ARITH_OPS == ("+", "-", "*", "/")
+    assert FILTER_ARITH_OPS == ("+", "-", "*", "/", "%", "**")
     assert FILTER_OPS == ("==", "!=", "<", "<=", ">", ">=")
     assert mgf.FILTER_AGG_FUNCS is FILTER_AGG_FUNCS
     for mod in (
