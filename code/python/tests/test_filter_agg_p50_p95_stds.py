@@ -545,7 +545,7 @@ def test_p50_p95_stds_pure_layer():
             _val_err(lambda n=node: mgf.normalize_filter([n]))
             == f"指标条件元组必须是 (metric, op, value) 三元组，得到 {[node]!r}"
         )
-        assert mgf.check_filter_expr(MetricCompare(n, ">=", 1)) == MetricCompare(n, ">=", 1)
+        assert mgf.check_filter_expr(MetricCompare(node, ">=", 1)) == MetricCompare(node, ">=", 1)
 
     # 5) 描述
     assert describe_filter(MetricCompare(MetricAggregate("p50", "kills"), ">=", 1)) == "p50(kills) >= 1"
