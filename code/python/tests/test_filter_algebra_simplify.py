@@ -1084,10 +1084,18 @@ def test_algebra_simplify_on_global_whatif_and_report():
     assert _ids(got_all.rows) == all_rows
     assert got_all.lmkd_kill_timeout_ms == (0, 1_000, 2_000)
 
-    # 5) 聚合输入化简 + 链式：avg_by((LOW, PROTECT), blocked * 1) >= 2 → 行 1 / 2（组均值 5/3）
+    # 5) 聚合输入化简 + 链式：块内 3 行同属 (500, True) 一组 → 均值 5/3 < 2，
+    #    聚合值本身 >= 2 为空（空结果文案回显化简后的输入 blocked * 1 → blocked）；
+    #    blocked >= avg_by((LOW, PROTECT), blocked * 1) → 行 1 / 2（2 / 3 ≥ 5/3，行 0 的 0 被滤掉）
     raw_di = MetricGroupAggregate("avg_by", axes_di, MetricBinary("*", "lmkd_blocked_steps", 1))
     assert fold_constants(raw_di) == MetricGroupAggregate("avg_by", axes_di, "lmkd_blocked_steps")
-    ge_rep = rep.filter_grid(MetricCompare(raw_di, ">=", 2))
+    assert describe_filter(MetricCompare(raw_di, ">=", 2)) == (
+        "avg_by((link.low_kb, link.protect_low), lmkd_blocked_steps) >= 2"
+    )
+    assert _val_err(lambda: rep.filter_grid(MetricCompare(raw_di, ">=", 2))) == (
+        "按指标条件 avg_by((link.low_kb, link.protect_low), lmkd_blocked_steps) >= 2 过滤后没有任何行（当前子报告共 3 行）"
+    )
+    ge_rep = rep.filter_grid(MetricCompare("lmkd_blocked_steps", ">=", raw_di))
     assert len(ge_rep) == 2
     assert _ids(ge_rep.rows) == (id(R[1]), id(R[2]))
     assert ge_rep.lmkd_kill_timeout_ms == (1_000, 2_000)

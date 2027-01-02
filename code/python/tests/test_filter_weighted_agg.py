@@ -101,6 +101,7 @@ from sysperf.memcg_global_filter import (
     compute_aggregates,
     describe_filter,
     filter_by_metrics,
+    fold_constants,
     nearest_rank_percentile,
     normalize_filter,
 )
@@ -533,10 +534,16 @@ def _names(points):
 
 
 def _weighted_val(node, points):
-    """在 points 上求单个 `MetricWeighted` 节点的值（经 compute_aggregates）。"""
-    got = compute_aggregates(MetricCompare(node, ">=", 0), points, metric_getter=_synth_getter)
-    assert list(got) == [node]
-    return got[node]
+    """在 points 上求单个 `MetricWeighted` 节点的值（经 compute_aggregates）。
+
+    7.61 起归一含含指标名的代数化简（如权重 `steps * 0 → 0.0`），`compute_aggregates`
+    的键是化简后的节点：先经 `fold_constants` 求期望键（未变化时就是原节点）。
+    """
+    expr = MetricCompare(node, ">=", 0)
+    expected = fold_constants(expr).left
+    got = compute_aggregates(expr, points, metric_getter=_synth_getter)
+    assert list(got) == [expected]
+    return got[expected]
 
 
 def test_weighted_agg_pure_layer():
