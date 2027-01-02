@@ -43,7 +43,7 @@
   `compress_ms > q50` → 行 7 / 11、`>= q90` → 行 7 / 11、`>= q95` → 仅行 7、`== q80` → 除行 7 / 11 外 10 行、空结果 / 未知指标 / 原报告不变；
 - HS 整机联动两层：CP 2×2 `lmkd_kills > q50` → 前两点、`>= q50` 全留、`>= q75` → 前两点、`<= q25` → 后两点、
   `lmkd_blocked_steps >= q90` → 后两点、`> q50` → 后两点、`>= q50` → 点 1 / 2 / 3、`<= q25` → 仅 (800, 0)、
-  `lmkd_kills >= quantile(lmkd_kills, 25) + 1` → 前两点、criteria 子集 `kills >= q50` → 仅 (800, 1000)、`>= q25` → 全 2 点、
+  `lmkd_kills >= quantile(lmkd_kills, 25) + 1` → 前两点、criteria 子集 `kills >= q75`（2.0）→ 仅 (800, 1000)、`>= q25`（1.0）→ 全 2 点、
   空结果 / `first_under_min_step` 的 `None` 报错 / 未知指标 / `[]` / 原网格不变；DI 3 行报告 `lmkd_kills >= q50` → 行 0 / 1、
   `> q50` 空、`<= q25` → 行 2、`lmkd_blocked_steps >= q75` → 行 2、`>= q50` → 行 1 / 2、`<= q25` → 行 0、链式 `>= q50` → 仅行 1、
   链式单行 `>= q75` → 行 1 仍在、链式空结果文案、原报告空结果 / 未知指标 / `first_under_min_step` / `[]`、原报告不变。
@@ -1486,10 +1486,10 @@ def test_quantile_node_filter_on_global_whatif_and_report():
     assert combo.axis_values == {MIN_ADJ: (800,), TIMEOUT: (0, 1_000)}
     assert combo.values("lmkd_kills") == [2, 2]
 
-    # 4) criteria 子集重算：TIMEOUT=1000 子集 kills [2, 1]（排序 [1, 2]）→ q50（rank 2 → 2.0）-> 仅 (800, 1000)；
+    # 4) criteria 子集重算：TIMEOUT=1000 子集 kills [2, 1]（排序 [1, 2]）→ q75（rank 2 → 2.0）-> 仅 (800, 1000)；
     #    q25（rank 1 → 1.0）→ 全 2 点
     sliced = res.filter_grid(
-        MetricCompare("lmkd_kills", ">=", MetricQuantile("lmkd_kills", 50)), criteria={TIMEOUT: 1000}
+        MetricCompare("lmkd_kills", ">=", MetricQuantile("lmkd_kills", 75)), criteria={TIMEOUT: 1000}
     )
     assert _ids(sliced.points) == (id(pts[1]),)
     assert sliced.axis_values == {MIN_ADJ: (800,), TIMEOUT: (1_000,)}
