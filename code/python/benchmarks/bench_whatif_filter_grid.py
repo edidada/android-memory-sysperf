@@ -7,7 +7,7 @@
   [50.0, 300.0]`，4 点，`kills [1, 0, 0, 0]` / `reclaimed_file_kb [600, 600, 800, 800]` /
   `backpressure_steps [0, 0, 2, 2]` / `first_kill_step [2, None, None, None]`）；200 轮 × 4 次
   `lmkd_whatif.WhatIfResult.filter_grid`：`MetricWhere("kills", ">=", 1)`（1 点）/ 双条件三元组
-  `[reclaimed_file_kb >= 800, backpressure_steps == 2]`（2 点）/ `MetricWhere("first_kill_step", "!=", None)`
+  `[reclaimed_file_kb >= 800, backpressure_steps == 2]`（2 点）/ `MetricWhere("first_kill_step", "==", None)`
   （3 点）/ 混写 `[MetricWhere("kills", "==", 0), {"metric": "backpressure_steps", "op": ">=", "value": 1}]`
   （2 点）：断言点对象逐 id 复用保序、axis_values 收窄与参照一致、每次返回新对象、原网格 4 点不变；
 - whatif_filter_grid_memcg：走查 O 6 点网格（`group.bg.high_kb [0, 1000, 1600] × memcg.zram_limit_kb
@@ -246,7 +246,7 @@ def _row_ids(report) -> tuple[int, ...]:
 
 
 def bench_whatif_filter_grid_lmkd() -> None:
-    """走查 D 4 点网格 200 轮：每轮 4 次 filter_grid（kills>=1 / 双条件 / first_kill_step!=None / MetricWhere+映射混写）。"""
+    """走查 D 4 点网格 200 轮：每轮 4 次 filter_grid（kills>=1 / 双条件 / first_kill_step==None / MetricWhere+映射混写）。"""
     grid = _grid_d()
     assert len(grid) == 4
     assert grid.axis_names == (SOME, THRASH)
@@ -260,7 +260,7 @@ def bench_whatif_filter_grid_lmkd() -> None:
     pair_ref = grid.filter_grid(
         [("reclaimed_file_kb", ">=", 800), ("backpressure_steps", "==", 2)]
     )
-    none_ref = grid.filter_grid(MetricWhere("first_kill_step", "!=", None))
+    none_ref = grid.filter_grid(MetricWhere("first_kill_step", "==", None))
     mixed_ref = grid.filter_grid(
         [
             MetricWhere("kills", "==", 0),
@@ -297,8 +297,8 @@ def bench_whatif_filter_grid_lmkd() -> None:
         assert res is not pair_ref
         assert _point_ids(res) == pair_ids
         assert len(res) == 2
-        # 3) 派生指标：first_kill_step != None（P1 / P2 / P3）
-        res = grid.filter_grid(MetricWhere("first_kill_step", "!=", None))
+        # 3) 派生指标：first_kill_step == None（P1 / P2 / P3）
+        res = grid.filter_grid(MetricWhere("first_kill_step", "==", None))
         assert res is not none_ref
         assert _point_ids(res) == none_ids
         assert len(res) == 3
