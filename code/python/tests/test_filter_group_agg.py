@@ -88,6 +88,7 @@ from sysperf.memcg_global_filter import (
     MetricCall,
     MetricCompare,
     MetricGroupAggregate,
+    MetricGroupQuantile,
     MetricGroupWeighted,
     MetricNeg,
     MetricNot,

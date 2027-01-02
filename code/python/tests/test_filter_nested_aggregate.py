@@ -417,7 +417,8 @@ def _agg_map(expr, points, **kwargs):
 
 def _node_val(node, points, **kwargs):
     got = _agg_map(MetricCompare(node, ">=", 0), points, **kwargs)
-    assert list(got) == [node]
+    # 7.64：`compute_aggregates` 按键的后序收集顺序返回（内层聚合在前、`node` 总在最后）
+    assert list(got) and list(got)[-1] == node
     return got[node]
 
 
@@ -666,10 +667,12 @@ def test_nested_aggregate_pure_layer():
         ("Y", 2): 22 / 3,
     }
     assert _node_val(MetricQuantile(qg, 50), pts) == 8.0
+    # quantile_by(h, avg_by(g, kills), 50)：h = 1 组 [6, 6, 22/3, 22/3] 最近秩 rank=(50*4+99)//100=2 → 6.0；
+    # h = 2 组 [6, 22/3] 最近秩 rank=(50*2+99)//100=1 → 6.0（取较小者，不是 22/3）
     qhg = MetricGroupQuantile("h", G, 50)
-    assert _node_val(qhg, pts) == {1: 6.0, 2: 22 / 3}
+    assert _node_val(qhg, pts) == {1: 6.0, 2: 6.0}
     assert _node_val(MetricAggregate("min", qhg), pts) == 6.0
-    assert _node_val(MetricAggregate("max", qhg), pts) == 22 / 3
+    assert _node_val(MetricAggregate("max", qhg), pts) == 6.0
 
     # 12) 空候选点集 / 无 aggregates 上下文 / 有表无轴
     empty_err = _val_err(
@@ -852,9 +855,10 @@ def test_nested_aggregate_on_walkthrough_d_lmkd():
     assert _val_err(
         lambda: res.filter_grid(MetricCompare(MetricWeighted("wavg", g_thrash_steps, zero_w), ">=", 0.0))
     ) == "加权聚合 'wavg' 的权重之和为 0，无法求加权平均"
-    # 分组分位再进外层分组分位：g_some_steps = {40.0: 0.0, 6.0: 2.0} → quantile_by(THRASH, g_some_steps, 50) 恒 2.0
+    # 分组分位再进外层分组分位：g_some_steps 逐点 [0.0, 0.0, 2.0, 2.0]，按 THRASH（每组各含一个 0.0 与一个 2.0）
+    # 组内 [0.0, 2.0] 的 q50 最近秩 rank=(50*2+99)//100=1 → 0.0，故 quantile_by(THRASH, g_some_steps, 50) 恒 0.0
     g_thrash_quant = MetricGroupQuantile(THRASH, g_some_steps, 50)
-    got_q = res.filter_grid(MetricCompare(g_thrash_quant, "==", 2.0))
+    got_q = res.filter_grid(MetricCompare(g_thrash_quant, "==", 0.0))
     assert _ids(got_q.points) == all_ids
     # 外层分组加权分位（权重 reclaimed_file_kb 全为正）：wquantile_by(SOME, avg_by(THRASH, steps), reclaimed_file_kb, 50) 恒 1.0
     wq = MetricGroupWeightedQuantile(SOME, g_thrash_steps, "reclaimed_file_kb", 50)
@@ -1119,7 +1123,8 @@ def _report_table(node, pairs, getter, axis_getter):
         metric_getter=getter,
         axis_getter=axis_getter,
     )
-    assert list(got) == [node]
+    # 7.64：嵌套聚合键按后序返回（内层分组节点在前、外层 `node` 在最后）
+    assert list(got) and list(got)[-1] == node
     return got[node]
 
 

@@ -13,8 +13,8 @@
   300 轮 × 4 次 `lmkd_whatif.WhatIfResult.filter_grid`：
   `avg_by(SOME, kills) > quantile(avg_by(SOME, kills), 50)`（P0 / P1，组值 0.5 > 0.0）、
   `max(avg_by(SOME, kills)) >= 0.5`（全 4 点，标量常量）、
-  `quantile_by(THRASH, avg_by(SOME, kills), 50) >= 0.5`（P0 / P1）、
-  `avg_by(SOME, avg_by(THRASH, kills)) >= 0.5`（P0 / P1），每轮留 2+4+2+2 = 10 点；
+  `quantile_by(SOME, avg_by(THRASH, kills), 50) >= 0.0`（恒 0.0 → 全 4 点）、
+  `avg_by(SOME, avg_by(THRASH, kills)) >= 0.25`（恒 0.25 → 全 4 点），每轮留 2+4+4+4 = 14 点；
 - nested_memcg：走查 O 6 点（`free_kb [2 700, 2 700, 2 900, 3 350, 2 900, 3 200]`）与走查 P 6 点（`free_kb [3 250,
   3 375, 3 450, 3 475, 3 250, 3 375]`）；250 轮 × 4 次 `memcg_whatif.MemcgWhatIfResult.filter_grid`：
   O `avg_by(BG_HIGH, free_kb) >= max(avg_by(BG_HIGH, free_kb))`（O2 / O3，3125 组）、
@@ -30,8 +30,8 @@
 - nested_pure：合成 6 点表（`g = X(a / b / e)、Y(c / d / f)`、`h = 1(a / c / e / f)、2(b / d)`；
   `kills [4, 8, 10, 9, 6, 3]`、`steps [2, 4, 2, 4, 2, 4]`）；800 轮 × 12 次调用：
   4 次 `filter_by_metrics`（`avg_by(g, kills) >= max(avg_by(g, kills))` → c / d / f、
-  `quantile(avg_by((g, h), kills), 50) >= 6.5` → b / c / d / f、`min_by(h, kills) >= 6.0` → b / d、
-  `avg_by((g, h), kills) >= 8.0` → b / d，每轮留 3+4+2+2 = 11 点）+
+  `quantile(avg_by((g, h), kills), 50) >= 6.5` → 全 6 点、`min_by(h, kills) >= 6.0` → b / d、
+  `avg_by((g, h), kills) >= 8.0` → b / d，每轮留 3+6+2+2 = 13 点）+
   4 次 `fold_constants`（`avg(avg_by(g, kills + 0))` → `avg(avg_by(g, kills))`、
   `quantile(quantile_by(g, kills * 1, 90), 50)` → `quantile(quantile_by(g, kills, 90), 50)`、
   `wavg(-(-avg_by(g, kills)), abs(-steps))` → `wavg(avg_by(g, kills), abs(steps))`、
@@ -40,7 +40,7 @@
   `wavg(avg_by(g, kills), steps) >= 6.5` → `wavg(avg_by(g, kills), steps) >= 6.5`）+
   2 次 `normalize_filter`（`avg(avg_by(g, abs(-kills))) >= 5` → `avg(avg_by(g, abs(kills))) >= 5`、
   `quantile(quantile_by(g, kills + 0, 50), 90) >= 5` → `quantile(quantile_by(g, kills, 50), 90) >= 5`），
-  共 9 600 次调用、每轮留 11 点、合计 8 800 保留点。
+  共 9 600 次调用、每轮留 13 点、合计 10 400 保留点。
 
 用法（在 code/python 目录下）:
     python benchmarks/bench_filter_nested_aggregate.py
@@ -330,8 +330,8 @@ def bench_nested_lmkd() -> None:
     thrash_kills = MetricGroupAggregate("avg_by", THRASH, "kills")
     w_q50 = MetricCompare(some_kills, ">", MetricQuantile(some_kills, 50))
     w_max = MetricCompare(MetricAggregate("max", some_kills), ">=", 0.5)
-    w_qq = MetricCompare(MetricGroupQuantile(THRASH, some_kills, 50), ">=", 0.5)
-    w_nest = MetricCompare(MetricGroupAggregate("avg_by", SOME, thrash_kills), ">=", 0.5)
+    w_qq = MetricCompare(MetricGroupQuantile(SOME, thrash_kills, 50), ">=", 0.0)
+    w_nest = MetricCompare(MetricGroupAggregate("avg_by", SOME, thrash_kills), ">=", 0.25)
 
     assert describe_filter(w_q50) == (
         "avg_by(backpressure.some_threshold, kills) > "
@@ -339,16 +339,16 @@ def bench_nested_lmkd() -> None:
     )
     assert describe_filter(w_max) == "max(avg_by(backpressure.some_threshold, kills)) >= 0.5"
     assert describe_filter(w_qq) == (
-        "quantile_by(lmkd.thrashing_limit, avg_by(backpressure.some_threshold, kills), 50) >= 0.5"
+        "quantile_by(backpressure.some_threshold, avg_by(lmkd.thrashing_limit, kills), 50) >= 0.0"
     )
     assert describe_filter(w_nest) == (
-        "avg_by(backpressure.some_threshold, avg_by(lmkd.thrashing_limit, kills)) >= 0.5"
+        "avg_by(backpressure.some_threshold, avg_by(lmkd.thrashing_limit, kills)) >= 0.25"
     )
     expect = {
         id(w_q50): (0, 1),
         id(w_max): (0, 1, 2, 3),
-        id(w_qq): (0, 1),
-        id(w_nest): (0, 1),
+        id(w_qq): (0, 1, 2, 3),
+        id(w_nest): (0, 1, 2, 3),
     }
     wheres = (w_q50, w_max, w_qq, w_nest)
     for w in wheres:
@@ -372,7 +372,7 @@ def bench_nested_lmkd() -> None:
 
     elapsed = (time.perf_counter() - start) * 1000.0
     assert calls_total == 4 * LMKD_ROUNDS == 1200
-    assert kept_total == (2 + 4 + 2 + 2) * LMKD_ROUNDS == 3000
+    assert kept_total == (2 + 4 + 4 + 4) * LMKD_ROUNDS == 4200
     assert len(res) == 4
     assert _ids(res.points) == all_ids
     assert res.values("kills") == original_kills == [1, 0, 0, 0]
@@ -382,9 +382,9 @@ def bench_nested_lmkd() -> None:
         f"avg {elapsed / LMKD_ROUNDS:.4f} ms/round; "
         "wheres: avg_by(SOME, kills) > quantile(avg_by(SOME, kills), 50) → P0 / P1, "
         "max(avg_by(SOME, kills)) >= 0.5 → all 4, "
-        "quantile_by(THRASH, avg_by(SOME, kills), 50) >= 0.5 → P0 / P1, "
-        "avg_by(SOME, avg_by(THRASH, kills)) >= 0.5 → P0 / P1; "
-        f"kept points per round=2+4+2+2=10, total kept={kept_total}, total calls={calls_total}"
+        "quantile_by(SOME, avg_by(THRASH, kills), 50) >= 0.0 → all 4, "
+        "avg_by(SOME, avg_by(THRASH, kills)) >= 0.25 → all 4; "
+        f"kept points per round=2+4+4+4=14, total kept={kept_total}, total calls={calls_total}"
     )
     check_budget("nested_lmkd", elapsed, LMKD_BUDGET_MS, detail)
 
@@ -562,7 +562,7 @@ def bench_nested_pure() -> None:
     f4 = MetricCompare(GH, ">=", 8.0)
 
     assert keep(f1) == (c, d, f)
-    assert keep(f2) == (b, c, d, f)
+    assert keep(f2) == all_six
     assert keep(f3) == (b, d)
     assert keep(f4) == (b, d)
 
@@ -612,7 +612,7 @@ def bench_nested_pure() -> None:
         assert kept == (c, d, f)
         kept_total += len(kept)
         kept = keep(f2)
-        assert kept == (b, c, d, f)
+        assert kept == all_six
         kept_total += len(kept)
         kept = keep(f3)
         assert kept == (b, d)
@@ -635,14 +635,14 @@ def bench_nested_pure() -> None:
 
     elapsed = (time.perf_counter() - start) * 1000.0
     assert calls_total == 12 * PURE_ROUNDS == 9600
-    assert kept_total == 11 * PURE_ROUNDS == 8800
+    assert kept_total == 13 * PURE_ROUNDS == 10400
     assert len(points) == 6
     assert [p.summary["kills"] for p in points] == original_kills == [4, 8, 10, 9, 6, 3]
     assert keep(f1) == (c, d, f) and len(all_six) == 6
     detail = (
         f"{PURE_ROUNDS} iterations × 12 calls, avg {elapsed / PURE_ROUNDS:.4f} ms/round; "
         "filter_by_metrics=4 (avg_by(g, kills) >= max(avg_by(g, kills)) → c / d / f, "
-        "quantile(avg_by((g, h), kills), 50) >= 6.5 → b / c / d / f, "
+        "quantile(avg_by((g, h), kills), 50) >= 6.5 → all 6, "
         "min_by(h, kills) >= 6.0 → b / d, avg_by((g, h), kills) >= 8.0 → b / d); "
         "fold_constants=4 (avg(avg_by(g, kills + 0)) → avg(avg_by(g, kills)), "
         "quantile(quantile_by(g, kills * 1, 90), 50) → quantile(quantile_by(g, kills, 90), 50), "
@@ -651,7 +651,7 @@ def bench_nested_pure() -> None:
         "describe_filter=2 (avg_by(g, kills) >= max(avg_by(g, kills)), wavg(avg_by(g, kills), steps) >= 6.5); "
         "normalize_filter=2 (avg(avg_by(g, abs(-kills))) >= 5 → avg(avg_by(g, abs(kills))) >= 5, "
         "quantile(quantile_by(g, kills + 0, 50), 90) >= 5 → quantile(quantile_by(g, kills, 50), 90) >= 5); "
-        f"kept points per round=3+4+2+2=11, total kept={kept_total}, total calls={calls_total}"
+        f"kept points per round=3+6+2+2=13, total kept={kept_total}, total calls={calls_total}"
     )
     check_budget("nested_pure", elapsed, PURE_BUDGET_MS, detail)
 
