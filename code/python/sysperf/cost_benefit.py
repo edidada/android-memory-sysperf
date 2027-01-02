@@ -54,6 +54,10 @@
   `whatif_query.score`（与 `lmkd_whatif` / `memcg_whatif` / `memcg_cost_benefit` 同一份实现，报错文案与边界一致，
   见 knowledge/12 7.15 节及其补记）；
 - `report.grid` 仍是 `WhatIfResult`，可继续用 `marginal` / `pivot` / `pivot3` 查主效应与交互。
+- 7.42 新增 `CostBenefitReport.filter_grid(where)`：按行级派生指标（`CostBenefitRow` 数值字段 / 属性，与
+  `_row_metric` 同口径）AND 过滤出子报告——`rows` 与 `grid.points` 按 1:1 逐 id 复用，`grid.axis_values` 与
+  `REPORT_FIELD_AXES` 对应的轴元组属性收窄，空 `where` / 空结果 / 未知指标 / 非数值字段各有 `ValueError`
+  （见 knowledge/04 4.27 节）。
 
 约束（`ValueError`）：`base.psi_backpressure` 与 `base.swap_cost` 必须都已设置；各取值序列不能为空；
 点数上限沿用 `lmkd_whatif.run_grid` 的 `max_points`（默认 256），非法组合以 `参数组合 {...} 非法:` 报出。
@@ -61,10 +65,17 @@
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from .lmkd_whatif import WhatIfPoint, WhatIfResult, run_grid
+from .memcg_global_filter import (
+    MetricWhere,
+    check_filter_where,
+    describe_where,
+    filter_by_metrics,
+    narrow_axis_values,
+)
 from .reclaim_sim import SimConfig, SimProcess
 from .swapin import SwapInConfig
 from .swapin_heat import SwapInHeatConfig
@@ -143,6 +154,27 @@ OPTIONAL_AXES: Tuple[str, ...] = (
     # 7.22：zram 压缩 CPU → some 反馈系数轴（可选轴 14 → 15）
     "zram_compress_some_per_compress_ms",
 )
+
+# 7.42：报告的轴元组字段名 → 网格规范轴名（`filter_grid` 收窄属性时用；顺序 = CostBenefitReport 字段声明顺序）
+REPORT_FIELD_AXES: Dict[str, str] = {
+    "some_thresholds": SOME_THRESHOLD_AXIS,
+    "swap_cost_some_per_mb": SWAP_COST_AXIS,
+    "target_margin_kb": TARGET_MARGIN_AXIS,
+    "zram_limit_kb": ZRAM_LIMIT_AXIS,
+    "compress_ratio": COMPRESS_RATIO_AXIS,
+    "swap_in_page_kb": SWAP_IN_PAGE_AXIS,
+    "swap_in_fault_kb_per_step": SWAP_IN_FAULT_AXIS,
+    "swap_in_decompress_ms_per_mb": SWAP_IN_DECOMPRESS_AXIS,
+    "swap_in_cost_some_per_mb": SWAP_IN_COST_SOME_AXIS,
+    "swap_in_heat_decay": SWAP_IN_HEAT_DECAY_AXIS,
+    "swap_in_heat_fault_rate": SWAP_IN_HEAT_FAULT_RATE_AXIS,
+    "zram_compress_order": ZRAM_COMPRESS_ORDER_AXIS,
+    "zram_compress_compress_ms_per_mb": ZRAM_COMPRESS_COMPRESS_AXIS,
+    "zram_compress_incompressible_ms_per_mb": ZRAM_COMPRESS_INCOMPRESSIBLE_AXIS,
+    "zram_compress_decompress_ms_per_mb": ZRAM_COMPRESS_DECOMPRESS_AXIS,
+    "zram_compress_copy_ms_per_mb": ZRAM_COMPRESS_COPY_AXIS,
+    "zram_compress_some_per_compress_ms": ZRAM_COMPRESS_SOME_AXIS,
+}
 
 
 @dataclass(frozen=True)
@@ -358,6 +390,46 @@ class CostBenefitReport:
         return list(
             score_query(self.rows, weights, maximize=maximize, metric_value=_row_metric)
         )
+
+    def filter_grid(self, where: Any = None) -> "CostBenefitReport":
+        """按行级派生指标过滤出子报告（7.42，闭合 7.41 报告 §6 遗留 5「`filter_grid` 未接 `cost_benefit`」）。
+
+        - `where`：指标条件，写法与 `memcg_global_filter` 相同（`MetricWhere(metric, op, value)`，本模块亦导出
+          同一 `MetricWhere`；三元组 `(metric, op, value)` / 映射 `{"metric", "op", "value"}` / 它们的任意可迭代
+          序列，多条之间 AND、保序短路）；运算符 ∈ `FILTER_OPS = ("==", "!=", "<", "<=", ">", ">=")`；
+        - 指标名 = `CostBenefitRow` 的数值字段 / 属性（与 `pareto / score` 的 `_row_metric` 同一口径）：收益 / 代价
+          指标（`peak_some` / `swapped_kb` / `backpressure_compress_ms` / `kills` / `total_reclaimed_kb` 等）与行上的
+          轴快照字段（`some_threshold` / `swap_cost_some_per_mb` / `zram_limit_kb` / `compress_ratio` ...）；
+          未知指标报 `未知的 CostBenefitRow 指标 '...'`，字符串字段（如 `zram_compress_order`）报
+          `指标 'zram_compress_order' 不是数值: 'adj'`；不能拿网格规范轴名（如 `backpressure.some_threshold`）当指标名；
+        - `where` 为空（`None` / 空序列 / 空迭代器）→ `ValueError("filter_grid 至少需要一个指标条件（where）")`；
+        - 返回**新的** `CostBenefitReport`：`rows` 保序复用满足条件的行对象，`grid` = 子网格（`points` 与保留行
+          1:1 逐 id 复用、`axis_names` 保留、`axis_values` 收窄）；`REPORT_FIELD_AXES` 里的轴元组属性按保留行
+          收窄（未扫描的轴仍为 `()`），其余属性不变；原报告不被修改；
+        - 过滤后没有任何行 → `ValueError`：`按指标条件 kills >= 1 过滤后没有任何行（当前报告共 4 行）`；
+          子报告上 `find / pareto / score / rows_by_threshold / rows_by_zram_limit / grid.*` 照常可用。
+        """
+        conditions = check_filter_where(where)
+        kept = filter_by_metrics(
+            list(zip(self.rows, self.grid.points)),
+            conditions,
+            metric_getter=lambda pair, name: _row_metric(pair[0], name),
+        )
+        if not kept:
+            raise ValueError(
+                f"按指标条件 {describe_where(conditions)} 过滤后没有任何行（当前报告共 {len(self.rows)} 行）"
+            )
+        kept_rows = tuple(row for row, _point in kept)
+        kept_points = tuple(point for _row, point in kept)
+        narrowed = narrow_axis_values(
+            self.grid.axis_names, self.grid.axis_values, kept_points
+        )
+        grid_sub = replace(self.grid, axis_values=narrowed, points=kept_points)
+        updates: Dict[str, Any] = {}
+        for field_name, axis in REPORT_FIELD_AXES.items():
+            if axis in narrowed:
+                updates[field_name] = narrowed[axis]
+        return replace(self, grid=grid_sub, rows=kept_rows, **updates)
 
 
 def _swap_in_base(base: SimConfig, field: str) -> Any:

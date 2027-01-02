@@ -27,15 +27,26 @@
   `pareto(metrics=PARETO_METRICS, maximize=())`、`score(weights, maximize=())` 与 `grid`（底层的
   `MemcgWhatIfResult`，可继续做 `marginal / pivot / pivot_n`）；`pareto` / `score` 直接委托公共查询层
   `whatif_query.py`（与 `lmkd_whatif` / `memcg_whatif` 同一份实现，报错文案与边界一致，见 knowledge/12 7.15）。
+- 7.42 新增 `MemcgCostBenefitReport.filter_grid(where)`：按行摘要（`_row_summary` 20 键，与 `pareto / score`
+  同口径）AND 过滤出子报告——`rows` 与 `grid.points` 按 1:1 逐 id 复用，`grid.axis_values` 与 `REPORT_FIELD_AXES`
+  对应的轴元组属性（含带组名的 `high_kb`）收窄，空 `where` / 空结果 / 未知指标各有 `ValueError`
+  （见 knowledge/04 4.27 节）。
 
 所有数值都是教学模型的确定性回放结果，不是真机标定。
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from .memcg import MemcgCharge, MemcgConfig, MemcgGroupConfig, MemcgMember
+from .memcg_global_filter import (
+    MetricWhere,
+    check_filter_where,
+    describe_where,
+    filter_by_metrics,
+    narrow_axis_values,
+)
 from .memcg_whatif import MemcgWhatIfPoint, MemcgWhatIfResult, run_memcg_grid
 from .whatif_query import (
     pareto as pareto_query,
@@ -69,6 +80,16 @@ OPTIONAL_AXES: Tuple[str, ...] = (
     "swap_in_decompress_ms_per_mb",
     "swap_in_cost_some_per_mb",
 )
+
+# 7.42：报告的轴元组字段名 → 网格规范轴名（`high_kb` 的规范轴名带组名，由 `filter_grid` 用 HIGH_KB_AXIS_TEMPLATE 拼）
+REPORT_FIELD_AXES: Dict[str, str] = {
+    "zram_limit_kb": ZRAM_LIMIT_AXIS,
+    "compress_ms_per_mb": COMPRESS_MS_AXIS,
+    "compress_ratio": COMPRESS_RATIO_AXIS,
+    "swap_in_kb_per_group_per_step": SWAP_IN_BUDGET_AXIS,
+    "swap_in_decompress_ms_per_mb": SWAP_IN_DECOMPRESS_AXIS,
+    "swap_in_cost_some_per_mb": SWAP_IN_COST_SOME_AXIS,
+}
 
 
 @dataclass(frozen=True)
@@ -266,6 +287,50 @@ class MemcgCostBenefitReport:
             views, weights, maximize=maximize, metric_value=_view_metric
         )
         return [(view.row, score) for view, score in ranked]
+
+    def filter_grid(self, where: Any = None) -> "MemcgCostBenefitReport":
+        """按行级派生指标过滤出子报告（7.42，闭合 7.41 报告 §6 遗留 5「`filter_grid` 未接 `memcg_cost_benefit`」）。
+
+        - `where`：指标条件，写法与 `memcg_global_filter` 相同（`MetricWhere(metric, op, value)`，本模块亦导出
+          同一 `MetricWhere`；三元组 `(metric, op, value)` / 映射 `{"metric", "op", "value"}` / 它们的任意可迭代
+          序列，多条之间 AND、保序短路）；运算符 ∈ `FILTER_OPS = ("==", "!=", "<", "<=", ">", ">=")`；
+        - 指标名 = `_row_summary(row)` 的 20 个键（与 `pareto / score` 的 `_view_metric` 同口径：`high_kb` /
+          `zram_limit_kb` / `compress_ms_per_mb` / `compress_ratio` / `group_peak_usage_kb` / `free_floor_kb` /
+          `throttled_steps` / `high_events` / `reclaimed_file_kb` / `swapped_kb` / `total_reclaimed_kb` /
+          `compress_ms` / `swap_cost_some` / `psi_peak_some_avg10` / `oom_kills` / `zram_peak_kb` / `swap_in_kb` /
+          `swap_in_ms` / `swap_in_cost_some` / `total_swap_ms`）；未知指标（含网格规范轴名）报
+          `未知的 MemcgCostBenefitRow 指标 '...'`；
+        - `where` 为空（`None` / 空序列 / 空迭代器）→ `ValueError("filter_grid 至少需要一个指标条件（where）")`；
+        - 返回**新的** `MemcgCostBenefitReport`：`rows` 保序复用满足条件的行对象，`grid` = 子网格（`points` 与
+          保留行 1:1 逐 id 复用、`axis_names` 保留、`axis_values` 收窄）；`REPORT_FIELD_AXES` 的轴元组属性与带组名
+          的 `high_kb` 按保留行收窄（未扫描的轴仍为 `()`），`group` 等其余属性不变；原报告不被修改；
+        - 过滤后没有任何行 → `ValueError`：`按指标条件 oom_kills >= 1 过滤后没有任何行（当前报告共 12 行）`；
+          子报告上 `find / pareto / score / grid.*` 照常可用。
+        """
+        conditions = check_filter_where(where)
+        kept = filter_by_metrics(
+            list(zip(self.rows, self.grid.points)),
+            conditions,
+            metric_getter=lambda pair, name: _view_metric(_row_view(pair[0]), name),
+        )
+        if not kept:
+            raise ValueError(
+                f"按指标条件 {describe_where(conditions)} 过滤后没有任何行（当前报告共 {len(self.rows)} 行）"
+            )
+        kept_rows = tuple(row for row, _point in kept)
+        kept_points = tuple(point for _row, point in kept)
+        narrowed = narrow_axis_values(
+            self.grid.axis_names, self.grid.axis_values, kept_points
+        )
+        grid_sub = replace(self.grid, axis_values=narrowed, points=kept_points)
+        updates: Dict[str, Any] = {}
+        for field_name, axis in REPORT_FIELD_AXES.items():
+            if axis in narrowed:
+                updates[field_name] = narrowed[axis]
+        high_axis = HIGH_KB_AXIS_TEMPLATE.format(group=self.group)
+        if high_axis in narrowed:
+            updates["high_kb"] = narrowed[high_axis]
+        return replace(self, grid=grid_sub, rows=kept_rows, **updates)
 
 
 def _row_from_point(

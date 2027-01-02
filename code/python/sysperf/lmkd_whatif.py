@@ -23,6 +23,8 @@
   `pivot3`（三轴交叉表）/ `pivot_n`（通用 N 轴交叉表）/ `pareto`（多指标帕累托前沿）/ `score`（多指标 min–max 归一化
   加权评分排名）/ `rows`；这些查询方法的实现全部委托给公共模块 `whatif_query.py`（与 `memcg_whatif.MemcgWhatIfResult`
   共用同一份实现，见 knowledge/12 7.15 节）。
+  7.42 另有 `filter_grid(where)`：按 `values()` 口径的派生指标过滤子网格（复用只读过滤层 `memcg_global_filter`，
+  返回新 `WhatIfResult`，`axis_values` 收窄、点复用；见 knowledge/04 4.27 节）。
 
 约束（都会抛 `ValueError`，信息里带出错的轴或组合）：
 - `axes` 不能为空；每个轴的取值不能为空；轴名归一后不能重复；总点数不能超过 `max_points`（默认 256）；
@@ -46,6 +48,13 @@ from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Seque
 
 from .lmkd_policy import LmkdConfig
 from .lmkd_props import PROPERTY_SPECS
+from .memcg_global_filter import (
+    MetricWhere,
+    check_filter_where,
+    describe_where,
+    filter_by_metrics,
+    narrow_axis_values,
+)
 from .psi_dynamics import PsiBackpressureConfig
 from .reclaim_sim import MemorySimulator, SimConfig, SimProcess
 from .swap_cost import SwapCostConfig
@@ -382,6 +391,33 @@ class WhatIfResult:
     def rows(self, metrics: Sequence[str]) -> List[Dict[str, Any]]:
         """展开成表格行：每行 = 各轴取值 + 指定指标（按 `points` 顺序）。"""
         return rows_query(self.points, metrics, metric_value=metric_value)
+
+    def filter_grid(self, where: Any = None) -> "WhatIfResult":
+        """按派生指标过滤出子网格（7.42，闭合 7.41 报告 §6 遗留 5「`filter_grid` 未接 `lmkd_whatif`」）。
+
+        - `where`：派生指标条件，写法与 `memcg_global_filter` 相同（`MetricWhere(metric, op, value)`，本模块亦导出
+          同一 `MetricWhere`；三元组 `(metric, op, value)` / 映射 `{"metric", "op", "value"}` / 它们的任意可迭代
+          序列，多条之间 AND、保序短路）；运算符 ∈ `FILTER_OPS = ("==", "!=", "<", "<=", ">", ">=")`；
+        - 指标名与 `values()` 同口径（`metric_value`：`MemorySimulator.summary()` 字段如 `kills` / `lmkd_kills` /
+          `reclaimed_file_kb` / `backpressure_steps` / `psi_peak_some_avg10`，或派生指标 `first_kill_step` /
+          `kill_steps`）；未知指标报 `未知指标 '...'（可用 summary 字段、first_kill_step、kill_steps）`；
+        - `where` 为空（`None` / 空序列 / 空迭代器）→ `ValueError("filter_grid 至少需要一个指标条件（where）")`；
+        - 返回**新的** `WhatIfResult`：`axis_names` 原样保留；`axis_values` 按保留点收窄为该轴实际出现过的取值
+          （仍按原 `axis_values` 顺序，不删轴）；`points` 保持原网格顺序并复用不可变点对象；原结果不被修改；
+        - 过滤后没有任何点 → `ValueError`：`按指标条件 kills >= 1 且 backpressure_steps >= 1 过滤后没有任何点（当前网格共 4 个点）`；
+          `None` / `bool` / 不可比较类型的报错文案见 `memcg_global_filter.metric_matches`；
+        - 子网格上 `find / values / best / marginal / pivot / pivot_n / pareto / score / rows` 照常可用。
+        """
+        conditions = check_filter_where(where)
+        kept = filter_by_metrics(self.points, conditions, metric_getter=metric_value)
+        if not kept:
+            raise ValueError(
+                f"按指标条件 {describe_where(conditions)} 过滤后没有任何点（当前网格共 {len(self.points)} 个点）"
+            )
+        narrowed = narrow_axis_values(self.axis_names, self.axis_values, kept)
+        return WhatIfResult(
+            axis_names=self.axis_names, axis_values=narrowed, points=kept
+        )
 
 
 def run_grid(

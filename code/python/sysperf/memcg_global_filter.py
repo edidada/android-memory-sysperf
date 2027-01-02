@@ -24,6 +24,12 @@
 方法层分别挂在 `MemcgGlobalWhatIfResult.filter_grid(where=None, *, criteria=None, **kwargs)` 与
 `MemcgGlobalCostBenefitReport.filter_grid(where=None, *, criteria=None, **kwargs)`（what-if 侧轴条件走
 `subset()`，报告侧行条件走 `slice_grid()`）。
+
+7.42 推广到其余四个 what-if / 代价-收益结果类（它们没有 `subset` / `slice_grid`，只按指标条件过滤）：
+`memcg_whatif.MemcgWhatIfResult.filter_grid(where=None)`、`lmkd_whatif.WhatIfResult.filter_grid(where=None)`、
+`cost_benefit.CostBenefitReport.filter_grid(where=None)`、`memcg_cost_benefit.MemcgCostBenefitReport.filter_grid(where=None)`；
+四个方法共用 `check_filter_where(where)`（`where` 为空 → `filter_grid 至少需要一个指标条件（where）`）与
+`filter_by_metrics` / `narrow_axis_values`，返回同类型的新对象（点 / 行逐 id 复用、`axis_values` 与轴元组属性收窄）。
 """
 from __future__ import annotations
 
@@ -149,6 +155,23 @@ def describe_where(conditions: Sequence[MetricWhere]) -> str:
     if not conditions:
         return "（空）"
     return " 且 ".join(f"{cond.metric} {cond.op} {cond.value!r}" for cond in conditions)
+
+
+FILTER_GRID_NO_CONDITIONS = "filter_grid 至少需要一个指标条件（where）"
+"""7.42：`check_filter_where` 对空 `where` 的统一报错文案（四个 what-if / 代价-收益结果类共用）。"""
+
+
+def check_filter_where(where: Any) -> Tuple[MetricWhere, ...]:
+    """`filter_grid` 的 `where` 入口校验（7.42，供四个 what-if / 代价-收益结果类共用）。
+
+    `normalize_where(where)` 归一后为空（`None` / `[]` / `()` / `set()` / 空迭代器）→
+    `ValueError("filter_grid 至少需要一个指标条件（where）")`；否则返回归一后的 `MetricWhere` 元组。
+    单条条件的格式 / 运算符合法性仍由 `normalize_where` / `MetricWhere` 给出。
+    """
+    conditions = normalize_where(where)
+    if not conditions:
+        raise ValueError(FILTER_GRID_NO_CONDITIONS)
+    return conditions
 
 
 def metric_matches(actual: Any, cond: MetricWhere) -> bool:
