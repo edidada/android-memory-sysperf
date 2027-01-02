@@ -370,9 +370,9 @@ class CostBenefitReport:
 
     def pareto(
         self,
-        metrics: Sequence[str] = PARETO_METRICS,
+        metrics: Any = PARETO_METRICS,
         *,
-        maximize: Sequence[str] = (),
+        maximize: Any = (),
     ) -> List[CostBenefitRow]:
         """多指标帕累托前沿（默认越小越好，`maximize` 里的指标越大越好），保持网格顺序。
 
@@ -382,10 +382,21 @@ class CostBenefitReport:
           `a >= b`），且至少一个指标严格更优；
         - 不被任何其他行支配的行进入前沿；指标向量完全相同的行只保留最先出现的那一行，避免重复；
         - `metrics` 为空 / `maximize` 含不在 `metrics` 里的指标 / 指标未知或非数值 → `ValueError`。
+
+        7.66：`metrics` 每项与 `maximize` 每项还可为排序键表达式节点（十类，行字段名即指标名，如 `avg_by(轴, 指标)`、
+        `指标 - avg_by(轴, 指标)`）：按 `(行, grid 点)` 对委托 `whatif_query.pareto`——指标名取行指标（旧路径），表达式节点经
+        `sort_key_values` 在整个网格点上求逐点数值列（`axis_getter = point_axis(grid 点, 轴)`）；`maximize` 可直接传单个节点；
+        返回前沿里的原 `row` 对象，保持行顺序。
         """
-        return list(
-            pareto_query(self.rows, metrics, maximize=maximize, metric_value=_row_metric)
+        pairs = list(zip(self.rows, self.grid.points))
+        front = pareto_query(
+            pairs,
+            metrics,
+            maximize=maximize,
+            metric_value=lambda pair, name: _row_metric(pair[0], name),
+            axis_getter=lambda pair, axis: point_axis(pair[1], axis),
         )
+        return [row for row, _point in front]
 
     def rows_by_threshold(self, some_threshold: float) -> List[CostBenefitRow]:
         """取某个 `some_threshold` 下的所有行（按 `swap_cost_some_per_mb` 顺序）；无匹配抛 KeyError。"""
@@ -403,9 +414,9 @@ class CostBenefitReport:
 
     def score(
         self,
-        weights: Mapping[str, float],
+        weights: Mapping[Any, float],
         *,
-        maximize: Sequence[str] = (),
+        maximize: Any = (),
     ) -> List[Tuple[CostBenefitRow, float]]:
         """多指标加权评分（指标名 = `CostBenefitRow` 字段 / 属性名），规则与 `WhatIfResult.score` 相同。
 
@@ -416,10 +427,20 @@ class CostBenefitReport:
         - 得分越小越好：`score = round(Σ weight × norm, 6)`；返回 `[(row, score), ...]`，按 score 升序
           （稳定排序，并列保持网格顺序）；
         - 校验：`weights` 为空、权重非数值 / 为负、`maximize` 含不在 `weights` 里的指标、未知指标 → `ValueError`。
+
+        7.66：`weights` 的键与 `maximize` 每项还可为排序键表达式节点（如 `avg_by(轴, 指标)`；节点可哈希直接作键）：按
+        `(行, grid 点)` 对委托 `whatif_query.score`——权重校验 / 归一化 / 打分按归一后的键进行（重复键报 `weights 含有重复指标 ...`），
+        表达式节点经 `sort_key_values` 在整个网格点上求逐点数值列（`axis_getter = point_axis(grid 点, 轴)`）；返回 `[(row, score)]`。
         """
-        return list(
-            score_query(self.rows, weights, maximize=maximize, metric_value=_row_metric)
+        pairs = list(zip(self.rows, self.grid.points))
+        ranked = score_query(
+            pairs,
+            weights,
+            maximize=maximize,
+            metric_value=lambda pair, name: _row_metric(pair[0], name),
+            axis_getter=lambda pair, axis: point_axis(pair[1], axis),
         )
+        return [(row, value) for (row, _point), value in ranked]
 
     def filter_grid(self, where: Any = None) -> "CostBenefitReport":
         """按行级派生指标过滤出子报告（7.42；7.43 支持 all / any / not 布尔组合与嵌套）。

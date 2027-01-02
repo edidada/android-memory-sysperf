@@ -286,37 +286,56 @@ class MemcgCostBenefitReport:
 
     def pareto(
         self,
-        metrics: Sequence[str] = PARETO_METRICS,
+        metrics: Any = PARETO_METRICS,
         *,
-        maximize: Sequence[str] = (),
+        maximize: Any = (),
     ) -> List[MemcgCostBenefitRow]:
         """多指标帕累托前沿（默认越小越好，`maximize` 里的指标越大越好），保持行顺序。
 
         直接委托 `whatif_query.pareto`：`a` 支配 `b` ⇔ 全部指标不差于 `b` 且至少一项严格更优，
         向量完全相同的行只留先出现的；`metrics` 为空 / `maximize` 越界 / 指标未知 → `ValueError`。
+
+        7.66：`metrics` 每项与 `maximize` 每项还可为排序键表达式节点（十类，行字段名即指标名，如 `avg_by(轴, 指标)`、
+        `指标 - avg_by(轴, 指标)`）：按 `(行, grid 点)` 对委托 `whatif_query.pareto`——指标名取行指标（旧路径），表达式节点经
+        `sort_key_values` 在整个网格点上求逐点数值列（`axis_getter = point_axis(grid 点, 轴)`）；`maximize` 可直接传单个节点；
+        返回前沿里的原 `row` 对象，保持行顺序。
         """
         views = [_row_view(row) for row in self.rows]
+        pairs = list(zip(views, self.grid.points))
         front = pareto_query(
-            views, metrics, maximize=maximize, metric_value=_view_metric
+            pairs,
+            metrics,
+            maximize=maximize,
+            metric_value=lambda pair, name: _view_metric(pair[0], name),
+            axis_getter=lambda pair, axis: point_axis(pair[1], axis),
         )
-        return [view.row for view in front]
+        return [view.row for view, _point in front]
 
     def score(
         self,
-        weights: Mapping[str, float],
+        weights: Mapping[Any, float],
         *,
-        maximize: Sequence[str] = (),
+        maximize: Any = (),
     ) -> List[Tuple[MemcgCostBenefitRow, float]]:
         """多指标 min–max 归一化加权评分（越小越好），返回 `[(row, score)]` 按分数升序稳定排序。
 
         直接委托 `whatif_query.score`：`score = round(Σ weight × norm, 6)`，`max == min` → `norm = 0.0`；
         `weights` 为空 / 非数值 / 为负、`maximize` 越界、指标未知 → `ValueError`。
+
+        7.66：`weights` 的键与 `maximize` 每项还可为排序键表达式节点（如 `avg_by(轴, 指标)`；节点可哈希直接作键）：按
+        `(行, grid 点)` 对委托 `whatif_query.score`——权重校验 / 归一化 / 打分按归一后的键进行（重复键报 `weights 含有重复指标 ...`），
+        表达式节点经 `sort_key_values` 在整个网格点上求逐点数值列（`axis_getter = point_axis(grid 点, 轴)`）；返回 `[(row, score)]`。
         """
         views = [_row_view(row) for row in self.rows]
+        pairs = list(zip(views, self.grid.points))
         ranked = score_query(
-            views, weights, maximize=maximize, metric_value=_view_metric
+            pairs,
+            weights,
+            maximize=maximize,
+            metric_value=lambda pair, name: _view_metric(pair[0], name),
+            axis_getter=lambda pair, axis: point_axis(pair[1], axis),
         )
-        return [(view.row, score) for view, score in ranked]
+        return [(view.row, value) for (view, _point), value in ranked]
 
     def filter_grid(self, where: Any = None) -> "MemcgCostBenefitReport":
         """按行级派生指标过滤出子报告（7.42；7.43 支持 all / any / not 布尔组合与嵌套）。

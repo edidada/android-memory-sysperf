@@ -723,8 +723,13 @@ class MemcgGlobalWhatIfResult:
         """按 `points` 顺序列出各点的指标值（见 `metric_value`）。"""
         return values_query(self.points, metric, metric_value=metric_value)
 
-    def best(self, metric: str, *, minimize: bool = True) -> MemcgGlobalWhatIfPoint:
-        """按数值指标找最优（最小 / 最大）的点；指标为 None 或非数值时 `ValueError`（并列取先出现的点）。"""
+    def best(self, metric: Any, *, minimize: bool = True) -> MemcgGlobalWhatIfPoint:
+        """按数值指标找最优（最小 / 最大）的点；指标为 None 或非数值时 `ValueError`（并列取先出现的点）。
+
+        7.66：`metric` 还可传排序键表达式节点（十类，可任意嵌套，如 `avg_by(组轴, 指标)`、`kills - avg_by(组轴, 指标)`、
+        `quantile(...)`），委托 `whatif_query.best_point`：表达式先在整个 `points` 上经 `sort_key_values` 求一条逐点数值列再
+        比较（`axis_getter` 用默认 `point_axis`）；指标名字符串走旧口径，报错文案逐字不变。
+        """
         return best_point(
             self.points, metric, minimize=minimize, metric_value=metric_value
         )
@@ -789,12 +794,17 @@ class MemcgGlobalWhatIfResult:
         )
 
     def pareto(
-        self, metrics: Sequence[str], *, maximize: Sequence[str] = ()
+        self, metrics: Any, *, maximize: Any = ()
     ) -> List[MemcgGlobalWhatIfPoint]:
         """多指标帕累托前沿（默认所有指标越小越好，`maximize` 里的指标越大越好），保持网格顺序。
 
         定义与边界同 `memcg_whatif.MemcgWhatIfResult.pareto`（支配 = 所有指标不差且至少一个严格更优；
         指标向量完全相同的点只保留网格里最先出现的）。
+
+        7.66：`metrics` 每项与 `maximize` 每项还可为排序键表达式节点（十类，可任意嵌套，如 `avg_by(组轴, 指标)`）：委托
+        `whatif_query.pareto`，先经 `_normalize_rank_key` / `_maximize_key_set` 归一（`maximize` 可直接传单个节点；折成指标名的节点走
+        指标名口径，折成数值常量的节点每点同值，其余节点经 `sort_key_values` 在整个 `points` 上求一条逐点数值列，默认
+        `axis_getter = point_axis`）；指标名字符串走旧路径，报错文案逐字不变。
         """
         return pareto_query(
             self.points, metrics, maximize=maximize, metric_value=metric_value
@@ -802,11 +812,16 @@ class MemcgGlobalWhatIfResult:
 
     def score(
         self,
-        weights: Mapping[str, float],
+        weights: Mapping[Any, float],
         *,
-        maximize: Sequence[str] = (),
+        maximize: Any = (),
     ) -> List[Tuple[MemcgGlobalWhatIfPoint, float]]:
-        """多指标加权评分：每个指标先在网格内做 min–max 归一化到 `[0, 1]`，再按 `weights` 加权求和（越小越好）。"""
+        """多指标加权评分：每个指标先在网格内做 min–max 归一化到 `[0, 1]`，再按 `weights` 加权求和（越小越好）。
+
+        7.66：`weights` 的键与 `maximize` 每项还可为排序键表达式节点（如 `avg_by(组轴, 指标)`；节点可哈希直接作键），委托
+        `whatif_query.score`：归一后重复的权重键报 `weights 含有重复指标 ...`，`maximize` 可直接传单个节点；节点经
+        `sort_key_values` 在整个 `points` 上求逐点数值列，其余打分规则与文案不变。
+        """
         return score_query(
             self.points, weights, maximize=maximize, metric_value=metric_value
         )

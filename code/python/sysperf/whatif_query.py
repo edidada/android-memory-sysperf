@@ -54,6 +54,14 @@ pareto / score / rows`。本模块把这些查询抽成不依赖具体 Point 类
 所有函数只读 `point.params` 与 `metric_value(point, name)`，不要求具体 dataclass 类型：
 `lmkd_whatif.WhatIfResult` 与 `memcg_whatif.MemcgWhatIfResult` 的同名方法都是一行委托到本模块，
 两边行为与报错文案由同一份实现保证一致。
+- 最优性查询三入口（7.66，闭合 7.65 报告 §6 遗留第 2 条前半）：`best_point` 的 `metric`、`pareto` 的 `metrics` 与 `maximize`、`score` 的
+  `weights` 键与 `maximize` 除指标名字符串外还接受 7.65 的十类排序键表达式节点（三个函数各新增末尾可选参数 `axis_getter`，默认
+  `point_axis`；报告类的 `(行, 点)` 对由调用方包一层 `lambda pair, axis: point_axis(pair[1], axis)`）：节点先经 `_normalize_rank_key`
+  归一（折成指标名 → 指标名口径、折成数值常量 → `float` 常量列、其余折叠后节点经 `sort_key_values` 在整个 `points` 上求一条
+  `float` 列，见 `_metric_column`）；`pareto` / `score` 的 `maximize` 可直接传单个节点（`_maximize_key_set`），多余项文案
+  `maximize 含有不在 metrics 中的指标: ...` / `... weights ...` 用 `describe_sort_key` 文本（`_maximize_extra_error`）；`score` 的
+  `weights` 键可为 frozen 节点，归一后重复报 `weights 含有重复指标 ...`；`metrics` / `weights` 全是指标名（含折叠成指标名的节点）时走
+  旧路径，旧文案逐字不变。
 """
 from __future__ import annotations
 
@@ -137,27 +145,105 @@ def values(
 
 def best_point(
     points: Sequence[Any],
-    metric: str,
+    metric: Any,
     *,
     minimize: bool = True,
     metric_value: MetricGetter,
+    axis_getter: Optional[Callable[[Any, str], Any]] = None,
 ) -> Any:
-    """按数值指标找最优（最小 / 最大）的点；指标为 None 或非数值时 `ValueError`（并列取先出现的点）。"""
-    best: Optional[Any] = None
-    best_val: Optional[float] = None
-    for p in points:
-        v = metric_value(p, metric)
-        if v is None:
+    """按数值指标 / 排序键表达式找最优（最小 / 最大）的点；指标为 None 或非数值时 `ValueError`（并列取先出现的点）。
+
+    7.66：`metric` 还可传排序键表达式节点（`memcg_global_filter.is_sort_key_node` 的十类节点：`MetricBinary` / `MetricCall` /
+    `MetricNeg` 与七类聚合节点，可任意嵌套，如 `avg_by(g, kills)`、`quantile(avg_by(g, kills), 50)`、`kills - avg_by(g, kills)`）：
+    节点先经 `_normalize_rank_key` 归一 —— 折成指标名（`kills + 0`）走指标名口径（`_metric_column` 逐点 `metric_value`）、折成数值
+    常量（`kills - kills` → `0.0`）每点同值（并列取先出现的点，即第一个点）、其余节点经 `sort_key_values` 在**整个 `points`** 上
+    求一条 `float` 列（`axis_getter` 透传，默认 `point_axis`；逐点 `None` 按算术表达式文案报 `指标 'kills' 在该点为 None，不能用于
+    算术表达式`，聚合空数值集按 `sort_key_values` 文案抛）；表达式键的 `None` / 非数值文案主语是归一后的指标名或 `describe_sort_key`
+    文本；表达式路径 `points` 为空先报 `points 不能为空`。指标名字符串（与任何非节点的非法值）逐字沿用旧口径（循环内逐点
+    `metric_value` → `None` 报 `指标 '...' 在该点为 None（如无 kill 时 first_kill_step），无法比较` → `numeric_metric`，`points`
+    为空在循环后报 `points 不能为空`）；并列取先出现、稳定比较方向不变。
+    """
+    if isinstance(metric, str) or not is_sort_key_node(metric):
+        best: Optional[Any] = None
+        best_val: Optional[float] = None
+        for p in points:
+            v = metric_value(p, metric)
+            if v is None:
+                raise ValueError(
+                    f"指标 {metric!r} 在该点为 None（如无 kill 时 first_kill_step），无法比较"
+                )
+            num = numeric_metric(v, metric)
+            if best_val is None or (num < best_val if minimize else num > best_val):
+                best_val = num
+                best = p
+        if best is None:
+            raise ValueError("points 不能为空")
+        return best
+    items = list(points)
+    if not items:
+        raise ValueError("points 不能为空")
+    key = _normalize_rank_key(metric)
+    label = _key_label(key)
+    column = _metric_column(
+        items, key, metric_getter=metric_value, axis_getter=axis_getter
+    )
+    best = None
+    best_val = None
+    for p, raw in zip(items, column):
+        if raw is None:
             raise ValueError(
-                f"指标 {metric!r} 在该点为 None（如无 kill 时 first_kill_step），无法比较"
+                f"指标 {label!r} 在该点为 None（如无 kill 时 first_kill_step），无法比较"
             )
-        num = numeric_metric(v, metric)
+        num = numeric_metric(raw, label)
         if best_val is None or (num < best_val if minimize else num > best_val):
             best_val = num
             best = p
-    if best is None:
-        raise ValueError("points 不能为空")
     return best
+
+
+def _metric_column(
+    items: Sequence[Any],
+    key: Any,
+    *,
+    metric_getter: MetricGetter,
+    axis_getter: Optional[Callable[[Any, str], Any]] = None,
+) -> List[Any]:
+    """7.66：对一个已归一的查询键（`str` 指标名 / `float` 常量 / 排序键节点）在 `items` 上取整列原始值（与 `items` 等长同序）。
+
+    - `str` 指标名 → 逐点 `metric_getter(point, 名称)`（原始值，`None` / 非数值由调用方按各自文案报错，与旧口径一致）；
+    - 数值常量（`float`，节点折成常量如 `kills - kills` → `0.0`）→ `[key] * len(items)`；
+    - 其它（已归一的排序键表达式节点）→ `sort_key_values(items, key, metric_getter=metric_getter, axis_getter=axis_getter)` 转 `list`
+      （聚合 / 分组 / 嵌套聚合在整个 `items` 上求一次；逐点 `None` / 非数值 / `NaN` 按算术表达式文案报错）。
+    """
+    if isinstance(key, str):
+        return [metric_getter(point, key) for point in items]
+    if isinstance(key, float):
+        return [key] * len(items)
+    return list(
+        sort_key_values(items, key, metric_getter=metric_getter, axis_getter=axis_getter)
+    )
+
+
+def _maximize_key_set(maximize: Any) -> "frozenset[Any]":
+    """7.66：`pareto` / `score` 的 `maximize` 归一成已归一键的集合（单个排序键节点等价只传一项；其余按可迭代逐项 `_normalize_rank_key`）。
+
+    非可迭代且不是排序键节点的值（如 `None` / `True` / 数值）迭代时报 `TypeError`（与旧口径 `set(maximize)` 一致）；字符串
+    `maximize` 不做特殊处理（逐字符迭代，旧行为不变）。
+    """
+    if is_sort_key_node(maximize):
+        return frozenset({_normalize_rank_key(maximize)})
+    return frozenset(_normalize_rank_key(item) for item in maximize)
+
+
+def _maximize_extra_error(extra: Any, noun: str) -> str:
+    """7.66：`maximize` 多余项的报错文案（`noun` = `metrics` / `weights`）——先列指标名（按名字排序），再列常量 / 表达式节点（按描述
+    排序）取第一个；主语用 `describe_sort_key`（指标名 → `repr`，与旧文案 `'zz'` 逐字一致；常量 / 节点 → 描述文本如 `0.0`、
+    `avg_by(g, kills)`）。"""
+    ordered = sorted(
+        extra,
+        key=lambda key: (0, key) if isinstance(key, str) else (1, describe_sort_key(key)),
+    )
+    return f"maximize 含有不在 {noun} 中的指标: {describe_sort_key(ordered[0])}"
 
 
 def _is_rank_key(metric: Any) -> bool:
@@ -658,10 +744,11 @@ def pivot_n(
 
 def pareto(
     points: Sequence[Any],
-    metrics: Sequence[str],
+    metrics: Any,
     *,
-    maximize: Sequence[str] = (),
+    maximize: Any = (),
     metric_value: MetricGetter,
+    axis_getter: Optional[Callable[[Any, str], Any]] = None,
 ) -> List[Any]:
     """多指标帕累托前沿（默认所有指标越小越好，`maximize` 里的指标越大越好），保持网格顺序。
 
@@ -669,25 +756,52 @@ def pareto(
       且至少一个指标严格更优；
     - 不被任何其他点支配的点进入前沿；指标向量完全相同的点只保留网格里最先出现的那个；
     - `metrics` 为空、`maximize` 含不在 `metrics` 里的指标、指标未知或为 None → `ValueError`。
+
+    7.66：`metrics` 每项与 `maximize` 每项还可为排序键表达式节点（十类，与 `best_point` / `rank_points` 同口径）：`metrics` 先经
+    `_normalize_rank_key` 归一（指标名原样、折成指标名的节点同指标名、折成数值常量的节点 → `float`、其余折叠后节点），`maximize`
+    经 `_maximize_key_set` 归一（可直接传单个节点，等价只传一项的序列），成员校验与支配比较都按归一后的键。取值：指标名逐点
+    `metric_value`（`None` → `指标 '...' 在该点为 None，无法比较`，与旧口径逐字一致）；节点按 `sort_key_values` 在整个 `points` 上
+    求一条 `float` 列（`axis_getter` 透传；逐点 `None` 按算术表达式文案报错；聚合空数值集先抛）；数值常量每点同值；`metrics` 全是
+    指标名（含折叠成指标名的节点）时走旧路径（逐点逐指标、报错顺序不变）。`metrics` 为空仍报 `metrics 不能为空`；`maximize` 多余项
+    按归一后的键排序后报 `maximize 含有不在 metrics 中的指标: ...`（`describe_sort_key` 文本：`'z'` / `avg_by(g, kills)` / `0.0`）。
     """
     if not metrics:
         raise ValueError("metrics 不能为空")
-    max_set = set(maximize)
-    extra = sorted(max_set - set(metrics))
+    names = [_normalize_rank_key(m) for m in metrics]
+    max_set = _maximize_key_set(maximize)
+    extra = max_set - set(names)
     if extra:
-        raise ValueError(f"maximize 含有不在 metrics 中的指标: {extra[0]!r}")
+        raise ValueError(_maximize_extra_error(extra, "metrics"))
+    items = list(points)
     vectors: List[Tuple[float, ...]] = []
-    for p in points:
-        vec: List[float] = []
-        for m in metrics:
-            v = metric_value(p, m)
-            if v is None:
-                raise ValueError(f"指标 {m!r} 在该点为 None，无法比较")
-            num = numeric_metric(v, m)
-            vec.append(-num if m in max_set else num)
-        vectors.append(tuple(vec))
+    if all(isinstance(name, str) for name in names):
+        for p in items:
+            vec: List[float] = []
+            for m in names:
+                v = metric_value(p, m)
+                if v is None:
+                    raise ValueError(f"指标 {m!r} 在该点为 None，无法比较")
+                num = numeric_metric(v, m)
+                vec.append(-num if m in max_set else num)
+            vectors.append(tuple(vec))
+    else:
+        labels = [_key_label(name) for name in names]
+        columns: Dict[int, List[Any]] = {}
+        for position, name in enumerate(names):
+            columns[position] = _metric_column(
+                items, name, metric_getter=metric_value, axis_getter=axis_getter
+            )
+        for index, _p in enumerate(items):
+            vec = []
+            for position, name in enumerate(names):
+                raw = columns[position][index]
+                if raw is None:
+                    raise ValueError(f"指标 {labels[position]!r} 在该点为 None，无法比较")
+                num = numeric_metric(raw, labels[position])
+                vec.append(-num if name in max_set else num)
+            vectors.append(tuple(vec))
     front: List[Any] = []
-    for i, p in enumerate(points):
+    for i, p in enumerate(items):
         vi = vectors[i]
         dominated = False
         for j, vj in enumerate(vectors):
@@ -705,10 +819,11 @@ def pareto(
 
 def score(
     points: Sequence[Any],
-    weights: Mapping[str, float],
+    weights: Mapping[Any, float],
     *,
-    maximize: Sequence[str] = (),
+    maximize: Any = (),
     metric_value: MetricGetter,
+    axis_getter: Optional[Callable[[Any, str], Any]] = None,
 ) -> List[Tuple[Any, float]]:
     """多指标加权评分：每个指标先在网格内做 min–max 归一化到 `[0, 1]`，再按 `weights` 加权求和。
 
@@ -718,37 +833,63 @@ def score(
       （稳定排序，并列保持网格顺序）；
     - 校验：`weights` 为空、权重非数值 / 为负、`maximize` 含不在 `weights` 里的指标、指标未知或指标在
       某点为 `None`（如无 kill 时的 `first_kill_step`）→ `ValueError`。
+
+    7.66：`weights` 的键与 `maximize` 每项还可为排序键表达式节点（十类，可任意嵌套；节点是 frozen 数据类、可哈希，直接作
+    `weights` 的键）：键先经 `_normalize_rank_key` 归一（指标名原样、折成指标名的节点同指标名、折成数值常量的节点 → `float`、
+    其余折叠后节点），权重校验、`maximize` 成员校验（`_maximize_key_set`，可直接传单个节点）、归一化与打分都按归一后的键；两个
+    不同键归一后相同（如 `"kills"` 与 `kills + 0`）报 `weights 含有重复指标 'kills'`（`describe_sort_key` 文本）；权重非数值 /
+    为负、多余 `maximize` 项的文案主语为归一后的指标名或 `describe_sort_key` 文本（字符串时与旧口径逐字一致）。取值：指标名逐点
+    `metric_value`（`None` → `指标 '...' 在该点为 None，无法评分`），节点按 `sort_key_values` 在整个 `points` 上求一条 `float` 列
+    （`axis_getter` 透传；逐点 `None` 按算术表达式文案报错），数值常量每点同值（`span == 0` → `norm = 0.0`）；`weights` 全是指标名
+    （含折叠成指标名的节点）时走旧路径；校验顺序不变（`weights` 为空 → 逐项权重校验 → `maximize` 成员校验 → `points` 为空返回 `[]`）。
     """
     if not weights:
         raise ValueError("weights 不能为空")
-    names = list(weights.keys())
-    w: Dict[str, float] = {}
-    for name in names:
-        val = weights[name]
+    names: List[Any] = []
+    w: Dict[Any, float] = {}
+    for raw_name, val in weights.items():
+        name = _normalize_rank_key(raw_name)
+        label = _key_label(name)
         if isinstance(val, bool) or not isinstance(val, (int, float)):
-            raise ValueError(f"权重 {name!r} 不是数值: {val!r}")
+            raise ValueError(f"权重 {label!r} 不是数值: {val!r}")
         if val < 0:
-            raise ValueError(f"权重 {name!r} 不能为负: {val!r}")
+            raise ValueError(f"权重 {label!r} 不能为负: {val!r}")
+        if name in w:
+            raise ValueError(f"weights 含有重复指标 {describe_sort_key(name)}")
+        names.append(name)
         w[name] = float(val)
-    max_set = set(maximize)
-    extra = sorted(max_set - set(names))
+    max_set = _maximize_key_set(maximize)
+    extra = max_set - set(names)
     if extra:
-        raise ValueError(f"maximize 含有不在 weights 中的指标: {extra[0]!r}")
-    if not points:
+        raise ValueError(_maximize_extra_error(extra, "weights"))
+    items = list(points)
+    if not items:
         return []
-    raw: Dict[str, List[float]] = {}
-    for name in names:
-        vals: List[float] = []
-        for p in points:
-            v = metric_value(p, name)
-            if v is None:
-                raise ValueError(f"指标 {name!r} 在该点为 None，无法评分")
-            vals.append(numeric_metric(v, name))
-        raw[name] = vals
+    raw: Dict[Any, List[float]] = {}
+    if all(isinstance(name, str) for name in names):
+        for name in names:
+            vals: List[float] = []
+            for p in items:
+                v = metric_value(p, name)
+                if v is None:
+                    raise ValueError(f"指标 {name!r} 在该点为 None，无法评分")
+                vals.append(numeric_metric(v, name))
+            raw[name] = vals
+    else:
+        for name in names:
+            label = _key_label(name)
+            vals = []
+            for v in _metric_column(
+                items, name, metric_getter=metric_value, axis_getter=axis_getter
+            ):
+                if v is None:
+                    raise ValueError(f"指标 {label!r} 在该点为 None，无法评分")
+                vals.append(numeric_metric(v, label))
+            raw[name] = vals
     lo = {n: min(vs) for n, vs in raw.items()}
     hi = {n: max(vs) for n, vs in raw.items()}
     out: List[Tuple[Any, float]] = []
-    for i, p in enumerate(points):
+    for i, p in enumerate(items):
         total = 0.0
         for name in names:
             span = hi[name] - lo[name]
