@@ -1161,7 +1161,7 @@ def test_sugar_filter_on_cost_benefit_report_walkthrough_g():
     # 7) 报错：文本 / 正则对数值指标；未知指标；非数值字段；空结果文案
     assert (
         _val_err(lambda: cb.filter_grid(("backpressure_steps", "contains", "2")))
-        == "指标 'backpressure_steps' 的取值 2 不是字符串，不能用 contains"
+        == "指标 'backpressure_steps' 的取值 2.0 不是字符串，不能用 contains"
     )
     assert (
         _val_err(lambda: cb.filter_grid(("compress_ms", "regex", "6")))
