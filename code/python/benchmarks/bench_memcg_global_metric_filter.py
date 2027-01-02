@@ -111,7 +111,7 @@ def _grid_cp():
     """CP 2×2 网格（7.41 走查 FE / FF / FG / FJ）：min_adj [800, 850] × kill_timeout_ms [0, 1000]，4 点。"""
     return run_memcg_global_grid(
         _ci_groups(),
-        _ci_members(),
+        _ci_members,
         _ci_steps(),
         {MIN_ADJ: [800, 850], TIMEOUT: [0, 1000]},
         config=_ci_config(),
@@ -124,7 +124,7 @@ def _grid_25():
     """放大网格（7.40 / 7.41 规模版）：min_adj 5 档 × kill_timeout_ms 5 档，25 点。"""
     return run_memcg_global_grid(
         _ci_groups(),
-        _ci_members(),
+        _ci_members,
         _ci_steps(),
         {
             MIN_ADJ: [800, 825, 850, 875, 900],
@@ -140,7 +140,7 @@ def _report_di():
     """DI 报告（7.41 走查 FI）：low_kb=(500,) × protect_low=(True,) × lmkd_kill_timeout_ms [0, 1000, 2000]，3 行。"""
     return run_memcg_global_cost_benefit_scan(
         _ci_groups(),
-        _ci_members(),
+        _ci_members,
         _ci_steps(),
         low_kb=(500,),
         protect_low=(True,),
