@@ -41,7 +41,8 @@
     global_direct_steps / under_min_steps / global_min_kb / global_low_kb / protect_low`；
   - 整机 LMKD 兜底（7.30 进扁平化）：`lmkd_kills`（累计击杀成员数）/ `lmkd_blocked_steps`（被冷却挡住或没候选的步数）/
     `lmkd_blocked_reason_counts.kill_timeout` 与 `lmkd_blocked_reason_counts.no_victim`（按原因分列，未出现的原因记 0；
-    `lmkd=None` 时全 0）；`lmkd_killed_pids` 是列表、不进扁平化指标（要看被杀 pid 直接构造 `MemcgGlobalLink` 读 `summary()`）；
+    `lmkd=None` 时全 0）；`lmkd_killed_pids`（列表）与 `lmkd_blocked_reason_counts`（原字典）仍不进扁平化指标（`summary`
+    只放标量，才能直接喂 `pareto / score`）——7.32 起改由**点级明细字段**承载（见下）；
   - 整机换出代价：`global_compress_ms`（换出压缩 CPU 耗时合计 ms）/ `global_swap_cost_some`（换出叠加到整机 some
     的增量合计百分点）/ `global_compress_ms_per_mb / global_swap_cost_some_per_mb`（本点两个系数快照）；
     `global_zram_compress_ms / global_zram_compress_cost_some`（7.26：非线性 zram 压缩耗时合计 ms 与对应
@@ -52,6 +53,14 @@
     `under_min_kb > 0` 的 1-based 步号，没有则 None——与 `memcg_whatif` 的 `first_oom_kill_step` 同口径）；
   - 注意 `swapped_kb_total / reclaimed_file_kb_total` 等 `*_total` 仍是**组内**回收的合计（来自 `sim.summary()`），
     整机回收的账看 `global_*` 键；整机回收不回写组快照与组 PSI（见 knowledge/04 4.8 边界）；
+  - **点级 LMKD 击杀明细（7.32，不进 `summary` 的非标量口径）**：`MemcgGlobalWhatIfPoint` 末尾追加三个带默认值的
+    字段——`lmkd_killed_pids`（按击杀顺序的 pid 元组）/ `lmkd_blocked_reason_counts`（原因 → 次数**原字典**，只含
+    真实出现过的原因，不补 0）/ `lmkd_kill_records`（该点全部 `GlobalLinkKill` 记录按步序 + 击杀序的元组，每条含
+    `ts_ms / group / pid / name / oom_score_adj / freed_kb / reason`）；`lmkd=None` 或没杀没被挡时恒 `()` / `{}` / `()`。
+    `MemcgGlobalWhatIfResult` 提供 `killed_pids(params)` / `blocked_reason_counts(params)`（返回 dict 副本）/
+    `kill_records(params)`（都委托 `find(params)`）与 `detail_rows()`（按 `points` 顺序把明细展开成表格行：
+    `{**点参数, lmkd_kills, lmkd_killed_pids（list 副本）, lmkd_blocked_reason_counts（dict 副本）, lmkd_kill_records
+    （kill_record_dict 列表）}`，与只出标量指标的 `rows(metrics)` 互补、互不修改内部状态）；
 - `MemcgGlobalWhatIfResult` 提供 `find / values / best / marginal / pivot / pivot3 / pivot_n / pareto / score / rows`，
   实现全部委托公共模块 `whatif_query.py`（与 `memcg_whatif` / `lmkd_whatif` 共用同一份实现，见 knowledge/12 7.15 节）。
 
@@ -69,11 +78,11 @@
 from __future__ import annotations
 
 import itertools
-from dataclasses import dataclass, fields, replace
+from dataclasses import dataclass, field, fields, replace
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from .memcg import MemcgCharge, MemcgConfig, MemcgGroupConfig, MemcgMember
-from .memcg_global import GlobalLinkConfig, LinkLmkdConfig, MemcgGlobalLink
+from .memcg_global import GlobalLinkConfig, GlobalLinkKill, LinkLmkdConfig, MemcgGlobalLink
 from .memcg_whatif import flatten_memcg_summary
 from .zram_compress import ZramCompressConfig
 from .whatif_query import (
@@ -144,6 +153,9 @@ GLOBAL_SUMMARY_KEYS = (
 
 # 派生指标（不在扁平化 summary 里）
 DERIVED_METRICS = ("first_under_min_step",)
+
+# 7.32：点级 LMKD 击杀明细字段名（非标量，不进扁平化 summary / pareto / score；`detail_rows()` 展开成可 JSON 化的副本）
+LMKD_DETAIL_KEYS = ("lmkd_killed_pids", "lmkd_blocked_reason_counts", "lmkd_kill_records")
 
 DEFAULT_MAX_POINTS = 256
 
@@ -279,7 +291,9 @@ def flatten_global_link_summary(summary: Mapping[str, Any]) -> Dict[str, Any]:
     - 供体计数拆成 `global_donor_steps.<组名>` 与合计 `global_donor_steps_total`；
     - LMKD 阻断原因（7.30）拆成固定两列 `lmkd_blocked_reason_counts.kill_timeout` 与
       `lmkd_blocked_reason_counts.no_victim`（未出现的原因记 0，`lmkd=None` 时两列均 0）；`lmkd_blocked_reason_counts`
-      原字典与 `lmkd_killed_pids` 列表不进扁平化指标（非标量，不能进 pareto / score）。
+      原字典与 `lmkd_killed_pids` 列表不进扁平化指标（非标量，不能进 pareto / score）；7.32 起点级明细字段
+      `MemcgGlobalWhatIfPoint.lmkd_killed_pids / lmkd_blocked_reason_counts / lmkd_kill_records` 与 `detail_rows()`
+      承载这些非标量明细（只含真实出现过的原因、不补 0）。
     """
     flat: Dict[str, Any] = flatten_memcg_summary(summary)
     for key in GLOBAL_SUMMARY_KEYS:
@@ -299,13 +313,44 @@ def flatten_global_link_summary(summary: Mapping[str, Any]) -> Dict[str, Any]:
     return flat
 
 
+def kill_record_dict(kill: GlobalLinkKill) -> Dict[str, Any]:
+    """把一条 `GlobalLinkKill` 展开成普通字典（7.32：供 `detail_rows()` 输出可 JSON 化的击杀明细）。
+
+    键序固定：`ts_ms / group / pid / name / oom_score_adj / freed_kb / reason`（`reason` 恒 `lmkd_under_min`）。
+    """
+    return {
+        "ts_ms": kill.ts_ms,
+        "group": kill.group,
+        "pid": kill.pid,
+        "name": kill.name,
+        "oom_score_adj": kill.oom_score_adj,
+        "freed_kb": kill.freed_kb,
+        "reason": kill.reason,
+    }
+
+
 @dataclass(frozen=True)
 class MemcgGlobalWhatIfPoint:
-    """网格里的一个整机联动参数组合及其回放结果。"""
+    """网格里的一个整机联动参数组合及其回放结果。
+
+    - `params`：规范轴名 → 本点取值；
+    - `summary`：扁平化指标（`flatten_global_link_summary`）+ `free_floor_kb / under_min_peak_kb / protected_steps_total`
+      （只含标量指标，可直接用于 `values / marginal / pivot / pareto / score`）；
+    - `under_min_steps`：整机回收后 `free < min_kb`（`under_min_kb > 0`）的步序号（1-based）；
+    - `lmkd_killed_pids`（7.32）：LMKD 兜底按击杀顺序的 pid 元组（= `summary()` 的 `lmkd_killed_pids` 列表元组化；
+      `lmkd=None` 或没杀 → `()`）；
+    - `lmkd_blocked_reason_counts`（7.32）：LMKD 阻断原因**原字典**（原因 → 次数，只含真实出现过的原因、不补 0；
+      `lmkd=None` / 没被挡 → `{}`；与 `summary` 里固定两列 `lmkd_blocked_reason_counts.kill_timeout / .no_victim` 区分）；
+    - `lmkd_kill_records`（7.32）：该点全部 `GlobalLinkKill` 记录（按步序 + 击杀序的元组；每条含
+      `ts_ms / group / pid / name / oom_score_adj / freed_kb / reason`，`lmkd=None` 或没杀 → `()`）。
+    """
 
     params: Dict[str, Any]  # 规范轴名 → 本点取值
     summary: Dict[str, Any]  # 扁平化指标（flatten_global_link_summary）+ free_floor_kb / under_min_peak_kb / protected_steps_total
     under_min_steps: Tuple[int, ...] = ()  # 整机回收后 free < min_kb（under_min_kb > 0）的步序号（1-based）
+    lmkd_killed_pids: Tuple[int, ...] = ()  # 7.32：LMKD 击杀顺序的 pid
+    lmkd_blocked_reason_counts: Dict[str, int] = field(default_factory=dict)  # 7.32：LMKD 阻断原因原字典（不补 0）
+    lmkd_kill_records: Tuple[GlobalLinkKill, ...] = ()  # 7.32：LMKD 击杀记录（按步序 + 击杀序）
 
     @property
     def first_under_min_step(self) -> Optional[int]:
@@ -443,6 +488,44 @@ class MemcgGlobalWhatIfResult:
         """展开成表格行：每行 = 各轴取值 + 指定指标（按 `points` 顺序）。"""
         return rows_query(self.points, metrics, metric_value=metric_value)
 
+    # ---------- 7.32：点级 LMKD 击杀明细（非标量，不进扁平化 summary） ----------
+    def _detail_point(self, params: Mapping[str, Any]) -> MemcgGlobalWhatIfPoint:
+        """`killed_pids / blocked_reason_counts / kill_records` 的公共取点：委托 `find(params)`（可只给部分轴）。"""
+        return self.find(params)
+
+    def killed_pids(self, params: Mapping[str, Any]) -> Tuple[int, ...]:
+        """按参数查点并返回该点 LMKD 击杀顺序的 pid 元组（`lmkd=None` / 没杀 → `()`）。
+
+        报错同 `find(params)`：轴不属于本网格 `ValueError`、无匹配 `KeyError`、部分匹配不唯一 `ValueError`。
+        """
+        return self._detail_point(params).lmkd_killed_pids
+
+    def blocked_reason_counts(self, params: Mapping[str, Any]) -> Dict[str, int]:
+        """按参数查点并返回该点 LMKD 阻断原因原字典的**副本**（只含真实出现过的原因、不补 0；没被挡 → `{}`）。"""
+        return dict(self._detail_point(params).lmkd_blocked_reason_counts)
+
+    def kill_records(self, params: Mapping[str, Any]) -> Tuple[GlobalLinkKill, ...]:
+        """按参数查点并返回该点全部 `GlobalLinkKill` 记录（按步序 + 击杀序的元组；没杀 → `()`）。"""
+        return self._detail_point(params).lmkd_kill_records
+
+    def detail_rows(self) -> List[Dict[str, Any]]:
+        """按 `points` 顺序把每点的非标量 LMKD 明细展开成表格行（与只出标量指标的 `rows(metrics)` 互补）：
+
+        `{**point.params, "lmkd_kills", "lmkd_killed_pids"（list 副本）, "lmkd_blocked_reason_counts"（dict 副本）,
+        "lmkd_kill_records"（`kill_record_dict` 列表）}`；返回的都是副本，改返回值不影响 `points`。
+        """
+        out: List[Dict[str, Any]] = []
+        for point in self.points:
+            row: Dict[str, Any] = dict(point.params)
+            row["lmkd_kills"] = point.summary.get("lmkd_kills", 0)
+            row["lmkd_killed_pids"] = list(point.lmkd_killed_pids)
+            row["lmkd_blocked_reason_counts"] = dict(point.lmkd_blocked_reason_counts)
+            row["lmkd_kill_records"] = [
+                kill_record_dict(kill) for kill in point.lmkd_kill_records
+            ]
+            out.append(row)
+        return out
+
 
 def run_memcg_global_grid(
     base_groups: Sequence[MemcgGroupConfig],
@@ -506,7 +589,8 @@ def run_memcg_global_grid(
             link_obj.run(step_list)
         except ValueError as exc:
             raise ValueError(f"参数组合 {format_params(params)} 非法: {exc}") from exc
-        flat = flatten_global_link_summary(link_obj.summary())
+        raw_summary = link_obj.summary()
+        flat = flatten_global_link_summary(raw_summary)
         flat["free_floor_kb"] = min(
             (r.free_kb for r in link_obj.history), default=link_obj.sim.free_kb
         )
@@ -521,9 +605,20 @@ def run_memcg_global_grid(
             for idx, result in enumerate(link_obj.history)
             if result.under_min_kb > 0
         )
+        # 7.32：点级 LMKD 击杀明细（非标量）直接取该点 summary() 的 pid 列表 / 原因原字典与逐步 kills 记录
+        kill_records = tuple(
+            kill for step_result in link_obj.history for kill in step_result.kills
+        )
         points.append(
             MemcgGlobalWhatIfPoint(
-                params=params, summary=flat, under_min_steps=under_min_steps
+                params=params,
+                summary=flat,
+                under_min_steps=under_min_steps,
+                lmkd_killed_pids=tuple(raw_summary.get("lmkd_killed_pids") or ()),
+                lmkd_blocked_reason_counts=dict(
+                    raw_summary.get("lmkd_blocked_reason_counts") or {}
+                ),
+                lmkd_kill_records=kill_records,
             )
         )
     return MemcgGlobalWhatIfResult(

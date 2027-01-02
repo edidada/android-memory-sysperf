@@ -44,11 +44,18 @@
     `pareto(metrics=...)` / `score(weights=...)`（7.31 不改默认 `PARETO_METRICS` 6 键，见下）；
   - 轴快照（7.31 追加）：`lmkd_min_adj` / `lmkd_kill_timeout_ms` / `lmkd_kill_heaviest`（未配 `link.lmkd` 时为
     `None`，配了没扫则取 base `link.lmkd` 的值）；
+  - LMKD 击杀明细（7.32，行级非标量字段，**不进 `_row_summary`**，所以不能当 `pareto / score` 指标）：`lmkd_killed_pids`
+    （按击杀顺序的 pid 元组）/ `lmkd_blocked_reason_counts`（阻断原因**原字典**，只含真实出现过的原因、不补 0）/
+    `lmkd_kill_records`（该行全部 `GlobalLinkKill` 记录，按步序 + 击杀序）；未配 `link.lmkd` 或没杀没被挡时恒
+    `()` / `{}` / `()`（取自 `grid.points[i]` 的同名点级明细字段，见 `memcg_global_whatif` 4.17 节）；
 - `MemcgGlobalCostBenefitReport` 提供 `find(low_kb, protect_low, *, compress_ms_per_mb=None, swap_cost_some_per_mb=None,
   zram_compress_ms_per_mb=None, zram_compress_incompressible_ms_per_mb=None, zram_compress_some_per_compress_ms=None,
   group_compressibility=None, lmkd_min_adj=None, lmkd_kill_timeout_ms=None, lmkd_kill_heaviest=None)`、
-  `pareto(metrics=PARETO_METRICS, maximize=())`、`score(weights, maximize=())` 与 `grid`（底层
-  `MemcgGlobalWhatIfResult`，可继续做 `marginal / pivot / pivot_n`）；`pareto / score` 委托公共查询层
+  `pareto(metrics=PARETO_METRICS, maximize=())`、`score(weights, maximize=())`、`detail_rows()`（7.32：按行顺序把
+  轴快照 `_row_view(row).params` 与 LMKD 明细展开成可 JSON 化的表格行：`{**行参数, lmkd_kills, lmkd_blocked_steps,
+  lmkd_killed_pids（list 副本）, lmkd_blocked_reason_counts（dict 副本）, lmkd_kill_records（kill_record_dict 列表）}`）
+  与 `grid`（底层 `MemcgGlobalWhatIfResult`，可继续做 `marginal / pivot / pivot_n` 与 7.32 的
+  `killed_pids / blocked_reason_counts / kill_records / detail_rows`）；`pareto / score` 委托公共查询层
   `whatif_query.py`（与 `lmkd_whatif` / `memcg_whatif` / `memcg_cost_benefit` 同一份实现，报错文案一致）。
 
 注意 `PARETO_METRICS` 默认是 `under_min_peak_kb / compress_ms / swap_cost_some / zram_peak_kb / zram_compress_ms /
@@ -60,14 +67,15 @@ zram_compress_cost_some`（全部越小越好；7.27 把非线性两本账补进
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from .memcg import MemcgCharge, MemcgConfig, MemcgGroupConfig, MemcgMember
-from .memcg_global import GlobalLinkConfig
+from .memcg_global import GlobalLinkConfig, GlobalLinkKill
 from .memcg_global_whatif import (
     MemcgGlobalWhatIfPoint,
     MemcgGlobalWhatIfResult,
+    kill_record_dict,
     run_memcg_global_grid,
 )
 from .whatif_query import (
@@ -159,6 +167,10 @@ class MemcgGlobalCostBenefitRow:
     lmkd_min_adj: Optional[int] = None  # 轴快照（7.31）：LMKD 击杀门槛 adj（未配 link.lmkd → None）
     lmkd_kill_timeout_ms: Optional[int] = None  # 轴快照（7.31）：LMKD 击杀冷却 ms（同上）
     lmkd_kill_heaviest: Optional[bool] = None  # 轴快照（7.31）：同 adj 是否先杀重进程（同上）
+    # 7.32：LMKD 击杀明细（非标量，不进 `_row_summary` / pareto / score；取自同名 what-if 点）
+    lmkd_killed_pids: Tuple[int, ...] = ()  # 明细（7.32）：按击杀顺序的 pid（未配 lmkd 或没杀 → ()）
+    lmkd_blocked_reason_counts: Dict[str, int] = field(default_factory=dict)  # 明细（7.32）：阻断原因原字典（不补 0）
+    lmkd_kill_records: Tuple[GlobalLinkKill, ...] = ()  # 明细（7.32）：GlobalLinkKill 记录（按步序 + 击杀序）
 
     @property
     def total_reclaimed_kb(self) -> int:
@@ -349,6 +361,26 @@ class MemcgGlobalCostBenefitReport:
         )
         return [(view.row, score) for view, score in ranked]
 
+    def detail_rows(self) -> List[Dict[str, Any]]:
+        """按 `rows` 顺序把每行的轴快照与 LMKD 击杀明细展开成可 JSON 化的表格行（7.32，与 `pareto / score` 的标量指标互补）：
+
+        `{**_row_view(row).params（low_kb / protect_low / 9 条可选轴快照，共 11 键）, "lmkd_kills", "lmkd_blocked_steps",
+        "lmkd_killed_pids"（list 副本）, "lmkd_blocked_reason_counts"（dict 副本）, "lmkd_kill_records"
+        （`kill_record_dict` 列表）}`；返回的都是副本，改返回值不影响 `rows` / `grid`。
+        """
+        out: List[Dict[str, Any]] = []
+        for row in self.rows:
+            detail: Dict[str, Any] = dict(_row_view(row).params)
+            detail["lmkd_kills"] = row.lmkd_kills
+            detail["lmkd_blocked_steps"] = row.lmkd_blocked_steps
+            detail["lmkd_killed_pids"] = list(row.lmkd_killed_pids)
+            detail["lmkd_blocked_reason_counts"] = dict(row.lmkd_blocked_reason_counts)
+            detail["lmkd_kill_records"] = [
+                kill_record_dict(kill) for kill in row.lmkd_kill_records
+            ]
+            out.append(detail)
+        return out
+
 
 def _row_from_point(
     point: MemcgGlobalWhatIfPoint,
@@ -420,6 +452,9 @@ def _row_from_point(
         lmkd_kill_heaviest=params.get(
             LMKD_KILL_HEAVIEST_AXIS, lmkd.kill_heaviest if lmkd is not None else None
         ),
+        lmkd_killed_pids=point.lmkd_killed_pids,
+        lmkd_blocked_reason_counts=dict(point.lmkd_blocked_reason_counts),
+        lmkd_kill_records=point.lmkd_kill_records,
     )
 
 
@@ -473,7 +508,9 @@ def run_memcg_global_cost_benefit_scan(
       超 `max_points`）由 `run_memcg_global_grid` 给出；
     - `config` / `link` / `free_kb` / `max_points`：透传 `run_memcg_global_grid`（`link=None` → 默认
       `GlobalLinkConfig()`：min 0 / low 0 / 系数 0.0）；
-    - 底层回放仍是 `run_memcg_global_grid`（每点新建成员账本、回放同一 `steps`），结果放在 `report.grid`。
+    - 底层回放仍是 `run_memcg_global_grid`（每点新建成员账本、回放同一 `steps`），结果放在 `report.grid`；
+      7.32 起每行还带同名点级 LMKD 击杀明细 `lmkd_killed_pids / lmkd_blocked_reason_counts / lmkd_kill_records`
+      （未配 `link.lmkd` 或没杀没被挡时 `()` / `{}` / `()`），可用 `report.detail_rows()` 一次展开成明细表行。
     """
     lows = tuple(low_kb)
     if not lows:
