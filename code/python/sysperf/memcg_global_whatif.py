@@ -85,9 +85,20 @@
     `lmkd_kill_records` 摊成 `{**point.params, **kill_record_dict(kill)}` 行（键序 = 该点轴参数 → `KILL_RECORD_KEYS`
     （`ts_ms / group / pid / name / oom_score_adj / freed_kb / reason`）），顺序 = `points` 顺序 + 点内击杀顺序；
     没有击杀 → `[]`；每次返回全新的字典 / 列表；
+  - **阻断原因跨点分布与归属（7.35，闭合 7.34 报告遗留「阻断原因 `lmkd_blocked_reason_counts` 无跨点合计 / 分布视图」）**：
+    7.32 的阻断原因字典是「逐点」的，7.33 / 7.34 的跨点视图只覆盖击杀、不覆盖被挡步数。`blocked_reasons()` 把全部点的
+    `lmkd_blocked_reason_counts` 按原因聚合：`原因 → {reason, steps, points, max_per_point, share}`（键序 =
+    `BLOCKED_BY_REASON_KEYS`，原因按在网格里**首次出现**的先后插入；`steps` = 跨点累计被挡次数、`points` = 出现过该原因的
+    网格点数、`max_per_point` = 单点最大次数、`share` = 该原因占全部阻断次数的比例 `round(steps / total, 6)`；
+    次数 <= 0 的条目忽略）；`blocked_reason_attribution()` 给出逐条（点 × 原因）的归属明细：
+    `{**point.params, "reason", "blocked_steps"}`（键序 = 该点轴参数 → `BLOCKED_REASON_ROW_KEYS`，顺序 = `points` 顺序 +
+    点内原因首次出现顺序，只出次数 > 0 的原因）；两个视图由模块级纯函数 `aggregate_blocked_reasons(point_blocked)` 实现
+    （入参是「每点一个 原因 → 次数 映射」的任意可迭代对象）；没有任何阻断时 `{}` / `[]`；每次返回全新字典 / 列表；
+    不改 `summary` / `pareto` / `score` / `detail_rows()`；
 - `MemcgGlobalWhatIfResult` 提供 `find / values / best / marginal / pivot / pivot3 / pivot_n / pareto / score / rows`，
   实现全部委托公共模块 `whatif_query.py`（与 `memcg_whatif` / `lmkd_whatif` 共用同一份实现，见 knowledge/12 7.15 节）；
-  7.34 另加 `subset`（模块级 `select_subgrid`）与 `kill_attribution`。
+  7.34 另加 `subset`（模块级 `select_subgrid`）与 `kill_attribution`；7.35 另加 `blocked_reasons`（模块级
+  `aggregate_blocked_reasons`）与 `blocked_reason_attribution`。
 
 约束（都会抛 `ValueError`，信息里带出错的轴或组合）：
 - `axes` 不能为空；每个轴的取值不能为空；轴名归一后不能重复；总点数不能超过 `max_points`（默认 256）；
@@ -206,6 +217,12 @@ KILL_RECORD_KEYS = (
     "freed_kb",
     "reason",
 )
+
+# 7.35：阻断原因跨点分布视图（按原因聚合 / 按原因归属）的条目键序：
+#   - `blocked_reasons()` 的值字典：原因 → 条目（`share` = 该原因占全部阻断次数的比例，round 6 位）；
+#   - `blocked_reason_attribution()` 每行 = 该点轴参数 + 这 2 个归属键。
+BLOCKED_BY_REASON_KEYS = ("reason", "steps", "points", "max_per_point", "share")
+BLOCKED_REASON_ROW_KEYS = ("reason", "blocked_steps")
 
 DEFAULT_MAX_POINTS = 256
 
@@ -469,6 +486,51 @@ def aggregate_kill_timeline(
         bucket["points"] = len(point_sets[ts_ms])
         out.append(bucket)
     return out
+
+
+def aggregate_blocked_reasons(
+    point_blocked: Iterable[Mapping[str, int]],
+) -> Dict[str, Dict[str, Any]]:
+    """跨点按阻断原因聚合 LMKD 被挡步数（7.35；`MemcgGlobalWhatIfResult.blocked_reasons()` 与代价-收益报告的实现）。
+
+    `point_blocked`：每个网格点一个「原因 → 次数」映射（如 `[p.lmkd_blocked_reason_counts for p in points]`），
+    按网格顺序遍历；次数 `<= 0` 的条目忽略（不建条目、不计入 `steps / points / max_per_point / share`）。
+
+    返回 `原因 → 条目`（键序 = `BLOCKED_BY_REASON_KEYS`：`reason / steps / points / max_per_point / share`）：
+
+    - 外层 dict 按该原因在整个网格里**首次出现**的先后插入（遍历点序、每点内按映射迭代序），不看原因名的字典序；
+    - `steps`：该原因跨网格累计被挡次数（= 各点该原因次数之和）；
+    - `points`：出现过该原因（次数 > 0）的网格点数；
+    - `max_per_point`：单点最大次数；
+    - `share`：该原因占全部阻断次数的比例 `round(steps / 全部原因 steps 之和, 6)`（保留 6 位小数；只有出现过阻断
+      才会建条目，不会除零）。
+
+    没有任何阻断（空输入 / 各点都是空映射）→ `{}`。每次调用都新建字典，改返回值不影响调用方。
+    """
+    entries: Dict[str, Dict[str, Any]] = {}
+    total = 0
+    for reasons in point_blocked:
+        for reason, count in reasons.items():
+            if count <= 0:
+                continue
+            entry = entries.get(reason)
+            if entry is None:
+                entries[reason] = {
+                    "reason": reason,
+                    "steps": count,
+                    "points": 1,
+                    "max_per_point": count,
+                    "share": 0.0,
+                }
+            else:
+                entry["steps"] += count
+                entry["points"] += 1
+                if count > entry["max_per_point"]:
+                    entry["max_per_point"] = count
+            total += count
+    for entry in entries.values():
+        entry["share"] = round(entry["steps"] / total, 6)
+    return entries
 
 
 def select_subgrid(
@@ -773,6 +835,36 @@ class MemcgGlobalWhatIfResult:
             for kill in point.lmkd_kill_records:
                 row: Dict[str, Any] = dict(point.params)
                 row.update(kill_record_dict(kill))
+                out.append(row)
+        return out
+
+    # ---------- 7.35：跨点 LMKD 阻断原因分布视图（按原因聚合 / 按原因归属） ----------
+    def blocked_reasons(self) -> Dict[str, Dict[str, Any]]:
+        """把全部点的 LMKD 阻断原因计数按原因聚合（7.35，跨点汇总视图；闭合 7.34 遗留「阻断原因无跨点合计 / 分布视图」）。
+
+        返回 `原因 → {reason, steps, points, max_per_point, share}`（键序 = `BLOCKED_BY_REASON_KEYS`；原因按在网格里
+        首次出现的先后插入；`share` = 该原因占全部阻断次数的比例，round 6 位）；没有任何阻断 → `{}`。
+        实现见 `aggregate_blocked_reasons`（每次新建字典）。
+        """
+        return aggregate_blocked_reasons(
+            p.lmkd_blocked_reason_counts for p in self.points
+        )
+
+    def blocked_reason_attribution(self) -> List[Dict[str, Any]]:
+        """逐条（点 × 原因）的阻断归属明细（7.35，跨点视图补上「这个原因是在哪个参数组合上被挡的」）。
+
+        按 `points` 顺序 + 点内 `lmkd_blocked_reason_counts` 迭代顺序（= 该原因在该点首次出现的步序），
+        每行 `{**point.params, "reason", "blocked_steps"}`（键序 = 该点轴参数 → `BLOCKED_REASON_ROW_KEYS`），
+        只出次数 > 0 的原因；没有任何阻断 → `[]`。每次调用都新建字典与列表，改返回值不影响 `points`。
+        """
+        out: List[Dict[str, Any]] = []
+        for point in self.points:
+            for reason, count in point.lmkd_blocked_reason_counts.items():
+                if count <= 0:
+                    continue
+                row: Dict[str, Any] = dict(point.params)
+                row["reason"] = reason
+                row["blocked_steps"] = count
                 out.append(row)
         return out
 

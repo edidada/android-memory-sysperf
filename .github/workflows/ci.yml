@@ -61,6 +61,7 @@ jobs:
           python benchmarks/bench_memcg_global_lmkd_detail.py
           python benchmarks/bench_memcg_global_lmkd_summary.py
           python benchmarks/bench_memcg_global_subset_attribution.py
+          python benchmarks/bench_memcg_global_blocked_reasons.py
 
   c-tests:
     name: C PSI 解析器 (gcc)

@@ -83,6 +83,18 @@
     `{**_row_view(row).params, **kill_record_dict(kill)}`（键序 = 11 个行参数快照 → `KILL_RECORD_KEYS`），没有任何
     击杀 → `[]`；每次返回全新的字典 / 列表；与 `grid.kill_attribution()`（点参数 → 击杀键）行数一致、行内容只差
     参数键集合。
+- 7.35 阻断原因跨点分布视图（闭合 7.34 报告遗留「阻断原因 `lmkd_blocked_reason_counts` 无跨点合计 / 分布视图」）——
+  报告新增两个方法（与 7.33 / 7.34 的跨点视图同构）：
+  - `blocked_reasons()`：把全部行（= 全部网格点）的 `rows[*].lmkd_blocked_reason_counts` 按原因聚合，委托
+    `memcg_global_whatif.aggregate_blocked_reasons`（与 `grid.blocked_reasons()` 逐字段一致，行 ↔ 点 1:1）：返回
+    `原因 → {reason, steps, points, max_per_point, share}`（键序 = `BLOCKED_BY_REASON_KEYS`；原因按首次出现先后；
+    `steps` = 跨行累计被挡次数、`points` = 出现过该原因的行数、`max_per_point` = 单行最大次数、`share` =
+    `round(steps / 全部原因 steps 之和, 6)`）；没有任何阻断 → `{}`；
+  - `blocked_reason_attribution()`：逐条（行 × 原因）的阻断归属明细——按 `rows` 顺序 + 行内原因首次出现顺序，
+    每行 `{**_row_view(row).params, "reason", "blocked_steps"}`（键序 = 11 个行参数快照 → `BLOCKED_REASON_ROW_KEYS`），
+    只出次数 > 0 的原因；没有任何阻断 → `[]`；每次返回全新的字典 / 列表；与 `grid.blocked_reason_attribution()`
+    的 2 个归属键逐行一致（行内容只差参数键集合）；`_row_summary` / `PARETO_METRICS` / `OPTIONAL_AXES` /
+    `detail_rows()` 与 7.29 ~ 7.34 的既有口径全部不变。
 
 注意 `PARETO_METRICS` 默认是 `under_min_peak_kb / compress_ms / swap_cost_some / zram_peak_kb / zram_compress_ms /
 zram_compress_cost_some`（全部越小越好；7.27 把非线性两本账补进默认前沿——未配置 `link.zram_compress` 时它们恒 0.0、
@@ -101,6 +113,7 @@ from .memcg_global import GlobalLinkConfig, GlobalLinkKill
 from .memcg_global_whatif import (
     MemcgGlobalWhatIfPoint,
     MemcgGlobalWhatIfResult,
+    aggregate_blocked_reasons,
     aggregate_kill_timeline,
     aggregate_kills_by_pid,
     kill_record_dict,
@@ -535,6 +548,38 @@ class MemcgGlobalCostBenefitReport:
             for kill in row.lmkd_kill_records:
                 detail: Dict[str, Any] = dict(params)
                 detail.update(kill_record_dict(kill))
+                out.append(detail)
+        return out
+
+    # ---------- 7.35：跨行（跨网格点）LMKD 阻断原因分布视图 ----------
+    def blocked_reasons(self) -> Dict[str, Dict[str, Any]]:
+        """把全部行（= 全部网格点）的 LMKD 阻断原因计数按原因聚合（7.35，跨点汇总视图）。
+
+        取自 `rows[*].lmkd_blocked_reason_counts`（与 `grid.blocked_reasons()` 逐字段一致，行 ↔ 点 1:1）：
+        返回 `原因 → {reason, steps, points, max_per_point, share}`（键序 = `BLOCKED_BY_REASON_KEYS`，原因按首次
+        出现的先后插入；`share` = 该原因占全部阻断次数的比例，round 6 位）；没有任何阻断 → `{}`。
+        实现见 `memcg_global_whatif.aggregate_blocked_reasons`。
+        """
+        return aggregate_blocked_reasons(
+            row.lmkd_blocked_reason_counts for row in self.rows
+        )
+
+    def blocked_reason_attribution(self) -> List[Dict[str, Any]]:
+        """逐条（行 × 原因）的阻断归属明细（7.35，跨点视图补上「这个原因是在哪行参数上被挡的」）。
+
+        按 `rows` 顺序 + 行内 `lmkd_blocked_reason_counts` 迭代顺序，每行 `{**_row_view(row).params, "reason",
+        "blocked_steps"}`（键序 = 11 个行参数快照 → `BLOCKED_REASON_ROW_KEYS`），只出次数 > 0 的原因；没有任何
+        阻断 → `[]`。每次调用都新建字典与列表；与 `grid.blocked_reason_attribution()` 的 2 个归属键逐行一致。
+        """
+        out: List[Dict[str, Any]] = []
+        for row in self.rows:
+            params = _row_view(row).params
+            for reason, count in row.lmkd_blocked_reason_counts.items():
+                if count <= 0:
+                    continue
+                detail: Dict[str, Any] = dict(params)
+                detail["reason"] = reason
+                detail["blocked_steps"] = count
                 out.append(detail)
         return out
 
