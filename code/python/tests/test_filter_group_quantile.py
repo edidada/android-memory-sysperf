@@ -620,7 +620,7 @@ def test_group_quantile_pure_layer():
     assert _describe_arith(MetricNeg(node)) == "-quantile_by(g, kills, 90)"
     assert _describe_arith(MetricBinary("+", node, 1)) == "(quantile_by(g, kills, 90) + 1)"
     assert _describe_arith(MetricCall("floor", node)) == "floor(quantile_by(g, kills, 90))"
-    assert _describe_arith(MetricCompare("kills", ">", node)) == "kills > quantile_by(g, kills, 90)"
+    assert describe_filter(MetricCompare("kills", ">", node)) == "kills > quantile_by(g, kills, 90)"
     assert (
         describe_filter(MetricCompare("kills", ">", MetricGroupQuantile("g", "kills", 50)))
         == "kills > quantile_by(g, kills, 50)"
