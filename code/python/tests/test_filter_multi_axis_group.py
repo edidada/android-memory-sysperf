@@ -498,6 +498,9 @@ def test_multi_axis_group_pure_layer():
         "'median_by', 'p90_by', 'std_by', 'p50_by', 'p95_by', 'std_s_by'）"
     )
     assert _val_err(lambda: MetricGroupAggregate("count_by", ("g",), MetricBinary("+", "kills", 1))) == (
+        "多轴分组的轴元组至少需要 2 个轴名，得到 ('g',)"
+    )
+    assert _val_err(lambda: MetricGroupAggregate("count_by", "g", MetricBinary("+", "kills", 1))) == (
         "分组聚合函数 'count_by' 只接受指标名，不支持表达式输入，得到 (kills + 1)"
     )
     assert _val_err(lambda: MetricGroupQuantile(("g",), "", 0)) == "多轴分组的轴元组至少需要 2 个轴名，得到 ('g',)"
@@ -1026,7 +1029,7 @@ def test_multi_axis_group_on_walkthrough_o_and_p_memcg():
     assert _ids(hi_o.points) == (id(opt[3]), id(opt[5]))
     assert hi_o.axis_values == {BG_HIGH: (1_000, 1_600), ZRAM: (1_000,)}
     assert hi_o.values("free_kb") == [3_350, 3_200]
-    # 3) 表达式输入：free_kb - 2700 的组均值 → >= 400 → 仅 O3 (650)
+    # 3) 表达式输入：free_kb - 2700 的组均值 → >= 400 → O3 (650) / O5 (500)
     expr_o = MetricGroupAggregate("avg_by", axes_o, MetricBinary("-", "free_kb", 2_700))
     expr_t = compute_aggregates(
         MetricCompare(expr_o, ">=", 0), opt, metric_getter=lambda p, m: p.summary[m]
@@ -1039,7 +1042,7 @@ def test_multi_axis_group_on_walkthrough_o_and_p_memcg():
         (1_600, 0): 200.0,
         (1_600, 1_000): 500.0,
     }
-    assert _ids(og.filter_grid(MetricCompare(expr_o, ">=", 400)).points) == (id(opt[3]),)
+    assert _ids(og.filter_grid(MetricCompare(expr_o, ">=", 400)).points) == (id(opt[3]), id(opt[5]))
     # 4) 未知指标 / 原网格不变
     assert _val_err(
         lambda: og.filter_grid(MetricCompare("free_kb", ">=", MetricGroupAggregate("avg_by", axes_o, "bogus")))
