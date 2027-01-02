@@ -1150,12 +1150,12 @@ def test_top_grid_multi_and_by_on_walkthrough_o_and_p_memcg():
     assert multi_p.values("oom_kills_total") == [0, 0, 0]
     assert multi_p.values("free_kb") == [3_250, 3_250, 3_375]
 
-    # 12) 多指标 maximize 只给 free_kb：(oom_kills_total, free_kb) 降 free 取 2 → P3 (3475) → P2 (3450)（oom=1 组整体在前）
+    # 12) 多指标 maximize 只给 free_kb：(oom_kills_total, free_kb) 升序、free_kb 降序取 2 → 仍是 oom=0 组在前、组内 free 大的在先：P1 / P5（并列 3 375 保原序）
     multi_p_desc = p.top_grid_multi(("oom_kills_total", "free_kb"), 2, maximize="free_kb")
-    assert tuple(id(pt) for pt in multi_p_desc.points) == (id(p3), id(p2))
-    assert multi_p_desc.axis_values == {APP_MAX: (1_300,), CR: (2.0, 4.0)}
-    assert multi_p_desc.values("oom_kills_total") == [1, 1]
-    assert multi_p_desc.values("free_kb") == [3_475, 3_450]
+    assert tuple(id(pt) for pt in multi_p_desc.points) == (id(p1), id(p5))
+    assert multi_p_desc.axis_values == {APP_MAX: (0,), CR: (2.0, 4.0)}
+    assert multi_p_desc.values("oom_kills_total") == [0, 0]
+    assert multi_p_desc.values("free_kb") == [3_375, 3_375]
 
     # 13) 全量 6：(oom_kills_total, free_kb) 升序 + free_kb 降序 → oom=0 组 [P1, P5, P0, P4] 在前、oom=1 组 [P3, P2] 在后
     all6 = p.top_grid_multi(("oom_kills_total", "free_kb"), 6, maximize="free_kb")
