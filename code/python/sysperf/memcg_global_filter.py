@@ -2788,15 +2788,22 @@ def _compute_aggregate_values(
     points_tuple: Tuple[Any, ...],
     metric_getter: Callable[[Any, str], Any],
     get_axis: Callable[[Any, str], Any],
+    aggregates: Optional[Dict[Any, Any]] = None,
 ) -> Dict[Any, Any]:
     """7.65：按 `out` 顺序（7.64 起为后序：内层聚合在外层之前）逐个求值聚合节点，返回 `节点 → 值` 字典（7.65 从 `compute_aggregates` 抽出）。
 
     `compute_aggregates`（过滤表达式的聚合预求值）与 `sort_key_values`（排序键表达式求值）共用：`out` 是
     `_collect_aggregates` / `_collect_arith_aggregates` 收集的聚合节点列表，`points_tuple` 是候选点集元组，
     `get_axis` 是已解析的分组轴读取函数（默认 `point_axis`）。求值语义与报错文案见 `compute_aggregates`（7.49 ~ 7.64 口径不变）。
+
+    7.69：新增末尾可选参数 `aggregates`（`None` 时新建空字典）：传入已有字典时在它上面**增量**求值 —— `agg in aggregates` 的节点直接跳过
+    （`SortKeyContext` 跨列 / 跨调用共享聚合用），其余节点仍按 `out` 顺序求值并写进同一个字典后返回它；`aggregates=None` 时行为与旧口径逐字一致。
     """
-    aggregates: Dict[Any, Any] = {}
+    if aggregates is None:
+        aggregates = {}
     for agg in out:
+        if agg in aggregates:
+            continue
         if isinstance(agg, MetricAggregate):
             aggregates[agg] = _aggregate_value(agg, points_tuple, metric_getter, aggregates, get_axis)
         elif isinstance(agg, MetricQuantile):
@@ -2946,12 +2953,11 @@ def sort_key_values(
       标量 / 嵌套聚合报空数值集（`共 0 个点`），分组聚合组表为 `{}` 后无点可逐点求值、返回 `()`；
     - `axis_getter`：`(point, axis) -> 分组轴取值`，默认 `point_axis`；报告类把 `(行, 点)` 对当点传入时由调用方包一层
       `lambda pair, axis: point_axis(pair[1], axis)`；
-    - 纯函数、只遍历 `points` 一次（内部转元组）、不改入参；不做跨调用 / 跨排序键缓存（多个排序键各求各的，无 CSE，见 7.65 报告 §6 遗留）。
+    - 纯函数、只遍历 `points` 一次（内部转元组）、不改入参；本函数不做跨调用 / 跨排序键缓存（多个排序键各求各的，无 CSE，见 7.65 报告 §6 遗留）；7.69 起需要跨列 / 跨调用复用时改用 `SortKeyContext`（或 `sort_key_columns`），结果与逐键调本函数逐位一致。
     """
     get_axis = point_axis if axis_getter is None else axis_getter
     points_tuple = tuple(points)
     count = len(points_tuple)
-    bad_key_msg = "排序键必须是算术 / 聚合表达式节点（MetricBinary / MetricCall / MetricNeg / 七类聚合节点），得到 {0!r}"
     if isinstance(key, str):
         if not key:
             raise ValueError("排序键的指标名必须是非空字符串，得到 ''")
@@ -2959,20 +2965,153 @@ def sort_key_values(
     if _is_numeric_constant(key):
         return (float(key),) * count
     if not is_sort_key_node(key):
-        raise ValueError(bad_key_msg.format(key))
+        raise ValueError(_SORT_KEY_BAD_MSG.format(key))
     node = normalize_sort_key(key)
     if isinstance(node, str):
         return tuple(_arith_value(node, point, metric_getter, None, get_axis) for point in points_tuple)
     if _is_numeric_constant(node):
         return (float(node),) * count
     if not is_sort_key_node(node):
-        raise ValueError(bad_key_msg.format(node))
+        raise ValueError(_SORT_KEY_BAD_MSG.format(node))
     out: List[Any] = []
     _collect_arith_aggregates(node, out)
     aggregates: Dict[Any, Any] = {}
     if out:
         aggregates = _compute_aggregate_values(out, points_tuple, metric_getter, get_axis)
     return tuple(_arith_value(node, point, metric_getter, aggregates, get_axis) for point in points_tuple)
+
+
+_SORT_KEY_BAD_MSG = (
+    "排序键必须是算术 / 聚合表达式节点（MetricBinary / MetricCall / MetricNeg / 七类聚合节点），得到 {0!r}"
+)
+
+
+class SortKeyContext:
+    """7.69：排序键整列求值的复用上下文（跨列 / 跨调用的公共子表达式复用 CSE）。
+
+    构造时把 `points` 一次转成元组（只遍历一次）、记下 `metric_getter` 与 `axis_getter`（默认 `point_axis`），之后在同一个上下文上
+    可以反复调 `values(key)`，复用两样东西：
+
+    - **共享聚合表**（跨列 / 跨调用）：每次 `values` 用 `_collect_arith_aggregates` 按后序收集该键的聚合节点，已在 `_aggregates` 里的
+      跳过（计入 `aggregate_reused`），缺的按顺序交给 `_compute_aggregate_values(..., self._aggregates)` 增量求值 ——
+      多个排序键引用同一个聚合节点（`avg_by(g, kills)` 与 `kills - avg_by(g, kills)`）时该聚合只在候选点集上算一次；
+    - **整列缓存**（按归一后的键）：`str` 指标名与折叠后的表达式节点各对应一条缓存列，同一键（含折叠等价的新节点对象，如
+      `avg_by(g, kills * 1)` → `avg_by(g, kills)`）第二次求值直接返回同一个元组对象（`is`），计入 `column_reused`；
+      数值常量（`int` / `float`，`bool` 不算；含折成常量的节点如 `kills - kills` → `0.0`）不建缓存，每次现算 `(float(常量),) * 点数`。
+
+    口径与 `sort_key_values` 逐位一致（每个 `values(key)` 的结果、报错类型与文案都相同）：
+
+    - 键先归一（`normalize_sort_key` 折叠）：折成 `str` 指标名 → 指标名口径（逐点 `_arith_value(名字, point, getter, None, get_axis)`）；
+      折成数值常量 → 每点同值；其余折叠后节点 → 先聚合（共享表）再逐点 `_arith_value(节点, point, getter, self._aggregates, get_axis)`；
+    - 校验顺序同 `sort_key_values`：空字符串报 `排序键的指标名必须是非空字符串，得到 ''`；非 `str` / 非数值常量 / 非十类节点的值报
+      `_SORT_KEY_BAD_MSG`（`排序键必须是算术 / 聚合表达式节点（MetricBinary / MetricCall / MetricNeg / 七类聚合节点），得到 ...`）；
+    - 缓存只在同一上下文内生效；`metric_getter` / `axis_getter` 按纯函数口径复用（构造上下文后不要再换 getter）——
+      跨入口 / 跨调用的复用由调用方持有同一个上下文对象完成（结果类方法本身仍无状态，不跨调用持有缓存）。
+
+    只读只暴露 `points`（元组）与四个累计计数器：`aggregates_computed`（已求值的聚合节点数 = 共享聚合表大小）、`aggregate_reused`
+    （`values` 里命中共享聚合表的节点次数）、`columns_computed`（已缓存的整列数）、`column_reused`（`values` 命中整列缓存的次数）。
+    """
+
+    def __init__(
+        self,
+        points: Iterable[Any],
+        *,
+        metric_getter: Callable[[Any, str], Any],
+        axis_getter: Optional[Callable[[Any, str], Any]] = None,
+    ) -> None:
+        self._points: Tuple[Any, ...] = tuple(points)
+        self._metric_getter = metric_getter
+        self._get_axis = point_axis if axis_getter is None else axis_getter
+        self._aggregates: Dict[Any, Any] = {}
+        self._columns: Dict[Any, Tuple[float, ...]] = {}
+        self._aggregate_reused = 0
+        self._column_reused = 0
+
+    @property
+    def points(self) -> Tuple[Any, ...]:
+        return self._points
+
+    @property
+    def aggregates_computed(self) -> int:
+        return len(self._aggregates)
+
+    @property
+    def aggregate_reused(self) -> int:
+        return self._aggregate_reused
+
+    @property
+    def columns_computed(self) -> int:
+        return len(self._columns)
+
+    @property
+    def column_reused(self) -> int:
+        return self._column_reused
+
+    def values(self, key: Any) -> Tuple[float, ...]:
+        """按排序键 `key` 求整列 `float` 元组（与 `sort_key_values(self.points, key, ...)` 结果 / 报错逐位一致，命中缓存或共享聚合）。"""
+        if isinstance(key, str):
+            if not key:
+                raise ValueError("排序键的指标名必须是非空字符串，得到 ''")
+            return self._string_column(key)
+        if _is_numeric_constant(key):
+            return (float(key),) * len(self._points)
+        if not is_sort_key_node(key):
+            raise ValueError(_SORT_KEY_BAD_MSG.format(key))
+        node = normalize_sort_key(key)
+        if isinstance(node, str):
+            return self._string_column(node)
+        if _is_numeric_constant(node):
+            return (float(node),) * len(self._points)
+        if not is_sort_key_node(node):
+            raise ValueError(_SORT_KEY_BAD_MSG.format(node))
+        cached = self._columns.get(node)
+        if cached is not None:
+            self._column_reused += 1
+            return cached
+        out: List[Any] = []
+        _collect_arith_aggregates(node, out)
+        for agg in out:
+            if agg in self._aggregates:
+                self._aggregate_reused += 1
+        if out:
+            _compute_aggregate_values(
+                out, self._points, self._metric_getter, self._get_axis, self._aggregates
+            )
+        column = tuple(
+            _arith_value(node, point, self._metric_getter, self._aggregates, self._get_axis)
+            for point in self._points
+        )
+        self._columns[node] = column
+        return column
+
+    def _string_column(self, name: str) -> Tuple[float, ...]:
+        cached = self._columns.get(name)
+        if cached is not None:
+            self._column_reused += 1
+            return cached
+        column = tuple(
+            _arith_value(name, point, self._metric_getter, None, self._get_axis)
+            for point in self._points
+        )
+        self._columns[name] = column
+        return column
+
+
+def sort_key_columns(
+    points: Iterable[Any],
+    keys: Iterable[Any],
+    *,
+    metric_getter: Callable[[Any, str], Any],
+    axis_getter: Optional[Callable[[Any, str], Any]] = None,
+) -> Tuple[Tuple[float, ...], ...]:
+    """7.69：多条排序键在同一候选点集上各求一条 `float` 整列（`keys` 顺序对应返回元组），等价于逐键 `sort_key_values`，
+    但共用一个 `SortKeyContext`（`points` 只转一次元组、跨列共享聚合表、重复 / 折叠等价键复用整列缓存）。
+
+    例：`sort_key_columns(pts, [avg_by(g, kills), kills - avg_by(g, kills)], ...)` 里 `avg_by(g, kills)` 只在候选点集上算一次
+    （逐键 `sort_key_values` 会算两次）；`keys` 里同一键出现多次时只算第一遍，后续直接复用。校验与报错顺序同逐键调用（首个非法键先报）。
+    """
+    context = SortKeyContext(points, metric_getter=metric_getter, axis_getter=axis_getter)
+    return tuple(context.values(key) for key in keys)
 
 
 def _compare_matches(

@@ -71,6 +71,13 @@ pareto / score / rows`。本模块把这些查询抽成不依赖具体 Point 类
 `describe_sort_key` 文本（`avg_by(g, kills)`、`(kills - avg_by(g, kills))`、`0.0`）；`rows` 的 `metrics` 全为非节点（指标名 / 非法值）
 时走旧行循环、文案逐字不变，含节点时逐列先取整列再拼行；指标名字符串与非节点的非法值逐字沿用旧口径（`未知指标 ...`、
 `指标 '...' 不是数值: ...`、轴校验顺序不变）。
+
+排序键求值 CSE（7.69，闭合 7.68 报告 §6 遗留第 2 条前半「排序键跨列 CSE」）：多列入口 `rows`（含节点时）/ `pareto`（非全指标名分支）/
+`score`（非全指标名分支）的节点列共用一个 `memcg_global_filter.SortKeyContext`（`_metric_column` 新增末尾可选参数 `context`，节点列改走
+`context.values(key)`）：跨列共享聚合表（同一聚合节点 `avg_by(g, kills)` 只在整个 `points` 上算一次）、按归一后的键缓存整列（重复列 /
+折叠等价节点只算第一遍并返回同一元组对象）；指标名与数值常量分支不看 `context`，旧文案与取值口径逐字不变（`str` 列仍是逐点
+`metric_getter` 原值，`float` 列仍是同值列）；单列入口 `values / marginal / pivot*` 与 `rank_points* / top_points* / best_point` 不变。
+跨调用复用由调用方持有同一个 `SortKeyContext`（或直接 `sort_key_columns`）完成，结果类方法保持无状态、不跨调用持有缓存。
 """
 from __future__ import annotations
 
@@ -79,6 +86,7 @@ import math
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from .memcg_global_filter import (
+    SortKeyContext,
     describe_sort_key,
     is_sort_key_node,
     normalize_sort_key,
@@ -236,18 +244,23 @@ def _metric_column(
     *,
     metric_getter: MetricGetter,
     axis_getter: Optional[Callable[[Any, str], Any]] = None,
+    context: Optional[SortKeyContext] = None,
 ) -> List[Any]:
     """7.66：对一个已归一的查询键（`str` 指标名 / `float` 常量 / 排序键节点）在 `items` 上取整列原始值（与 `items` 等长同序）。
 
     - `str` 指标名 → 逐点 `metric_getter(point, 名称)`（原始值，`None` / 非数值由调用方按各自文案报错，与旧口径一致）；
     - 数值常量（`float`，节点折成常量如 `kills - kills` → `0.0`）→ `[key] * len(items)`；
     - 其它（已归一的排序键表达式节点）→ `sort_key_values(items, key, metric_getter=metric_getter, axis_getter=axis_getter)` 转 `list`
-      （聚合 / 分组 / 嵌套聚合在整个 `items` 上求一次；逐点 `None` / 非数值 / `NaN` 按算术表达式文案报错）。
+      （聚合 / 分组 / 嵌套聚合在整个 `items` 上求一次；逐点 `None` / 非数值 / `NaN` 按算术表达式文案报错）；
+    - 7.69：新增末尾可选参数 `context`（`SortKeyContext`）—— 节点列改走 `context.values(key)` 转 `list`（跨列共享聚合表与整列缓存）；
+      `str` / `float` 分支不看 `context`（与旧口径逐字一致）；`context=None` 时仍逐列 `sort_key_values`。
     """
     if isinstance(key, str):
         return [metric_getter(point, key) for point in items]
     if isinstance(key, float):
         return [key] * len(items)
+    if context is not None:
+        return list(context.values(key))
     return list(
         sort_key_values(items, key, metric_getter=metric_getter, axis_getter=axis_getter)
     )
@@ -871,9 +884,10 @@ def pareto(
     else:
         labels = [_key_label(name) for name in names]
         columns: Dict[int, List[Any]] = {}
+        context = SortKeyContext(items, metric_getter=metric_value, axis_getter=axis_getter)
         for position, name in enumerate(names):
             columns[position] = _metric_column(
-                items, name, metric_getter=metric_value, axis_getter=axis_getter
+                items, name, metric_getter=metric_value, axis_getter=axis_getter, context=context
             )
         for index, _p in enumerate(items):
             vec = []
@@ -960,11 +974,12 @@ def score(
                 vals.append(numeric_metric(v, name))
             raw[name] = vals
     else:
+        context = SortKeyContext(items, metric_getter=metric_value, axis_getter=axis_getter)
         for name in names:
             label = _key_label(name)
             vals = []
             for v in _metric_column(
-                items, name, metric_getter=metric_value, axis_getter=axis_getter
+                items, name, metric_getter=metric_value, axis_getter=axis_getter, context=context
             ):
                 if v is None:
                     raise ValueError(f"指标 {label!r} 在该点为 None，无法评分")
@@ -1006,7 +1021,10 @@ def rows(
       （聚合 / 分组节点基准是整个候选点集；`axis_getter` 透传，默认 `point_axis`），列名（字典键）是归一后的指标名
       （`kills + 0` → `"kills"`，与指标名列同键同值）或 `describe_sort_key` 文本（`avg_by(g, kills)`、
       `(kills - avg_by(g, kills))`、`0.0`）；指标名列与非法非节点列仍逐点 `metric_value(p, m)`（原样作键）；同名后写的列
-      覆盖先写的（与旧 `rows(["kills", "kills"])` 行为一致）；列按 `metrics` 给定顺序逐列求值，列间不做公共子表达式复用；
+      覆盖先写的（与旧 `rows(["kills", "kills"])` 行为一致）；列按 `metrics` 给定顺序逐列求值；
+    - 7.69：含节点的列路径改让所有节点列共用一个 `SortKeyContext`（`_metric_column(..., context=context)`）—— 跨列共享聚合表
+      （`rows(pts, [avg_by(g, kills), kills - avg_by(g, kills)])` 里 `avg_by(g, kills)` 只算一次）并对归一后相同的节点列复用整列缓存
+      （重复的 `avg_by(g, kills)` 或折叠等价节点只算第一遍）；指标名列仍逐点 `metric_value(p, m)`（不走上下文，与旧口径一致）；
     - 空点集上节点列按 `sort_key_values` 边界（逐点表达式得 `[]`、裸聚合如 `avg(kills)` 报「没有任何数值」）。
     """
     metrics_list = list(metrics)
@@ -1020,17 +1038,24 @@ def rows(
         return out
     items = list(points)
     columns: List[Tuple[Any, List[Any]]] = []
+    context: Optional[SortKeyContext] = None
     for m in metrics_list:
         if isinstance(m, str) or not is_sort_key_node(m):
             columns.append((m, [metric_value(p, m) for p in items]))
             continue
         key = _normalize_rank_key(m)
         name = key if isinstance(key, str) else _key_label(key)
+        if not isinstance(key, (str, float)) and context is None:
+            context = SortKeyContext(items, metric_getter=metric_value, axis_getter=axis_getter)
         columns.append(
             (
                 name,
                 _metric_column(
-                    items, key, metric_getter=metric_value, axis_getter=axis_getter
+                    items,
+                    key,
+                    metric_getter=metric_value,
+                    axis_getter=axis_getter,
+                    context=context,
                 ),
             )
         )
