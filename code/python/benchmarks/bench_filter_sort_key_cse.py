@@ -14,7 +14,7 @@
 - sortkey_cse_pure：合成 6 点表（a(X,1) / b(X,2) / c(Y,1) / d(Y,2) / e(X,1) / f(Y,1)，kills [4, 8, 10, 9, 6, 3]）；
   800 轮 × 4 次纯层调用：`rows([G, diff, H])`（取 kills 18 次）/ `pareto([G, diff])`（12 次）/
   `score({G: 0.4, diff: 0.6})`（12 次）/ `sort_key_columns([G, diff, G])`（12 次），每轮合计 54 次取数
-  （逐键 `sort_key_values` 无 CSE 为 18 + 12 + 6 + 24 = 60 次，见下方 `calls` 断言）；
+  （同一组调用里把 `sort_key_columns` 换成逐键 `sort_key_values` ×3 是 18 + 12 + 12 + 24 = 66 次基线，见下方取数断言）；
 - sortkey_cse_scaling：合成 240 点表（g 8 组 × h 5 组，kills 10 ~ 32 周期变化），6 条排序键都引用两个分组聚合
   G = avg_by(g, kills) / H = avg_by(h, kills) 与它们的组合（G, H, G - H, G + H, G * H, (G - H) + G）：
   共享上下文 `sort_key_columns` 每轮只取 kills 480 次（两个聚合各 240 次），逐键 `sort_key_values` 每轮 2 400 次
@@ -350,17 +350,22 @@ def bench_sortkey_cse_pure() -> None:
     assert _close_seq(col_g, [6.0, 6.0, 22 / 3, 22 / 3, 6.0, 22 / 3])
     assert _close_seq(col_h, [5.75, 8.5, 5.75, 8.5, 5.75, 5.75])
 
-    # 取数次数基线：逐键无 CSE —— rows 三节点列 6 + 12 + 6 = 24；pareto 6 + 12 = 18；score 6 + 12 = 18；sort_key_columns 24
+    # 取数次数基线：三个多列入口已自带调用内 CSE —— rows 三节点列 6 + 6 + 6 = 18；pareto 6 + 6 = 12；score 6 + 6 = 12；
+    # 再把 sort_key_columns([G, diff, G]) 换成逐键 sort_key_values ×3 = 6 + 12 + 6 = 24 → 基线 18 + 12 + 12 + 24 = 66
     base_counter, base_getter = _counting_getter()
     rows(pts, [G, diff, H], metric_value=base_getter)
+    assert base_counter[0] == 18, base_counter[0]
     pareto(pts, [G, diff], metric_value=base_getter)
+    assert base_counter[0] == 18 + 12, base_counter[0]
     score(pts, {G: 0.4, diff: 0.6}, metric_value=base_getter)
+    assert base_counter[0] == 18 + 12 + 12, base_counter[0]
     sort_key_values(pts, G, metric_getter=base_getter)
     sort_key_values(pts, diff, metric_getter=base_getter)
     sort_key_values(pts, G, metric_getter=base_getter)
-    assert base_counter[0] == 24 + 18 + 18 + 24, base_counter[0]
+    assert base_counter[0] == 18 + 12 + 12 + 24, base_counter[0]
+    assert base_counter[0] == 66, base_counter[0]
 
-    # 共享上下文：rows 18 + pareto 12 + score 12 + sort_key_columns 12 = 54（比逐键 84 少 30 次取数）
+    # 共享上下文：rows 18 + pareto 12 + score 12 + sort_key_columns 12 = 54（比基线 66 少 12 次取数）
     counter, getter = _counting_getter()
     got_rows = rows(pts, [G, diff, H], metric_value=getter)
     assert counter[0] == 18
@@ -395,8 +400,8 @@ def bench_sortkey_cse_pure() -> None:
     detail = (
         f"{PURE_ROUNDS} iterations × 4 calls / {PURE_TITLE}, "
         f"avg {elapsed / PURE_ROUNDS:.4f} ms/round; "
-        f"kills getter calls per round=54 vs 84 without CSE "
-        f"(rows 18 vs 24, pareto 12 vs 18, score 12 vs 18, sort_key_columns 12 vs 24), "
+        f"kills getter calls per round=54 (rows 18, pareto 12, score 12, sort_key_columns 12) vs 66 baseline "
+        f"(same three views + per-key sort_key_values 24 instead of sort_key_columns 12), "
         f"points=6"
     )
     check_budget("sortkey_cse_pure", elapsed, PURE_BUDGET_MS, detail)
