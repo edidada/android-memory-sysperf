@@ -192,6 +192,26 @@
 - 描述（`_describe_arith`）：`quantile(指标, q)`（如 `kills >= quantile(kills, 90)`、`(quantile(kills, 50) + quantile(kills, 95))`）；
 - 旧契约：`FILTER_AGG_FUNCS` 十一个口径 / `MetricAggregate` 构造期报错 / `_aggregate_value` 其余分支 / `nearest_rank_percentile`
   行为一行不改；六个 `filter_grid` 一行不改即获得任意分位，六个模块同样导出 `MetricQuantile`。
+
+7.54 给跨点聚合的输入放宽为逐点算术表达式（闭合 7.53 报告 §6 遗留「`MetricQuantile` / `MetricAggregate` 不可嵌进另一个聚合（不能写 `quantile(kills - reclaimed, 50)`）」）：
+- `MetricAggregate(name, metric)` 与 `MetricQuantile(metric, q)` 的 `metric` 字段由「非空指标名」放宽为「指标名或逐点算术表达式」：
+  非空 `str` 沿用旧口径；`MetricBinary` / `MetricCall` / `MetricNeg` 视作逐点表达式（其自身构造期校验不变）；`None` / 数值 / `bool` /
+  列表等其它类型仍报 `聚合函数的指标名必须是非空字符串，得到 ...`（`MetricAggregate` 仍先校验函数名再校验输入，`MetricQuantile` 仍先输入后 `q`）；
+- 聚合的输入里**不能再嵌聚合**：表达式树里出现 `MetricAggregate` / `MetricQuantile`（含直接传入聚合节点）报
+  `聚合函数的输入不能再嵌套聚合函数，得到 abs(sum(kills))`；`count` 只接受指标名（表达式报
+  `聚合函数 'count' 只接受指标名，不支持表达式输入，得到 abs(kills)`，在输入校验之后）；
+- 求值：新增 `_collect_operand_numbers(value, points, metric_getter)`——`str` 走 `_collect_numbers`（跳过 `None`，口径同 7.49 ~ 7.53），
+  逐点表达式逐点调用 `_arith_value(expr, point, metric_getter)`（`aggregates=None`，**不跳过** `None`：`None` 报
+  `指标 'kills' 在该点为 None，不能用于算术表达式`、`bool` / 非数值 / `NaN` 沿用 7.47 文案），得到 `float` 列表后交给
+  `_aggregate_value` / `_quantile_value` 原有口径（`min / max / sum / avg / median / p90 / std / p50 / p95 / std_s` / `nearest_rank_percentile`）；
+- 空数值集与单数值文案带主语 `_aggregate_subject(metric)`：指标名仍是 `指标 'nil'`（旧文案逐字不变），表达式为
+  `表达式 (kills - reclaimed)`，如 `聚合函数 'avg' 的表达式 (kills - reclaimed) 在候选点集里没有任何数值（共 0 个点）`、
+  `聚合函数 'std_s' 的表达式 (kills - reclaimed) 只有 1 个数值，样本标准差至少需要 2 个数值（除以 n - 1）`；
+- 描述（`_describe_arith`）：`MetricAggregate` 写 `名(输入的描述)`、`MetricQuantile` 写 `quantile(输入的描述, q)`——指标名输入输出不变
+  （`avg(kills)`、`quantile(kills, 90)`），表达式输入按 `_describe_arith` 自带括号：`avg((kills - reclaimed))`、
+  `quantile((reclaimed_file_kb - (backpressure_steps * 50)), 50)`、`quantile(-kills, 50)`；
+- `compute_aggregates` / `_collect_aggregates` / `_arith_value` / `_compare_matches` / `_eval_node` / `filter_by_metrics` /
+  `normalize_filter` / 六个 `filter_grid` 一行不改；`FILTER_AGG_FUNCS` / `nearest_rank_percentile` / 节点字段 / `==` / `hash` 不变。
 """
 from __future__ import annotations
 
@@ -827,14 +847,55 @@ class MetricCall:
         object.__setattr__(self, "args", tuple(args))
 
 
+def _contains_aggregate(node: Any) -> bool:
+    """7.54：聚合输入表达式里是否（递归）出现 `MetricAggregate` / `MetricQuantile`（聚合不能再嵌聚合）。"""
+    if isinstance(node, (MetricAggregate, MetricQuantile)):
+        return True
+    if isinstance(node, MetricBinary):
+        return _contains_aggregate(node.left) or _contains_aggregate(node.right)
+    if isinstance(node, MetricCall):
+        return any(_contains_aggregate(arg) for arg in node.args)
+    if isinstance(node, MetricNeg):
+        return _contains_aggregate(node.operand)
+    return False
+
+
+def _check_aggregate_input(value: Any) -> None:
+    """7.54：校验聚合节点的输入 `value` —— 非空指标名，或逐点算术表达式（`MetricBinary` / `MetricCall` / `MetricNeg`）。
+
+    - 非空 `str`：指标名（旧口径）；空串报 `聚合函数的指标名必须是非空字符串，得到 ''`；
+    - `MetricAggregate` / `MetricQuantile`（直接传入）：报 `聚合函数的输入不能再嵌套聚合函数，得到 sum(kills)`；
+    - `MetricBinary` / `MetricCall` / `MetricNeg`：表达式里（递归）含聚合节点报同一条文案，否则放行；
+    - 其它类型（`None` / 数值 / `bool` / 列表等）：沿用旧文案 `聚合函数的指标名必须是非空字符串，得到 ...`。
+    """
+    if isinstance(value, str):
+        if not value:
+            raise ValueError(f"聚合函数的指标名必须是非空字符串，得到 {value!r}")
+        return
+    if isinstance(value, (MetricAggregate, MetricQuantile)):
+        raise ValueError(
+            f"聚合函数的输入不能再嵌套聚合函数，得到 {_describe_arith(value)}"
+        )
+    if isinstance(value, (MetricBinary, MetricCall, MetricNeg)):
+        if _contains_aggregate(value):
+            raise ValueError(
+                f"聚合函数的输入不能再嵌套聚合函数，得到 {_describe_arith(value)}"
+            )
+        return
+    raise ValueError(f"聚合函数的指标名必须是非空字符串，得到 {value!r}")
+
+
 @dataclass(frozen=True)
 class MetricAggregate:
     """跨点聚合子表达式节点（7.49）：`name(metric)`，`name` ∈ `FILTER_AGG_FUNCS`。
 
     - `name`：聚合函数名 `min / max / sum / avg / count / median / p90 / std / p50 / p95 / std_s`（大小写敏感；未知或非 `str` 报
       `未知聚合函数 'mode'（可选: 'min', 'max', 'sum', 'avg', 'count', 'median', 'p90', 'std', 'p50', 'p95', 'std_s'）`）；
-    - `metric`：被聚合的指标名（非空字符串；报 `聚合函数的指标名必须是非空字符串，得到 ...`），构造期只校验函数名
-      （先）与指标名（后），不校验指标是否存在（由 `metric_getter` 判定）；
+    - `metric`：被聚合的指标名（非空字符串）**或逐点算术表达式**（7.54：`MetricBinary` / `MetricCall` / `MetricNeg`，逐点求值见
+      `_collect_operand_numbers`）；其它类型（空串 / `None` / 数值 / `bool` / 列表等）报 `聚合函数的指标名必须是非空字符串，得到 ...`；
+      表达式里（递归）出现 `MetricAggregate` / `MetricQuantile` 报 `聚合函数的输入不能再嵌套聚合函数，得到 ...`；`count` 只接受指标名
+      （表达式报 `聚合函数 'count' 只接受指标名，不支持表达式输入，得到 ...`）；构造期只校验函数名（先）、输入（后，含嵌套与 `count`），
+      不校验指标是否存在（由 `metric_getter` 判定）；
     - 语义（求值见 `compute_aggregates` / `_aggregate_value`）：聚合基准是调用时的**候选点集**（`filter_by_metrics`
       收到的全部点；what-if 侧 `criteria` 先经 `subset()` 收窄、整机联动报告侧 `criteria` 先经 `slice_grid()` 收窄后的
       子集）；每个不同的 `MetricAggregate` 节点在逐点过滤前只求值一次（不随过滤迭代收敛）：`min / max / sum / avg /
@@ -850,7 +911,7 @@ class MetricAggregate:
     """
 
     name: str
-    metric: str
+    metric: Any
 
     def __post_init__(self) -> None:
         if not isinstance(self.name, str) or self.name not in FILTER_AGG_FUNCS:
@@ -858,16 +919,20 @@ class MetricAggregate:
                 "未知聚合函数 "
                 f"{self.name!r}（可选: {', '.join(repr(n) for n in FILTER_AGG_FUNCS)}）"
             )
-        if not isinstance(self.metric, str) or not self.metric:
-            raise ValueError(f"聚合函数的指标名必须是非空字符串，得到 {self.metric!r}")
+        _check_aggregate_input(self.metric)
+        if self.name == "count" and not isinstance(self.metric, str):
+            raise ValueError(
+                f"聚合函数 'count' 只接受指标名，不支持表达式输入，得到 {_describe_arith(self.metric)}"
+            )
 
 
 @dataclass(frozen=True)
 class MetricQuantile:
     """任意整数分位的跨点聚合子表达式节点（7.53）：`quantile(metric, q)`，最近秩法（与 `p50 / p90 / p95` 同算法）。
 
-    - `metric`：被聚合的指标名（非空字符串；先校验，报 `聚合函数的指标名必须是非空字符串，得到 ...`），不校验指标是否存在
-      （由 `metric_getter` 判定）；
+    - `metric`：被聚合的指标名（非空字符串；先校验，报 `聚合函数的指标名必须是非空字符串，得到 ...`），**或逐点算术表达式**
+      （7.54：`MetricBinary` / `MetricCall` / `MetricNeg`，与 `MetricAggregate` 同口径——表达式里（递归）出现聚合节点报
+      `聚合函数的输入不能再嵌套聚合函数，得到 ...`），不校验指标是否存在（由 `metric_getter` 判定）；
     - `q`：1 ~ 100 的整数（`bool` 不算；后校验，报 `分位 q 必须是 1 ~ 100 的整数，得到 ...`，与 `nearest_rank_percentile` 同文案）；
     - 语义（求值见 `compute_aggregates` / `_quantile_value`）：聚合基准是调用时的**候选点集**（`filter_by_metrics` 收到的全部点；
       what-if 侧 `criteria` 先经 `subset()` 收窄、整机联动报告侧 `criteria` 先经 `slice_grid()` 收窄后的子集）；每个不同的
@@ -881,12 +946,11 @@ class MetricQuantile:
       `聚合节点 quantile(kills, 90) 不能直接作为过滤条件，请用 MetricCompare 比较`），请放进 `MetricCompare` 的一侧。
     """
 
-    metric: str
+    metric: Any
     q: int
 
     def __post_init__(self) -> None:
-        if not isinstance(self.metric, str) or not self.metric:
-            raise ValueError(f"聚合函数的指标名必须是非空字符串，得到 {self.metric!r}")
+        _check_aggregate_input(self.metric)
         if isinstance(self.q, bool) or not isinstance(self.q, int) or self.q < 1 or self.q > 100:
             raise ValueError(f"分位 q 必须是 1 ~ 100 的整数，得到 {self.q!r}")
 
@@ -952,7 +1016,8 @@ def _arith_value(
     - `MetricAggregate` / `MetricQuantile`：从 `aggregates`（候选点集上由 `compute_aggregates` 预先求出的 `节点 → float`）取值，
       不依赖 `point`；没有求值上下文（`aggregates is None` 或不含该节点）报
       `聚合函数 avg(kills) 需要在候选点集上求值（请通过 filter_by_metrics / compute_aggregates 使用）`（`MetricQuantile` 则是
-      `聚合函数 quantile(kills, 90) 需要在候选点集上求值（...）`）；
+      `聚合函数 quantile(kills, 90) 需要在候选点集上求值（...）`）；7.54 起这两个节点的输入可以是逐点表达式（`MetricBinary` /
+      `MetricCall` / `MetricNeg`，不含聚合），由 `_collect_operand_numbers` 在每个候选点上调用本函数求值（`aggregates=None`）；
     - `MetricCall`：交给 `_call_value`（实参先左后右求值，左侧报错优先，再按函数名计算；`aggregates` 逐层透传）；
     - `MetricNeg`：先按 `operand` 求成 `float` 再取相反数（7.50；`aggregates` 逐层透传，`-avg(kills)` 先求聚合再取负）；
     - `MetricBinary`：先求左再求右（左操作数的报错优先），`/` 且右侧数值 == 0 报 `算术表达式除数不能为 0`；`%` 且右侧
@@ -1109,6 +1174,8 @@ def _collect_numbers(
     跳过取值为 `None` 的点；`bool` 报 `指标 'flag' 的取值 True 是 bool，不能用算术表达式`、非数值报
     `指标 'text' 的取值 'x' 不是数值，不能用算术表达式`、`NaN` 报 `指标 'nan' 在该点为 NaN，不能用于算术表达式`；
     返回按候选点顺序排列的 `float` 列表（可能为空，空列表由调用方决定报错文案）。
+
+    7.54 起只处理指标名输入（`str`）；聚合的逐点表达式输入由 `_collect_operand_numbers` 处理。
     """
     numbers: List[float] = []
     for point in points:
@@ -1125,6 +1192,31 @@ def _collect_numbers(
     return numbers
 
 
+def _aggregate_subject(metric: Any) -> str:
+    """7.54：聚合取值报错文案里的主语 —— 指标名输入 `指标 'nil'`（旧文案逐字不变），表达式输入 `表达式 (kills - reclaimed)`。"""
+    if isinstance(metric, str):
+        return f"指标 {metric!r}"
+    return f"表达式 {_describe_arith(metric)}"
+
+
+def _collect_operand_numbers(
+    value: Any,
+    points: Sequence[Any],
+    metric_getter: Callable[[Any, str], Any],
+) -> List[float]:
+    """收集聚合输入在候选点集上的数值（7.54，`_aggregate_value` 与 `_quantile_value` 共用）。
+
+    - 指标名输入（`str`）：走 `_collect_numbers`（跳过 `None`，`bool` / 非数值 / `NaN` 沿用 7.47 文案），口径与 7.49 ~ 7.53 一致；
+    - 逐点表达式输入（`MetricBinary` / `MetricCall` / `MetricNeg`）：对每个候选点调用
+      `_arith_value(value, point, metric_getter)`（`aggregates=None`，表达式里不含聚合），**不跳过** `None`——`None` 报
+      `指标 'kills' 在该点为 None，不能用于算术表达式`，`bool` / 非数值 / `NaN` / 除零等沿用 7.47 ~ 7.50 算术文案；
+      返回按候选点顺序排列的 `float` 列表（长度恒等于 `len(points)`）。
+    """
+    if isinstance(value, str):
+        return _collect_numbers(value, points, metric_getter)
+    return [_arith_value(value, point, metric_getter) for point in points]
+
+
 def _quantile_value(
     node: MetricQuantile,
     points: Sequence[Any],
@@ -1132,14 +1224,16 @@ def _quantile_value(
 ) -> float:
     """在候选点集 `points` 上求一个 `MetricQuantile` 的值（7.53，由 `compute_aggregates` 调用）。
 
-    取值口径与 `_aggregate_value` 相同（`_collect_numbers`：跳过 `None`、`bool` / 非数值 / `NaN` 沿用 7.47 文案），
-    一个数值都没有报 `聚合函数 'quantile' 的指标 'nil' 在候选点集里没有任何数值（共 3 个点）`；
+    取值口径与 `_aggregate_value` 相同（7.54 起经 `_collect_operand_numbers`：指标名输入走 `_collect_numbers` 跳过 `None`，
+    逐点表达式输入逐点走 `_arith_value` 不跳过 `None`；`bool` / 非数值 / `NaN` 沿用 7.47 文案），
+    一个数值都没有报 `聚合函数 'quantile' 的指标 'nil' 在候选点集里没有任何数值（共 3 个点）`（表达式输入为
+    `聚合函数 'quantile' 的表达式 (kills - reclaimed) 在候选点集里没有任何数值（共 0 个点）`）；
     然后返回 `nearest_rank_percentile(numbers, node.q)`（`rank = (q * n + 99) // 100`，升序后第 `rank - 1` 个，恒为 `float`）。
     """
-    numbers = _collect_numbers(node.metric, points, metric_getter)
+    numbers = _collect_operand_numbers(node.metric, points, metric_getter)
     if not numbers:
         raise ValueError(
-            f"聚合函数 'quantile' 的指标 {node.metric!r} 在候选点集里没有任何数值"
+            f"聚合函数 'quantile' 的{_aggregate_subject(node.metric)} 在候选点集里没有任何数值"
             f"（共 {len(points)} 个点）"
         )
     return nearest_rank_percentile(numbers, node.q)
@@ -1166,6 +1260,10 @@ def _aggregate_value(
       （`p50` 偶数个取较小的中间数、`p95` 在 `n <= 19` 时即最大值）；`std_s` 样本标准差：`mean = total / n`、
       `math.sqrt(sum((x - mean) ** 2 for x in numbers) / (n - 1))`，数值个数只有 1 个时报
       `聚合函数 'std_s' 的指标 'v' 只有 1 个数值，样本标准差至少需要 2 个数值（除以 n - 1）`。
+
+    7.54 起取值改经 `_collect_operand_numbers`：`metric` 为逐点表达式（`MetricBinary` / `MetricCall` / `MetricNeg`）时逐点走
+    `_arith_value`（`None` / `bool` / 非数值 / `NaN` / 除零按算术表达式文案报错，不跳过任何点），空数值集与单数值文案的主语改为
+    `_aggregate_subject`（`表达式 (kills - reclaimed)`）；`count` 仍只接受指标名（构造期已拦下表达式输入）。
     """
     if node.name == "count":
         count = 0
@@ -1173,10 +1271,10 @@ def _aggregate_value(
             if metric_getter(point, node.metric) is not None:
                 count += 1
         return float(count)
-    numbers = _collect_numbers(node.metric, points, metric_getter)
+    numbers = _collect_operand_numbers(node.metric, points, metric_getter)
     if not numbers:
         raise ValueError(
-            f"聚合函数 {node.name!r} 的指标 {node.metric!r} 在候选点集里没有任何数值"
+            f"聚合函数 {node.name!r} 的{_aggregate_subject(node.metric)} 在候选点集里没有任何数值"
             f"（共 {len(points)} 个点）"
         )
     if node.name == "min":
@@ -1202,7 +1300,7 @@ def _aggregate_value(
     if node.name == "std_s":
         if n < 2:
             raise ValueError(
-                f"聚合函数 {node.name!r} 的指标 {node.metric!r} 只有 {n} 个数值，"
+                f"聚合函数 {node.name!r} 的{_aggregate_subject(node.metric)} 只有 {n} 个数值，"
                 "样本标准差至少需要 2 个数值（除以 n - 1）"
             )
         return math.sqrt(sum((x - mean) ** 2 for x in numbers) / (n - 1))
@@ -1252,7 +1350,10 @@ def compute_aggregates(
       不遍历 `points`；
     - 语义见 `MetricAggregate` / `_aggregate_value`（`None` 跳过、`count` 数非 `None` 点数、空数值集报
       `聚合函数 'avg' 的指标 'nil' 在候选点集里没有任何数值（共 3 个点）`）与 7.53 的 `MetricQuantile` / `_quantile_value`
-      （同取值口径，空数值集报 `聚合函数 'quantile' 的指标 'nil' 在候选点集里没有任何数值（共 3 个点）`）。
+      （同取值口径，空数值集报 `聚合函数 'quantile' 的指标 'nil' 在候选点集里没有任何数值（共 3 个点）`）；7.54 起两类节点的
+      `metric` 可以是逐点算术表达式（`MetricBinary` / `MetricCall` / `MetricNeg`，不含聚合），取值经 `_collect_operand_numbers`
+      逐点调用 `_arith_value`（`None` / `bool` / 非数值 / `NaN` 按算术表达式文案报错，不跳过点），空数值集文案主语为
+      `表达式 (kills - reclaimed)`。
     """
     node = normalize_filter(expr)
     out: List[Any] = []
@@ -1294,15 +1395,17 @@ def _compare_matches(
 
 
 def _describe_arith(node: Any) -> str:
-    """算术操作数文案（7.47；7.48 起含 `MetricCall`；7.49 起含 `MetricAggregate`；7.50 起含 `MetricNeg`；7.53 起含 `MetricQuantile`）：指标名原样、数值用 `repr`、
+    """算术操作数文案（7.47；7.48 起含 `MetricCall`；7.49 起含 `MetricAggregate`；7.50 起含 `MetricNeg`；7.53 起含 `MetricQuantile`；
+    7.54 起聚合节点的输入也按 `_describe_arith` 描述）：指标名原样、数值用 `repr`、
     `MetricBinary` → `(左 op 右)`（嵌套二元子式自己带括号）、`MetricCall` → `名(参1, 参2, ...)`（实参按 `_describe_arith`
-    各自描述）、`MetricAggregate` → `名(指标)`（如 `avg(kills)`、`count(nil)`）、`MetricNeg` → `-` + 内层描述（内层是
+    各自描述）、`MetricAggregate` → `名(输入描述)`（指标名 `avg(kills)`、`count(nil)`；表达式 `avg((kills - reclaimed))`）、
+    `MetricNeg` → `-` + 内层描述（内层是
     `MetricNeg` 或负数值时加圆括号：`-(-kills)`、`-(-2.5)`，其余直接拼接：`-kills`、`-(kills + 1)`、`-abs(kills)`、`-avg(kills)`）、
-    `MetricQuantile` → `quantile(指标, q)`（如 `quantile(kills, 90)`）。"""
+    `MetricQuantile` → `quantile(输入描述, q)`（指标名 `quantile(kills, 90)`；表达式 `quantile((kills - reclaimed), 50)`、`quantile(-kills, 50)`）。"""
     if isinstance(node, MetricAggregate):
-        return f"{node.name}({node.metric})"
+        return f"{node.name}({_describe_arith(node.metric)})"
     if isinstance(node, MetricQuantile):
-        return f"quantile({node.metric}, {node.q})"
+        return f"quantile({_describe_arith(node.metric)}, {node.q})"
     if isinstance(node, MetricCall):
         return f"{node.name}({', '.join(_describe_arith(arg) for arg in node.args)})"
     if isinstance(node, MetricNeg):

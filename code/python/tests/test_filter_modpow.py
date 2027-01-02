@@ -26,7 +26,8 @@
 走查 HE ~ HI：
 - HE 纯层：`FILTER_ARITH_OPS` 六元组、六个模块导出同一 `MetricNeg`；`MetricNeg` 构造 / 字段 / eq / hash / 任意嵌套与
   全部校验报错（空指标名、`bool`、`NaN` / `inf`、`None` / 其它节点 / 列表）；`%` / `**` 构造与未知运算符新文案；
-  `MetricAggregate` 指标名仍须字符串；`normalize_filter` 对 `MetricNeg` 直接 / 嵌 `all` / 经 `check_filter_expr` 被拒
+  7.54 起 `MetricAggregate` 的输入也可以是 `MetricNeg` / `MetricBinary` / `MetricCall` 逐点表达式（详见 `test_filter_agg_expr_input.py`），
+  非法操作数仍由 `MetricNeg` 自身报错；`normalize_filter` 对 `MetricNeg` 直接 / 嵌 `all` / 经 `check_filter_expr` 被拒
   （`-kills`、`-(kills + 1)`、`-(-kills)`、`-abs(kills)`、`-avg(kills)`、`-2.5`、`-(-2.5)`），`MetricCompare` 两侧带
   `MetricNeg` 原样放行与双重取反归一；`normalize_where` 仍拒绝 `MetricNeg`（旧不支持文案）；`describe_filter` 的
   `MetricNeg` / `%` / `**` 描述；`filter_by_metrics` 的 `%`（正负被除数 / 除数、嵌套加法）、`**`（平方 / 0 次 / 分数 /
@@ -543,10 +544,14 @@ def test_modpow_pure_layer():
         _val_err(lambda: MetricNeg(MetricNeg(True)))
         == "算术表达式操作数不能是 bool，得到 True"
     )
-    # 聚合函数的指标名仍须字符串（MetricNeg 不能当聚合指标）
+    # 7.54 起 MetricNeg 可当聚合输入（逐点表达式）；非法操作数仍由 MetricNeg 自身报错
+    neg_agg = MetricAggregate("avg", MetricNeg("kills"))
+    assert neg_agg.metric == MetricNeg("kills")
+    assert neg_agg == MetricAggregate("avg", MetricNeg("kills"))
+    assert neg_agg != MetricAggregate("avg", "kills")
     assert (
-        _val_err(lambda: MetricAggregate("avg", MetricNeg("kills")))
-        == "聚合函数的指标名必须是非空字符串，得到 MetricNeg(operand='kills')"
+        _val_err(lambda: MetricAggregate("avg", MetricNeg(None)))
+        == "算术表达式操作数必须是指标名、数值或 MetricBinary 节点，得到 None"
     )
 
     # 5) % / ** 构造：新运算符进 FILTER_ARITH_OPS，未知运算符文案列全六个
