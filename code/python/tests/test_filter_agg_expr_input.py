@@ -1009,11 +1009,14 @@ def test_agg_expr_input_pure_layer():
     ) == ["c"]
     assert keep(MetricCompare(MetricQuantile(F, 50), ">", MetricAggregate("median", F))) == []
 
-    # 12) 四种写法等价（直接节点 / {"all": [node]} / [node] / 双重取反）
+    # 12) 四种写法等价（直接节点 / [node] / 双重取反归一为同一节点；{"all": [node]} 归一为单子 MetricAll）
     node = MetricCompare(F, ">=", MetricAggregate("avg", F))
-    for written in (node, {"all": [node]}, [node], MetricNot(MetricNot(node))):
+    for written in (node, [node], MetricNot(MetricNot(node))):
         assert normalize_filter(written) == node
         assert keep(written) == ["b", "c"]
+    assert normalize_filter({"all": [node]}) == MetricAll((node,))
+    assert keep({"all": [node]}) == ["b", "c"]
+    assert keep(MetricAll((node,))) == ["b", "c"]
 
 
 def test_agg_expr_input_on_walkthrough_d_lmkd():
