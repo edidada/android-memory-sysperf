@@ -16,8 +16,9 @@
 - memcg_global_subset_attribution_cost_benefit：走查 DI / DO / DQ 的 3 行报告 `low_kb=(500,) × protect_low=(True,) ×
   lmkd_kill_timeout_ms [0, 1000, 2000]`（CI 底座，行序 timeout 0 / 1000 / 2000）；每轮断言 `[r.lmkd_kills for r in
   report.rows] == [2, 2, 1]`；`report.subset(lmkd_kill_timeout_ms=1000)`：1 行（复用 `report.rows[1]`）、
-  `low_kb == (500,)` / `protect_low == (True,)` / `lmkd_min_adj == (800,)` / `lmkd_kill_timeout_ms == (1000,)` /
-  `lmkd_kill_heaviest == (True,)`、`grid.axis_values == {low (500,), protect (True,), timeout (1000,)}`、
+  `low_kb == (500,)` / `protect_low == (True,)` / `lmkd_min_adj == ()`（快照轴未扫 → 空元组） /
+  `lmkd_kill_timeout_ms == (1000,)` / `lmkd_kill_heaviest == ()`、`grid.axis_values == {low (500,), protect (True,),
+  timeout (1000,)}`、
   `kills_by_pid()` 101 `{kills 1, freed 100, ts (0,)}` + 102 `{kills 1, freed 100, ts (1000,)}`、`kill_timeline()`
   2 条、`kill_attribution()` 2 行；`report.subset(low_kb=500, protect_low=True)`：3 行、视图与全报告逐字段一致；
   `report.kill_attribution()` 5 行（pids [101, 102, 101, 102, 101]、timeout [0, 0, 1000, 1000, 2000]）；
@@ -368,9 +369,9 @@ def bench_subset_cost_benefit() -> None:
         assert sub.rows[0] is report.rows[1]
         assert sub.low_kb == (500,)
         assert sub.protect_low == (True,)
-        assert sub.lmkd_min_adj == (800,)
+        assert sub.lmkd_min_adj == ()  # 快照字段不是本次扫描轴 → 轴元组恒空
         assert sub.lmkd_kill_timeout_ms == (1000,)
-        assert sub.lmkd_kill_heaviest == (True,)
+        assert sub.lmkd_kill_heaviest == ()
         assert sub.grid.axis_values == {
             "link.low_kb": (500,),
             "link.protect_low": (True,),

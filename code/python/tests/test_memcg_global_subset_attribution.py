@@ -570,9 +570,9 @@ def test_cost_benefit_report_subset_narrows_rows_and_grid():
     assert [r.lmkd_kills for r in report.rows] == [2, 2, 1]
     assert report.low_kb == (500,)
     assert report.protect_low == (True,)
-    assert report.lmkd_min_adj == (800,)
+    assert report.lmkd_min_adj == ()  # 快照字段不是本次扫描轴 → 轴元组恒空
     assert report.lmkd_kill_timeout_ms == (0, 1000, 2000)
-    assert report.lmkd_kill_heaviest == (True,)
+    assert report.lmkd_kill_heaviest == ()
 
     # ---- 过滤成 1 行：lmkd_kill_timeout_ms=1000（第 2 行：101@0 + 102@1000）----
     sub = report.subset(lmkd_kill_timeout_ms=1000)
@@ -593,9 +593,9 @@ def test_cost_benefit_report_subset_narrows_rows_and_grid():
     assert sub.zram_compress_some_per_compress_ms == ()
     assert sub.compressibility_group is None
     assert sub.group_compressibility == ()
-    assert sub.lmkd_min_adj == (800,)
+    assert sub.lmkd_min_adj == ()  # 未扫过的快照轴保持原空元组
     assert sub.lmkd_kill_timeout_ms == (1000,)
-    assert sub.lmkd_kill_heaviest == (True,)
+    assert sub.lmkd_kill_heaviest == ()
 
     # grid 与报告同步收窄
     assert sub.axis_names == report.axis_names
@@ -656,9 +656,9 @@ def test_cost_benefit_report_subset_narrows_rows_and_grid():
     assert chained.rows[0] is report.rows[0]
     assert chained.low_kb == (500,)
     assert chained.protect_low == (True,)
-    assert chained.lmkd_min_adj == (800,)
+    assert chained.lmkd_min_adj == ()
     assert chained.lmkd_kill_timeout_ms == (0,)
-    assert chained.lmkd_kill_heaviest == (True,)
+    assert chained.lmkd_kill_heaviest == ()
     assert chained.grid.axis_values == {
         "link.low_kb": (500,),
         "link.protect_low": (True,),
@@ -819,9 +819,11 @@ def test_cost_benefit_report_kill_attribution_matches_grid():
     # 按 pid 派生「在哪些参数组合被杀」：101 在三档冷却都杀过，102 只在 0 / 1000 杀过
     assert [r["lmkd_kill_timeout_ms"] for r in rows if r["pid"] == 101] == [0, 1000, 2000]
     assert [r["lmkd_kill_timeout_ms"] for r in rows if r["pid"] == 102] == [0, 1000]
-    # 按 ts 派生「这一刀哪个点杀的」：ts 0 上 3 刀来自 timeout 0 / 1000 / 2000 三行
+    # 按 ts 派生「这一刀哪个点杀的」：ts 0 上 4 刀——timeout 0 行同步连杀 101 → 102（2 刀），
+    # timeout 1000 行与 timeout 2000 行各杀 101（1 刀）→ (0, 101) / (0, 102) / (1000, 101) / (2000, 101)
     assert [(r["lmkd_kill_timeout_ms"], r["pid"]) for r in rows if r["ts_ms"] == 0] == [
         (0, 101),
+        (0, 102),
         (1000, 101),
         (2000, 101),
     ]
