@@ -1098,13 +1098,15 @@ def test_group_weighted_quantile_on_cost_benefit_reports():
     assert ge_c60.compress_ms_per_mb == (0.0, 5.12)
     assert [r.compress_ms for r in ge_c60.rows] == [0.0, 0.0, 0.0, 0.0, 4.5, 0.0, 0.0, 3.0]
 
-    # 2) 加权 q75 = {0: 0.0, 1000: 4.5}（zram=1000 组累计 2 700 < target 2 850 需取到 4.5）→ >= 它仅行 7；> 它空结果
+    # 2) 加权 q75 = {0: 0.0, 1000: 4.5}（zram=1000 组累计 2 700 < target 2 850 需取到 4.5）→ >= 它为 zram=0 组 6 个零值行 + 行 7；> 它空结果
     qc75 = _wq(ZRAM, "compress_ms", "total_reclaimed_kb", 75)
     tc75 = compute_aggregates(
         MetricCompare(qc75, ">=", 0), q_pairs, metric_getter=q_getter, axis_getter=q_axis
     )[qc75]
     assert tc75 == {0: 0.0, 1_000: 4.5}
-    assert _ids(mq.filter_grid(MetricCompare("compress_ms", ">=", qc75)).rows) == (id(R[7]),)
+    assert _ids(mq.filter_grid(MetricCompare("compress_ms", ">=", qc75)).rows) == tuple(
+        id(R[i]) for i in (0, 1, 4, 5, 7, 8, 9)
+    )
     assert _val_err(lambda: mq.filter_grid(MetricCompare("compress_ms", ">", qc75))) == (
         "按指标条件 compress_ms > wquantile_by(memcg.zram_limit_kb, compress_ms, total_reclaimed_kb, 75) "
         "过滤后没有任何行（当前报告共 12 行）"
