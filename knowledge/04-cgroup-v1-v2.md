@@ -1390,6 +1390,95 @@ min 从 300 降到 200 后步 2 的 action 从 direct 变 kswapd（同一份场�
   `memcg_global_cost_benefit_mixed`（走查 CF 网格 150 轮：swapped `[300, 299, 300, 299]`、free_floor `[400, 500, 400, 500]`、zram_peak `[200, 99, 200, 99]`、ms `[2.25, 1.495, 2.25, 1.495]`、cost_some `[0.0, 0.0, 9.0, 5.98]`、some `[2.0, 2.0, 11.0, 7.98]`，每轮合计 swapped 1 198 / free_floor 1 800 / zram_peak 598 / ms 7.49 / cost_some 14.98 / some 22.98）；
   `memcg_global_cost_benefit_queries`（CF 报告上 2 000 轮：2 × marginal + pivot + pareto + score + find，每轮 marginal 合计 14.48 / pivot 7.98 / score(−1) 1.0 / 前沿 1 点 / cost_some 5.98）。
 
+### 4.14 整机补不满 min 水位 → LMKD 兜底（7.29）
+
+4.8 建立整机联动层时给 `under_min_kb = max(0, min_kb − free_kb)` 留了一句「真实系统此时由 LMKD 兜底杀进程——那是 `reclaim_sim` 的职责，本模块只记录缺口，不做整机杀进程」。4.10 ~ 4.13 把整机换出代价、非线性 zram 压缩耗时和非线性轴扫都接上去以后，这个缺口更显眼：走查 BQ / AL 的 zram 满了、整机回收补不到 min，模型只能把 `under_min_kb` 记成 50 / 100 让整机 PSI 一路走高，没法回答「真机上这时候会发生什么、杀了谁、杀掉以后 some/full 回落到哪」。7.29 把 `reclaim_sim` 旧路径（水位不足 → 杀进程：冷却 + `select_victim` + kill 后 `relieve`）原样接到整机联动层：`GlobalLinkConfig` 末尾加 `lmkd: Optional[LinkLmkdConfig] = None`（默认 `None`，不做整机杀进程、旧行为逐字段不变），配置后整机回收 + 换出代价 `add_some` 之后若仍 `sim.free_kb < min_kb`，就跨全部组挑 `oom_score_adj >= min_adj` 的存活成员杀到 `>= min_kb` 或冷却挡住 / 没有候选为止。
+
+#### 4.14.1 口径与边界
+
+| 字段 / 出口 | 默认 | 校验 / 报错 | 作用 |
+| --- | --- | --- | --- |
+| `LinkLmkdConfig.min_adj` | `900` | 不在 `[0, 1000]` → `min_adj 必须在 [0, 1000] 之间` | 可被杀成员的最低 `oom_score_adj`（同 `reclaim_sim.reclaim_adj_threshold` / `memcg.kill_adj`）；`adj == min_adj` 可杀 |
+| `LinkLmkdConfig.kill_timeout_ms` | `1000` | `< 0` → `kill_timeout_ms 不能为负` | 两次 LMKD 击杀的最小间隔（ms）；首次不受限；`0` 允许同一步同步连杀 |
+| `LinkLmkdConfig.kill_heaviest` | `True` | 不是 bool → `kill_heaviest 必须是 bool` | 同 `oom_score_adj` 时 True 先比 rss（`anon_kb + file_kb`）再比 pid 最大、False 同分取 pid 最小（透传 `lmkd.select_victim`） |
+| `GlobalLinkConfig.lmkd` | `None` | 非 None 时构造期调 `validate_link_lmkd_config` | 加在字段表末尾（`zram_compress` 之后），旧位置参数兼容；`None` = 不做整机杀进程 |
+| `GlobalLinkKill` | — | — | `(ts_ms, group, pid, name, oom_score_adj, freed_kb, reason="lmkd_under_min")`；`freed_kb` = 常驻 anon + file + zram 压缩块（同 `MemcgSimulator._kill` 口径），`reason` 恒为 `LMKD_UNDER_MIN_REASON == "lmkd_under_min"` |
+| `GlobalLinkStep.kills` / `.blocked_reason` | `()` / `None` | — | 本步击杀记录元组；`blocked_reason` 为 `"kill_timeout"`（冷却挡住）或 `"no_victim"`（没有 `adj >= min_adj` 的存活成员），补满 min 或 `lmkd=None` 时为 `None` |
+| `summary()` 追加 4 键 | `0 / 0 / {} / []` | — | `lmkd_kills`（累计击杀成员数）、`lmkd_blocked_steps`（被挡住 / 没候选的步数）、`lmkd_blocked_reason_counts`（原因 → 次数）、`lmkd_killed_pids`（按击杀顺序的 pid 列表）；**不进** `groups.<组>.killed_pids`（那是组内 OOM 口径） |
+
+- 单步顺序（新增一段在换出代价之后）：组内结算（charge → 组内换入 → high/max → 组内 OOM）→ `reclaim_action(free, {min, low})` → `action != ok` 时整机回收到 `low_kb` → `sys_psi.observe(action)` → 线性换出代价 `add_some` → 非线性 zram 压缩 `add_some` → **LMKD 兜底 `_lmkd_fallback(ts_ms)`** → 每杀一次 `sys_psi.relieve()` → `under_min = max(0, min_kb − free_kb)` → 计数 / 快照。
+- 兜底循环（`_lmkd_fallback`）：`while sim.free_kb < min_kb`：① `_lmkd_kill_allowed(ts_ms)`（`last_lmkd_kill_ts_ms is None` 或 `ts_ms − last >= kill_timeout_ms`，否则 `blocked_reason="kill_timeout"` break）；② `_pick_lmkd_victim()`（`None` 则 `blocked_reason="no_victim"` break）；③ `freed = sim._kill(victim)`（`free_kb += freed`、`zram_used_kb −= zram_kb`，成员 `killed=True`、anon / file / zram / swapped 清零）→ `last_lmkd_kill_ts_ms = ts_ms` → 记 `GlobalLinkKill` → 追加进 `kills`；循环结束后若 `blocked_reason` 非 None 则 `lmkd_blocked_steps += 1` 并累加 `lmkd_blocked_reason_counts[reason]`（一步最多记一次）。判定顺序与 `reclaim_sim._kill_loop` 一致：**先查冷却再挑 victim**（冷却中即使有候选也记 `kill_timeout`）。
+- 冷却语义：默认 `kill_timeout_ms=1000` 时同一步（同一个 `ts_ms`）杀完一个后距 `last` 为 0 < 1000，第二步必被挡 → 一步默认只杀一个成员；只有 `kill_timeout_ms=0` 才会在同一步把够格成员连续杀完（走查 CK）。`last_lmkd_kill_ts_ms` 是公开属性，`lmkd=None` 时恒 `None`。
+- victim 选择：**跨全部组**（不分 donor / protected），存活且 `oom_score_adj >= min_adj` 的成员进候选表（pid → 成员），按 `lmkd.select_victim` 规则挑；`memory.low` 只拦整机回收、**不拦 LMKD**（受保护组够格的成员照样被杀，走查 CJ）；`adj < min_adj` 的成员（哪怕 ACTIVE / 占着内存）不会被选（走查 CK 的 `fg_top`）。
+- PSI 与账本：每杀一次调一次 `sys_psi.relieve()`（some / full × `relief_factor=0.4`，低于 `min_reported` 记 0.0，**重置连续 direct 计数**，峰值保留）；没有 kill 的步不 relieve；`compress_ms(kb)` 等线性账本已经把「后续步骤的 observe 基线」抬高，kill 只是把当下 this step 的 some/full 打折。LMKD 击杀不进 `memory.events.oom / oom_kill` / `oom_group_kill`（那是组内 OOM 的账）、不推进组 `memory.pressure`、不回写 `step.groups` 快照（组快照仍是组内结算后的时点）。
+- `under_min_kb` 口径：7.29 起 = **LMKD 兜底之后** `max(0, min_kb − free_kb)`，`under_min_steps` 同步按兜底后 > 0 计步；`lmkd=None`（默认）时与 4.8 / 4.10 ~ 4.13 的旧口径逐字段一致（默认不做整机杀进程，只记录缺口）。
+- 边界（教学简化）：只覆盖「整机回收 / 换出后 `free < min`」这一条水位路径——不接 PSI 等级驱动杀进程（`psi_kill_level` / `decide_kill_level`）、不接 `LmkdStrategy`（滞回 / thrashing / swap 余量 / `use_minfree_levels` / lowmem 兜底）、没有 `oom_group` 整组杀语义、不做 kill 后保护（`kill_after_free` 等）；`GLOBAL_SUMMARY_KEYS` 仍 19 键（新四键只在 `link.summary()`，不进 what-if 扁平化），`memcg_global_whatif` / `memcg_global_cost_benefit` 没有新增 `link.lmkd.*` 轴（要扫杀多少请直接读每次 `summary()`）。
+
+#### 4.14.2 走查 CH ~ CL（`tests/test_memcg_global_lmkd.py`）
+
+**走查 CH：单组整机补不满 min → LMKD 杀 `adj >= min_adj` 的成员补满**
+
+底座：单组 `app`、成员 `app_cache(101, app, adj 500, anon 200, CACHED)` / `app_bg(102, app, adj 700, anon 300, CACHED)`、`MemcgConfig(zram_limit_kb=0, compress_ratio=2.0)`、`link=GlobalLinkConfig(min_kb=200, low_kb=500, lmkd=LinkLmkdConfig(min_adj=600))`（冷却 1000、heaviest True 默认）、free 600、一步 `charge(102, anon 500)`（ts 0）。
+
+| 项 | 值 |
+| --- | --- |
+| 结算前 | `app_bg.anon 300 → 800`、free `600 → 100`、组 usage 1000（`step.groups[0].usage_kb == 1000`）、`oom_killed is None` |
+| 整机 | `action direct_reclaim`；供体 `app` 余量 1000、文件页 0、zram_free `0 − 0 = 0` 换出 0 → `reclaimed_file_kb 0 / swapped_kb 0 / donor_groups () / protected_groups ()` |
+| LMKD | free 100 < 200、首次无冷却 → 候选只有 `app_bg`（adj 700 ≥ 600；`app_cache` adj 500 不够格）→ 击杀释放 `anon 800 + file 0 + zram 0 = 800` → `free 100 → 900`，`under_min_kb 0`、`blocked_reason None` |
+| PSI | observe(direct) some 15.0 / full 0.0 → 一次 relieve ×0.4 → `some 6.0 / full 0.0`，峰值 15.0 |
+| 击杀记录 | `GlobalLinkKill(ts_ms=0, group="app", pid=102, name="app_bg", oom_score_adj=700, freed_kb=800, reason="lmkd_under_min")` |
+| 末态 | `app_bg.killed True` 且 anon / file / zram 清零，`app_cache` 存活；`summary()` app usage 200、`killed_pids []`、`under_min_steps 0`、`global_direct_steps 1`、`lmkd_kills 1`、`lmkd_blocked_steps 0`、`lmkd_blocked_reason_counts {}`、`lmkd_killed_pids [102]`、`sys_psi_some_avg10 6.0`、峰值 15.0 |
+
+**走查 CI：冷却挡住第二步；ts 1000 再杀第二个补满 min（3 步）**
+
+底座：单组 `app`、`v1(101, adj 900, anon 100, CACHED)` / `v2(102, adj 800, anon 100, CACHED)` / `top(103, adj 0, anon 0, ACTIVE)`、`zram_limit_kb=0`、`link=GlobalLinkConfig(min_kb=200, low_kb=500, lmkd=LinkLmkdConfig(min_adj=800, kill_timeout_ms=1000))`、free 200；步 1 `(ts 0, charge(103, anon 200))`、步 2 `(ts 500, 无 charge)`、步 3 `(ts 1000, 无 charge)`。
+
+| 步 | action | free | kills | blocked_reason | under_min | some / full |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | direct | 100（charge 后 0 → 杀 v1 释放 100） | v1(101) freed 100 | `kill_timeout`（杀完剩余 100 < 200，距 kill 0 ms < 1000） | 100 | 6.0 / 0.0（observe 15.0 → relieve） |
+| 2 | direct | 100 | `()` | `kill_timeout`（500 − 0 = 500 < 1000） | 100 | 21.0 / 0.0（无 kill 不 relieve；上一步 relieve 已把连续 direct 归零 → full 仍 0.0） |
+| 3 | direct | 200（杀 v2 释放 100） | v2(102) freed 100 | `None` | 0 | 14.4 / 4.8（observe 36.0 / full 12.0 → relieve ×0.4） |
+
+汇总：`global_direct_steps 3 / kswapd 0 / ok 0`、`under_min_steps 1`（步 2）、`lmkd_kills 2`、`lmkd_blocked_steps 2`、`lmkd_blocked_reason_counts {"kill_timeout": 2}`、`lmkd_killed_pids [101, 102]`、`free_kb 200`、`sys_psi_some_avg10 14.4 / full 4.8`、峰值 `36.0 / 12.0`、app usage 200（只剩 `top`）、`killed_pids []`、`last_lmkd_kill_ts_ms == 1000`。步 1 的 `step.groups[0].usage_kb == 400`（v1 100 + v2 100 + top 200）。
+
+**走查 CJ：`no_victim` 只记缺口；`memory.low` 保护组照样被 LMKD 杀**
+
+- (a) 单组 `app`、`app_cache(101, adj 500, anon 200, CACHED)`、`zram_limit_kb=0`、`link=GlobalLinkConfig(min_kb=200, low_kb=500, lmkd=LinkLmkdConfig(min_adj=900))`、free 600、`charge(101, anon 500)` → anon 700 / free 100；direct、整机回收 0；LMKD 候选为空（adj 500 < 900）→ `kills ()`、`blocked_reason "no_victim"`、`under_min_kb 100`、不 relieve → `some 15.0 / full 0.0`；`app_cache.killed False`；汇总 `lmkd_kills 0 / lmkd_blocked_steps 1 / lmkd_blocked_reason_counts {"no_victim": 1} / lmkd_killed_pids [] / under_min_steps 1 / app usage_kb 700 / free_kb 100`。
+- (b) 单组 `bg(low_kb=1000)`、`bg_worker(201, bg, adj 900, anon 900, CACHED)`、`MemcgConfig(zram_limit_kb=1_000, compress_ratio=2.0)`、`link=GlobalLinkConfig(min_kb=200, low_kb=500, protect_low=True, lmkd=LinkLmkdConfig(min_adj=900))`、free 200、`charge(201, anon 100)` → anon 1000 / free 100；usage 1000 ≤ low 1000 → 供体计划为空、`protected_groups ("bg",)`、`donor_groups ()`、`reclaimed_file_kb 0 / swapped_kb 0`（`memory.low` 拦住了整机回收）→ 但 LMKD 不看 low：`bg_worker` adj 900 ≥ 900 → 击杀释放 1000 → `free 1100`、`zram_used_kb 0`、`under_min_kb 0`、`blocked_reason None`、some 15.0 → 6.0；汇总 `lmkd_kills 1 / lmkd_killed_pids [201] / bg usage_kb 0 / under_min_steps 0`。
+
+**走查 CK：跨组 victim 选择 × `kill_heaviest` 分叉 × `min_adj` 边界 × 同步连杀**
+
+底座：`bg` / `fg` 两组、`bg_a(401, bg, adj 800, anon 100, CACHED)` / `fg_a(402, fg, adj 900, anon 100, CACHED)` / `fg_b(403, fg, adj 900, anon 300, CACHED)` / `fg_top(404, fg, adj 0, anon 0, ACTIVE)`、`zram_limit_kb=0`、`link=GlobalLinkConfig(min_kb=500, low_kb=800, lmkd=LinkLmkdConfig(min_adj=800, kill_timeout_ms=0, kill_heaviest=…))`、free 300、`charge(404, anon 300)`（ts 0）→ free 0、usage bg 100 / fg 700（`step.groups[1].usage_kb == 700`）。
+
+| `kill_heaviest` | 击杀顺序 `(pid, freed_kb, adj)` | 分组 | 末态 |
+| --- | --- | --- | --- |
+| `True`（默认） | `(403, 300, 900)` → `(402, 100, 900)` → `(401, 100, 800)` | fg, fg, bg | free 500 / `killed_pids [403, 402, 401]` / bg usage 0 / fg usage 300（只剩 `fg_top`） |
+| `False` | `(402, 100, 900)` → `(403, 300, 900)` → `(401, 100, 800)` | fg, fg, bg | free 500 / `killed_pids [402, 403, 401]` / bg usage 0 / fg usage 300 |
+
+两变体都：`kill_timeout_ms=0` 允许同一步连杀 3 次；`bg_a` 的 adj 800 == `min_adj` 够格被第 3 个杀；`fg_top` 的 adj 0 不够格且 ACTIVE 留着（fg usage 300）；每次击杀各 relieve 一次 → some `15.0 → 6.0 → 2.4 → 0.96`、full 始终 0.0（每次 observe 后连续 direct 计数 1 < 2 就被 relieve 归零；峰值 15.0）；`blocked_reason None`、`under_min_kb 0`、`lmkd_kills 3`、`lmkd_blocked_steps 0`、OOM 的 `groups.*.killed_pids` 仍为空、`sys_psi_some_avg10 0.96`、`last_lmkd_kill_ts_ms 0`。
+
+**走查 CL：zram 满 + 非线性压缩代价叠加后被 LMKD 击杀（压缩块随 `_kill` 释放）**
+
+底座：走查 BQ 整机单组 `app(compressibility=0.5)`、`app_cache(101, app, adj 500, anon 400, CACHED)`、`MemcgConfig(zram_limit_kb=100, compress_ratio=3.0)`、`link=GlobalLinkConfig(min_kb=100, low_kb=500, zram_compress=_zc(), lmkd=LinkLmkdConfig(min_adj=400, kill_timeout_ms=1000))`、free 600。
+
+| 步 | charge | action | free / zram_used | 换出 / 压缩账 | some / full | LMKD |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1（ts 0） | `charge(101, anon 300)` → anon 700 | kswapd（free 300） | 350 / 100 | 换出 150（r_eff 1.5、cost 100）；`zram_compress_ms 1.125`、`zram_compress_cost_some 4.5`（线性两键 0.0） | 2.0 + 4.5 = 6.5 / 0.0 | free 350 ≥ min 100 无需兜底：`kills ()`、`blocked_reason None`、`under_min 0` |
+| 2（ts 1000） | `charge(101, anon 300)` → anon 850 | direct（free 50） | 1000 / 0 | zram 已满换出 0（`reclaimed_file 0 / swapped 0 / donors ()`） | observe 21.5 → relieve 8.6 / 0.0 | free 50 < 100 → 候选 `app_cache`（adj 500 ≥ 400）→ 击杀释放 `anon 850 + zram 块 100 = 950` → free 1000、zram_used 0；`kills` 1 条（`ts_ms 1000, pid 101, freed_kb 950, reason lmkd_under_min`）、`blocked_reason None`、`under_min 0` |
+
+汇总：`free_kb 1000`、`zram_used_kb 0`、`zram_peak_kb 100`、`global_swapped_kb 150`、`global_zram_compress_ms 1.125`、`global_zram_compress_cost_some 4.5`、`kswapd 1 / direct 1`、`under_min_steps 0`、`lmkd_kills 1`、`lmkd_killed_pids [101]`、`sys_psi_some_avg10 8.6`、峰值 21.5、`groups.app.usage_kb 0`、`killed_pids []`、`groups.app.swapped_kb 0`；被杀成员 `anon / zram / swapped` 全清零。
+
+**`lmkd=None` 对照**：同 CJ(a) 场景不配 `lmkd` → `kills ()`、`blocked_reason None`、`under_min_kb 100`、`some 15.0 / full 0.0`、成员未死；`summary()` 的 `lmkd_kills 0 / lmkd_blocked_steps 0 / lmkd_blocked_reason_counts {} / lmkd_killed_pids []`、`last_lmkd_kill_ts_ms is None`。与 7.28 之前逐字段一致。
+
+**连带同步、测试与基准**
+
+- 连带同步：`GlobalLinkConfig` 新字段加在末尾、`GlobalLinkStep` 新字段带默认值、`summary()` 只追加新键（`GLOBAL_SUMMARY_KEYS` 仍 19 键），旧测试（走查 AH ~ CG 与 7.26 / 7.27 / 7.28 三个基准）逐字段不变。
+- 测试：新建 `tests/test_memcg_global_lmkd.py` 7 例（`test_link_lmkd_config_fields_and_validation` + 走查 CH / CI / CJ / CK / CL + `test_lmkd_none_keeps_old_under_min_behavior`）。
+- 基准：新建 `benchmarks/bench_memcg_global_lmkd.py` 三项（预算各 3 000 ms，由 GitHub Actions 运行）：
+  `memcg_global_lmkd_under_min_kill`（走查 CH 单步 500 轮：每轮 free 900 / 击杀 1 个释放 800 / some 6.0 / 峰值 15.0，合计 free 450 000 / freed 400 000 / kills 500 / some 3 000.0 / 峰值合计 7 500.0）；
+  `memcg_global_lmkd_cooldown_chain`（走查 CI 三步 100 轮：每轮 kills 2 / blocked 2 / under_min_steps 1 / free 200 / some 14.4 / full 4.8，合计 kills 200 / blocked 200 / under_min 100 / some 1 440.0 / full 480.0 / free 20 000）；
+  `memcg_global_lmkd_victim_choice`（走查 CK 两变体 200 轮：每轮 Heavy [403, 402, 401] + Light [402, 403, 401] 共 6 杀 / free 各 500 / some 各 0.96，合计 kills 1 200 / some 384.0 / free 200 000）。
+
 ## 5. 实操
 
 ```bash
@@ -1429,6 +1518,8 @@ adb shell cat /proc/cgroups                       # 查看各控制器启用情�
 
 19. 整机联动代价-收益预设扫描（`memcg_global_cost_benefit`）怎么接上非线性 zram 轴？4 条新轴各改哪本账？为什么 `OPTIONAL_AXES` 扩到 6 条、`PARETO_METRICS` 仍是 6 键？（答：见 knowledge/04 4.13 / 走查 CB ~ CG：`run_memcg_global_cost_benefit_scan` 新增 `zram_compress_ms_per_mb / zram_compress_incompressible_ms_per_mb / zram_compress_some_per_compress_ms` 三条映射到 `link.zram_compress.<字段>`（要求基准 `link.zram_compress` 非 None，否则网格报 `参数组合 {...} 非法: link.zram_compress.* 轴需要 base link 已配置 zram_compress（ZramCompressConfig）`）与 `compressibility_group` + `group_compressibility` 映射到 `group.<组名>.compressibility`（必须成对给，缺一报 `group_compressibility 轴需要同时指定 compressibility_group` / `compressibility_group 需要同时提供 group_compressibility`，未知组报 `未知的组: '<名>'（可用的组: bg, fg）`），轴序固定追加在 `link.compress_ms_per_mb / swap_cost_some_per_mb` 之后，解析与 `replace` 复用 4.12 的 `parse_global_axis / apply_global_axes`；b / h / k 三条只改 `zram_compress_ms / zram_compress_cost_some` 与 some 反馈（走查 CC：k 0 / 2 / 4 → 耗时恒 2.235 / 2.25 ms、low 400 行 some 2.0 / 6.47 / 10.94、low 500 行 2.0 / 6.5 / 11.0；走查 CD 2×2 → 1.5 / 3.0 / 2.25 / 3.75 ms、some 8.0 / 14.0 / 11.0 / 17.0），c 轴改有效压缩比与换出量（走查 CE：c 0.25 / 0.5 / 1.0 → free 350 / 400 / 500、zram 250 / 200 / 99、2.625 / 2.25 / 1.495 ms → some 12.5 / 11.0 / 7.98；走查 CF 混合 2×2 → some 2.0 / 2.0 / 11.0 / 7.98、前沿只留 (0.0, 1.0)）。行末尾加 4 个轴快照（`zram_compress_*` 未配 `link.zram_compress` → None、`group_compressibility` 未指定组 → None），报告末尾加 4 条轴上界 + `compressibility_group`，`find` 加同名关键字，`OPTIONAL_AXES` 2 → 6（`find` 缺轴能提示 `请补全其余轴: group_compressibility` 等）；`PARETO_METRICS` 仍是 6 键、`_row_summary` 仍 17 键——非线性两本账 7.27 就已在前沿里，新轴只是给它们换取值，不需再加指标；未配 `link.zram_compress` 时 c 轴纯空转、旧报告逐字段不变）
 
+20. 整机回收（含换出代价 / 非线性 zram 压缩）之后仍补不满 min 水位，真机上谁来兜底？`MemcgGlobalLink` 的 LMKD 兜底怎么建模、冷却是怎么卡的、为什么 `memory.low` 保护组照样会被杀？（答：见 knowledge/04 4.14 / 走查 CH ~ CL：`GlobalLinkConfig.lmkd: Optional[LinkLmkdConfig] = None`（加在字段表末尾，默认不做整机杀进程、旧行为逐字段不变），`LinkLmkdConfig(min_adj=900, kill_timeout_ms=1000, kill_heaviest=True)` 校验 `min_adj 必须在 [0, 1000] 之间` / `kill_timeout_ms 不能为负` / `kill_heaviest 必须是 bool`；`step()` 在 `sys_psi.observe(action)` → 线性换出代价 `add_some` → 非线性 zram 压缩 `add_some` 之后调 `_lmkd_fallback(ts_ms)`：`while sim.free_kb < min_kb` 先查冷却 `_lmkd_kill_allowed`（距上次击杀 `>= kill_timeout_ms`，首次不受限；默认 1000 ms 时同一步杀完一个后距 last 0 ms → 第二步必记 `blocked_reason="kill_timeout"`，只有 `kill_timeout_ms=0` 才能同步连杀），再 `_pick_lmkd_victim`（跨全部组、存活且 `oom_score_adj >= min_adj`，`lmkd.select_victim`：heaviest True 同分先比 rss 再比 pid 最大、False 取 pid 最小；没有候选记 `no_victim`），杀完 `sim._kill` 释放 anon + file + zram 压缩块（`free += freed`、`zram_used -= zram_kb`）并记 `GlobalLinkKill(..., reason="lmkd_under_min")`，每杀一次整机 PSI `relieve()`（×0.4、连续 direct 归零、峰值保留）；`under_min_kb` 是兜底之后的剩余缺口（走查 CI 步 1 杀 v1 后仍 100 < 200 → 冷却挡住 `under_min 100`、some 6.0；步 2 无 kill some 21.0 / full 0.0；步 3 ts 1000 冷却解除杀 v2 → free 200、observe 36.0 / 12.0 → 14.4 / 4.8；`summary()` 追加 `lmkd_kills 2 / lmkd_blocked_steps 2 / lmkd_blocked_reason_counts {"kill_timeout": 2} / lmkd_killed_pids [101, 102]`）。`memory.low` 只拦整机回收的供体计划（`protected_groups`），LMKD 是整机动作：走查 CJ(b) 中 bg usage 1000 ≤ low 1000、整机 `reclaimed_file 0 / swapped 0`，但 LMKD 仍杀掉 adj 900 的 `bg_worker` 释放 1000 → free 1100 / some 6.0。走查 CH（杀 adj 700 的 `app_bg` 释放 800 → free 900 / some 6.0）、CK（`kill_heaviest=True` 顺序 [403, 402, 401] / False [402, 403, 401]，`adj == min_adj` 可杀、adj 0 的 ACTIVE `fg_top` 不杀，3 次 relieve some 15.0 → 6.0 → 2.4 → 0.96）、CL（走查 BQ 底座：步 2 zram 满 → 杀 `app_cache` 释放 anon 850 + zram 块 100 = 950 → free 1000 / zram_used 0 / some 21.5 → 8.6）、CJ(a)（没有 `adj >= min_adj` 的成员 → `no_victim`、under_min 100）与 LMKD 击杀不进 `groups.<组>.killed_pids` / `memory.events.oom`、不动组 `memory.pressure`、`GLOBAL_SUMMARY_KEYS` 仍 19 键）
+
 ## 7. 自查清单
 
 - [ ] 能用 `/proc/<pid>/cgroup` 判断一个 App 进程落在哪个组
@@ -1467,3 +1558,8 @@ adb shell cat /proc/cgroups                       # 查看各控制器启用情�
 - [ ] 能用 `memcg_global_cost_benefit.run_memcg_global_cost_benefit_scan` 扫 7.28 的 4 条非线性轴：`zram_compress_ms_per_mb / zram_compress_incompressible_ms_per_mb / zram_compress_some_per_compress_ms` 与 `compressibility_group` + `group_compressibility`，说出轴序 `low_kb → protect_low → [compress_ms_per_mb] → [swap_cost_some_per_mb] → [zram 三轴] → [group.<组>.compressibility]`、`OPTIONAL_AXES` 6 条、行 4 个新快照与报告 5 个新属性 / `find` 4 个新关键字，以及 `group_compressibility 轴需要同时指定 compressibility_group` / `compressibility_group 需要同时提供 group_compressibility` / `未知的组: 'x'（可用的组: bg, fg）` / `<名> 不能为空` / `参数组合 … 非法` 各自的触发条件
 - [ ] 能复述走查 CB ~ CG：CB（默认扫描新快照 5.12 / 10.24 / 4.0、group_compressibility None；未配 zram 三条快照 None 且 c 轴空转 299 / 500 / 99 / some 2.0）、CC（k 0 / 2 / 4 × low 400 / 500 → cost_some 0.0 / 4.47 / 8.94 与 0.0 / 4.5 / 9.0、some 2.0 / 6.47 / 10.94 与 2.0 / 6.5 / 11.0、score `[0.0, 0.0, 0.496667, 0.5, 0.993333, 1.0]`）、CD（b × h 2×2 → 1.5 / 3.0 / 2.25 / 3.75 ms、some 8.0 / 14.0 / 11.0 / 17.0）、CE（c 0.25 / 0.5 / 1.0 → free 350 / 400 / 500、zram 250 / 200 / 99、ms 2.625 / 2.25 / 1.495、some 12.5 / 11.0 / 7.98、`score({"free_floor_kb": 1.0}, maximize=("free_floor_kb",))` = `[0.0, 0.666667, 1.0]`）、CF（k × c 2×2 → some 2.0 / 2.0 / 11.0 / 7.98、marginal round 6 `{0.5: 6.5, 1.0: 4.99}` / `{0.0: 2.0, 4.0: 9.49}`、`score({"zram_compress_cost_some": 1.0})` = `[0.0, 0.0, 0.664444, 1.0]`）与 CG（空轴 / 组轴配对 / 未知组 / 非法系数与 c / 未配 zram 扫 zram 轴 / max_points 16 点 / 混排轴序）
 - [ ] 知道 `bench_memcg_global_cost_benefit_zram_axes.py` 三项基准的断言值（CE 200 轮每轮合计 swapped 899 / free_floor 1 250 / zram_peak 549 / ms 6.37 / cost_some 25.48 / some 31.48；CF 150 轮每轮合计 swapped 1 198 / free_floor 1 800 / zram_peak 598 / ms 7.49 / cost_some 14.98 / some 22.98；查询 2 000 轮每轮 marginal 14.48 / pivot 7.98 / score(−1) 1.0 / 前沿 1 点 / cost_some 5.98；预算各 3 000 ms）
+- [ ] 能说清整机联动层的 LMKD 兜底口径（7.29）：`GlobalLinkConfig.lmkd: Optional[LinkLmkdConfig] = None`（加在字段表末尾、默认不做整机杀进程）、`LinkLmkdConfig(min_adj=900, kill_timeout_ms=1000, kill_heaviest=True)` 的三条校验文案（`min_adj 必须在 [0, 1000] 之间` / `kill_timeout_ms 不能为负` / `kill_heaviest 必须是 bool`）、`GlobalLinkKill(ts_ms, group, pid, name, oom_score_adj, freed_kb, reason="lmkd_under_min")`、`GlobalLinkStep.kills / blocked_reason` 与 `summary()` 追加的 `lmkd_kills / lmkd_blocked_steps / lmkd_blocked_reason_counts / lmkd_killed_pids` 四键
+- [ ] 能复述 LMKD 兜底的单步顺序与循环（整机回收 → `observe` → 线性换出代价 `add_some` → 非线性 zram 压缩 `add_some` → `_lmkd_fallback` → 每杀一次 `sys_psi.relieve()` → `under_min = max(0, min_kb − free_kb)`），并说出冷却为什么默认让「同一步最多杀一个」（杀完距 last 0 ms < `kill_timeout_ms` → `blocked_reason="kill_timeout"`；`kill_timeout_ms=0` 才能同步连杀）、先查冷却再挑 victim 的顺序（`kill_timeout` 优先于 `no_victim`）、`lmkd_blocked_steps` 按步计数
+- [ ] 能说清 LMKD victim 选择与 `memory.low` 的关系：跨全部组存活成员、`oom_score_adj >= min_adj`（`adj == min_adj` 可杀）、走 `lmkd.select_victim(kill_heaviest)`（True 同分比 rss 再比 pid 最大 / False 取 pid 最小）、释放量 = anon + file + zram 压缩块、`memory.low` 只拦整机回收不拦 LMKD、LMKD 击杀不进 `groups.<组>.killed_pids` / `memory.events.oom` / 组 `memory.pressure`
+- [ ] 能复述走查 CH ~ CL：CH（单组 app、zram 上限 0、`min_adj 600`：杀 adj 700 的 `app_bg` 释放 800 → free 900 / some 15.0 → 6.0 / under_min 0）、CI（冷却 1000、ts 0 / 500 / 1000：步 1 杀 v1 后 `kill_timeout`、under_min 100、some 6.0；步 2 无 kill some 21.0 / full 0.0；步 3 杀 v2 → free 200、36.0 / 12.0 → 14.4 / 4.8；`lmkd_kills 2 / blocked_steps 2 / under_min_steps 1`）、CJ（`no_victim`：under_min 100 / some 15.0；保护组 bg usage 1000 ≤ low 1000 整机回收不动但 LMKD 杀 `bg_worker` 释放 1000 → free 1100 / some 6.0）、CK（`kill_heaviest=True` 顺序 [403, 402, 401] / False [402, 403, 401]、`fg_top` adj 0 不杀、3 连杀 relieve 15.0 → 6.0 → 2.4 → 0.96、fg usage 300 / bg usage 0）、CL（走查 BQ 底座：步 1 kswapd 换 150 → free 350 / zram 100 / ms 1.125 → some 6.5；步 2 direct 后杀 `app_cache` 释放 anon 850 + zram 块 100 = 950 → free 1000 / zram_used 0 / some 21.5 → 8.6）与 `lmkd=None` 旧口径对照
+- [ ] 知道 `bench_memcg_global_lmkd.py` 三项基准的断言值（`memcg_global_lmkd_under_min_kill` 500 轮：每轮 free 900 / freed 800 / kills 1 / some 6.0 / 峰值 15.0；`memcg_global_lmkd_cooldown_chain` 100 轮：每轮 kills 2 / blocked 2 / under_min_steps 1 / free 200 / some 14.4 / full 4.8；`memcg_global_lmkd_victim_choice` 200 轮：两变体共 6 杀 / free 各 500 / some 各 0.96；预算各 3 000 ms）

@@ -50,14 +50,25 @@ kswapd 触发**全局回收**，跨所有 cgroup 扫描——但 `memory.low` �
      `sys_psi.add_some` 叠加到整机 some（在**线性** `swap_cost_some` 的 `add_some` 之后，同样只在 > 0.0 时调用），
      记 `zram_compress_cost_some` / `summary()["global_zram_compress_cost_some"]`；线性的 `compress_ms` 账本口径
      不变（两本账并列，与 `reclaim_sim` 7.19 的 `swap_compress_ms` 与 `zram_compress_ms` 同口径）；
-  5. `under_min_kb = max(0, min_kb − sim.free_kb)`：全局回收后仍低于整机 min 水位的缺口（保护组不能动 /
-     没有可回收页 / zram 满都可能导致补不满）。真实系统此时由 LMKD 兜底杀进程——那是 `reclaim_sim` 的职责，
-     本模块只记录缺口，不做整机杀进程。
+  5. **LMKD 兜底（7.29，`GlobalLinkConfig.lmkd: Optional[LinkLmkdConfig] = None`）**：整机回收（含线性换出代价与
+     非线性 zram 压缩耗时的 `add_some`）之后若 `sim.free_kb < min_kb` 且配置了 `lmkd`，按 `reclaim_sim` 旧路径
+     「水位不足 → 杀进程」的口径循环兜底：`_lmkd_kill_allowed(ts_ms)`（两次 kill 间隔 >= `kill_timeout_ms`，首次
+     不受限；默认冷却会挡住同一步里的第二次 kill，`kill_timeout_ms=0` 才允许同步连杀）→ 跨**全部组**用
+     `lmkd.select_victim` 从存活且 `oom_score_adj >= min_adj` 的成员里挑 victim（`kill_heaviest` 同 `reclaim_sim`）→
+     `MemcgSimulator._kill` 释放其常驻 anon + file + zram 压缩块（`free_kb += freed`、`zram_used_kb -= zram_kb`，
+     成员 `killed=True`、账本清零）→ 记一条 `GlobalLinkKill`（`reason="lmkd_under_min"`），每杀一次整机 PSI 调一次
+     `relieve()`（`some/full × relief_factor`，重置连续 direct 计数，同 `reclaim_sim` / 组内 OOM）。`memory.low` 只拦
+     整机回收、**不拦 LMKD**（受保护组里 `adj >= min_adj` 的成员照样可被杀）；LMKD 击杀不进组内 `memory.events`
+     的 `oom / oom_kill` 计数、不动组 `memory.pressure`（那是组内 OOM 的账），也不进 `groups.<组>.killed_pids`；
+     `under_min_kb = max(0, min_kb − sim.free_kb)` 是 **LMKD 兜底之后**的剩余缺口（冷却挡住
+     `blocked_reason="kill_timeout"` / 没有 `adj >= min_adj` 的存活成员 `blocked_reason="no_victim"` 时仍会 > 0）。
+     `lmkd=None`（默认）时与 7.28 之前逐字段一致：只记录缺口，不做整机杀进程。
 
 `GlobalLinkStep.groups` 是 `MemcgSimulator.step()` 产出的各组快照（**组内结算后、整机回收前**的时点）；整机
 回收只改成员账本与宿主空闲 / zram，不回写组快照——整机回收后的状态用 `link.sim.usage_kb(...)` /
 `link.summary()` 读。`summary()` 在 `MemcgSimulator.summary()` 基础上追加 `global_* / under_min_steps /
-sys_psi_*` 键（含整机换出代价 `global_compress_ms / global_swap_cost_some` 与两个系数快照）。
+sys_psi_*` 键（含整机换出代价 `global_compress_ms / global_swap_cost_some` 与两个系数快照），7.29 再追加
+`lmkd_kills / lmkd_blocked_steps / lmkd_blocked_reason_counts / lmkd_killed_pids`（未配置 `lmkd` 时恒 0 / 0 / {} / []）。
 
 教学简化（与真实内核的差距，见 knowledge/04 4.8 节）：
 - 整机回收只做一轮扫描（每段阶梯每供体组各一次），不做 kswapd 的循环 / 优先级衰减 / 多轮 aging；
@@ -71,6 +82,10 @@ sys_psi_*` 键（含整机换出代价 `global_compress_ms / global_swap_cost_so
   不读 `MemcgGroupConfig.compressibility`）；`ZramCompressConfig.order`（"adj" / "cost"）在整机层不生效——
   供体顺序仍是 `(−excess, 组配置顺序)`、组内成员选择仍是 `(−oom_score_adj, pid)`；
 - `psi` 的 some / full 仍是 `PsiDynamics` 教学模型，不代表真机 10s / 60s / 300s 窗口；
+- LMKD 兜底（7.29）只覆盖「整机回收 / 换出后 `free < min`」这一条水位路径：不做 PSI 等级驱动杀进程
+  （`psi_kill_level` / `decide_kill_level`）、不接 `LmkdStrategy`（等级滞回 / thrashing / swap 余量 /
+  `use_minfree_levels` / lowmem 兜底）、没有 `oom_group` 整组杀语义；被杀成员不回写组快照（`step.groups`）、
+  不推进组 `memory.pressure`、不写 `memory.events`；整机 PSI 只在有 kill 的步才 `relieve()`；
 - 所有默认值（水位、zram 上限、压缩比、PSI 增益）都是教学取值，不是真机标定。
 """
 from __future__ import annotations
@@ -79,6 +94,7 @@ import math
 from dataclasses import dataclass, field
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
+from .lmkd import select_victim
 from .memcg import (
     MemcgCharge,
     MemcgConfig,
@@ -94,6 +110,40 @@ from .zram_compress import (
     ZramCompressModel,
     validate_zram_compress_config,
 )
+
+
+# 7.29：LMKD 兜底击杀的 reason（`GlobalLinkKill.reason` 恒为此值；全局唯一的杀进程原因就是补不满 min 水位）
+LMKD_UNDER_MIN_REASON = "lmkd_under_min"
+
+
+@dataclass(frozen=True)
+class LinkLmkdConfig:
+    """整机补不满 min 水位时的 LMKD 兜底杀进程配置（教学模型，对齐 `reclaim_sim` 旧路径的水位不足杀进程口径）。
+
+    - `min_adj`：可被杀成员的最低 `oom_score_adj`（默认 900，同 `reclaim_sim.SimConfig.reclaim_adj_threshold` /
+      `memcg.MemcgConfig.kill_adj`），必须在 `[0, 1000]` 之间（`min_adj 必须在 [0, 1000] 之间`）；
+    - `kill_timeout_ms`：两次 LMKD 击杀的最小时间间隔（毫秒，默认 1000、`>= 0`：`kill_timeout_ms 不能为负`）；
+      首次击杀不受限制；同一步内默认冷却会挡住第二次 kill，只有 `kill_timeout_ms = 0` 才允许同步连杀；
+    - `kill_heaviest`：同 `oom_score_adj` 时是否优先杀 rss（`anon_kb + file_kb`）最大的（透传
+      `lmkd.select_victim`，默认 True；必须传 bool：`kill_heaviest 必须是 bool`）。
+    """
+
+    min_adj: int = 900
+    kill_timeout_ms: int = 1000
+    kill_heaviest: bool = True
+
+    def __post_init__(self) -> None:
+        validate_link_lmkd_config(self)
+
+
+def validate_link_lmkd_config(config: LinkLmkdConfig) -> None:
+    """校验 `LinkLmkdConfig`：`min_adj` 范围 / `kill_timeout_ms` 非负 / `kill_heaviest` 为 bool。"""
+    if not (0 <= config.min_adj <= 1000):
+        raise ValueError("min_adj 必须在 [0, 1000] 之间")
+    if config.kill_timeout_ms < 0:
+        raise ValueError("kill_timeout_ms 不能为负")
+    if not isinstance(config.kill_heaviest, bool):
+        raise ValueError("kill_heaviest 必须是 bool")
 
 
 @dataclass(frozen=True)
@@ -120,6 +170,13 @@ class GlobalLinkConfig:
       （在 swap_cost_some 之后）；构造时用 `validate_zram_compress_config` 校验（order 非法 / 系数为负或 NaN
       都会 `ValueError`）。组内 high / max 回收不看它。加在字段表末尾（`swap_cost_some_per_mb` 之后）以保持
       旧位置参数兼容。
+    - `lmkd`：LMKD 兜底配置（`LinkLmkdConfig(min_adj=900, kill_timeout_ms=1000, kill_heaviest=True)`，默认
+      `None` = 不做整机杀进程，7.29）。设置后：整机回收（含换出代价 / 非线性 zram 压缩的 `add_some`）之后若
+      `sim.free_kb < min_kb`，就跨全部组挑 `oom_score_adj >= min_adj` 的存活成员按 `lmkd.select_victim` 杀掉并
+      把释放量加到宿主空闲，杀到 `>= min_kb` 或冷却挡住（`kill_timeout`）/ 无候选（`no_victim`）为止；
+      `memory.low` 保护只拦整机回收、不拦 LMKD。构造时 `validate_link_lmkd_config` 校验（`min_adj 必须在
+      [0, 1000] 之间` / `kill_timeout_ms 不能为负` / `kill_heaviest 必须是 bool`）。加在字段表末尾（`zram_compress`
+      之后）以保持旧位置参数兼容。
     """
 
     min_kb: int = 0
@@ -129,6 +186,7 @@ class GlobalLinkConfig:
     compress_ms_per_mb: float = 0.0
     swap_cost_some_per_mb: float = 0.0
     zram_compress: Optional[ZramCompressConfig] = None
+    lmkd: Optional[LinkLmkdConfig] = None
 
     def __post_init__(self) -> None:
         # 与 MemcgGroupConfig / MemcgConfig 同口径：非法配置在构造时就报错（validate_global_link_config 也可单独调用）
@@ -170,6 +228,26 @@ def validate_global_link_config(config: GlobalLinkConfig) -> None:
     # 非线性 zram 压缩配置（7.26）：order 非法 / 五系数为负或 NaN → validate_zram_compress_config 的 ValueError
     if config.zram_compress is not None:
         validate_zram_compress_config(config.zram_compress)
+    # LMKD 兜底配置（7.29）：min_adj 范围 / kill_timeout_ms 非负 / kill_heaviest 为 bool
+    if config.lmkd is not None:
+        validate_link_lmkd_config(config.lmkd)
+
+
+@dataclass(frozen=True)
+class GlobalLinkKill:
+    """一次整机 LMKD 兜底击杀的记录（7.29；`MemcgGlobalLink` 在 `free < min_kb` 时跨组挑 victim）。
+
+    - `freed_kb`：本次释放的常驻 anon + file + zram 压缩块（同 `MemcgSimulator._kill` 口径）；
+    - `reason`：恒为 `"lmkd_under_min"`（`LMKD_UNDER_MIN_REASON`：整机回收后仍低于 min 水位）。
+    """
+
+    ts_ms: int
+    group: str
+    pid: int
+    name: str
+    oom_score_adj: int
+    freed_kb: int
+    reason: str = LMKD_UNDER_MIN_REASON
 
 
 @dataclass(frozen=True)
@@ -193,6 +271,12 @@ class GlobalLinkStep:
       没换出时恒 0.0），按各组 `compressibility` 的 `compress_ms(kb, c)` 求和后 round 3；
     - `zram_compress_cost_some`：本步非线性压缩耗时折成的 some 增量（百分点，7.26；`= round(zram_compress_ms ×
       some_per_compress_ms, 3)`，> 0.0 时在 `swap_cost_some` 之后经 `sys_psi.add_some` 叠加）。
+    - `kills`：本步整机 LMKD 兜底击杀的记录元组（7.29；`link.lmkd` 为 None 或本步补满 / 无需兜底时为空）；
+      每条 kill 后整机 PSI 调一次 `relieve()`，所以 `sys_psi_some_avg10 / sys_psi_full_avg10` 是本步全部
+      `observe / add_some / relieve` 之后的末态；
+    - `blocked_reason`：LMKD 兜底过程中被挡住 / 没候选时的原因（7.29）：`"kill_timeout"`（`kill_timeout_ms`
+      冷却挡住下一次 kill）或 `"no_victim"`（没有 `oom_score_adj >= min_adj` 的存活成员）；补满 min 或
+      `lmkd=None` 时为 None。
     """
 
     ts_ms: int
@@ -211,6 +295,8 @@ class GlobalLinkStep:
     swap_cost_some: float = 0.0
     zram_compress_ms: float = 0.0
     zram_compress_cost_some: float = 0.0
+    kills: Tuple[GlobalLinkKill, ...] = ()
+    blocked_reason: Optional[str] = None
 
 
 class MemcgGlobalLink:
@@ -249,6 +335,12 @@ class MemcgGlobalLink:
         self._global_kswapd_steps = 0
         self._global_direct_steps = 0
         self._under_min_steps = 0
+        # LMKD 兜底（7.29）：最近一次击杀的 ts_ms 用于 `kill_timeout_ms` 冷却；未配置 link.lmkd 时恒不触发
+        self.last_lmkd_kill_ts_ms: Optional[int] = None
+        self._lmkd_kills = 0
+        self._lmkd_blocked_steps = 0
+        self._lmkd_blocked_reason_counts: Dict[str, int] = {}
+        self._lmkd_killed_pids: List[int] = []
         self._global_donor_steps: Dict[str, int] = {
             name: 0 for name in self.sim.group_names
         }
@@ -341,9 +433,88 @@ class MemcgGlobalLink:
                     touched.append(name)
         return reclaimed_file, swapped, swapped_by_group, tuple(touched), protected
 
+    # ---------- LMKD 兜底（7.29） ----------
+    def _lmkd_kill_allowed(self, ts_ms: int) -> bool:
+        """距上一次 LMKD 击杀是否已过 `kill_timeout_ms` 冷却（首次击杀始终允许；`lmkd=None` 恒 False）。"""
+        lmkd = self.link.lmkd
+        if lmkd is None:
+            return False
+        if self.last_lmkd_kill_ts_ms is None:
+            return True
+        return ts_ms - self.last_lmkd_kill_ts_ms >= lmkd.kill_timeout_ms
+
+    def _pick_lmkd_victim(self) -> Optional[MemcgMember]:
+        """跨全部组挑 LMKD victim：存活且 `oom_score_adj >= min_adj`，同 `reclaim_sim` 口径走
+        `lmkd.select_victim`（`kill_heaviest=True` 时同分先比 rss 再比 pid，False 时同分取 pid 最小）。
+        `memory.low` 只拦整机回收、不拦 LMKD——受保护组里够格的成员同样进候选。"""
+        lmkd = self.link.lmkd
+        if lmkd is None:
+            return None
+        table: Dict[int, MemcgMember] = {
+            m.pid: m
+            for m in self.sim.members
+            if not m.killed and m.oom_score_adj >= lmkd.min_adj
+        }
+        if not table:
+            return None
+        candidates = [
+            {
+                "pid": m.pid,
+                "name": m.name,
+                "oom_score_adj": m.oom_score_adj,
+                "rss_kb": m.anon_kb + m.file_kb,
+            }
+            for m in table.values()
+        ]
+        chosen = select_victim(candidates, kill_heaviest=lmkd.kill_heaviest)
+        if chosen is None:
+            return None
+        return table[int(chosen["pid"])]
+
+    def _lmkd_fallback(self, ts_ms: int) -> Tuple[Tuple[GlobalLinkKill, ...], Optional[str]]:
+        """整机回收之后仍 `sim.free_kb < min_kb` 时的 LMKD 兜底循环：冷却允许 → 挑 victim → `sim._kill`
+        （释放量加回宿主空闲、zram 台账同步扣减、成员账本清零）→ 记 `GlobalLinkKill`，直到补满 min 水位或
+        冷却挡住（`kill_timeout`）/ 没有够格候选（`no_victim`）。`lmkd=None` 时直接返回 `((), None)`。
+        整机 PSI 的 `relieve()` 由调用方按 `len(kills)` 逐次执行（同 `reclaim_sim`）。"""
+        lmkd = self.link.lmkd
+        if lmkd is None:
+            return (), None
+        kills: List[GlobalLinkKill] = []
+        blocked_reason: Optional[str] = None
+        while self.sim.free_kb < self.link.min_kb:
+            if not self._lmkd_kill_allowed(ts_ms):
+                blocked_reason = "kill_timeout"
+                break
+            victim = self._pick_lmkd_victim()
+            if victim is None:
+                blocked_reason = "no_victim"
+                break
+            freed = self.sim._kill(victim)
+            self.last_lmkd_kill_ts_ms = ts_ms
+            self._lmkd_kills += 1
+            self._lmkd_killed_pids.append(victim.pid)
+            kills.append(
+                GlobalLinkKill(
+                    ts_ms=ts_ms,
+                    group=victim.group,
+                    pid=victim.pid,
+                    name=victim.name,
+                    oom_score_adj=victim.oom_score_adj,
+                    freed_kb=freed,
+                    reason=LMKD_UNDER_MIN_REASON,
+                )
+            )
+        if blocked_reason is not None:
+            self._lmkd_blocked_steps += 1
+            self._lmkd_blocked_reason_counts[blocked_reason] = (
+                self._lmkd_blocked_reason_counts.get(blocked_reason, 0) + 1
+            )
+        return tuple(kills), blocked_reason
+
     # ---------- 主流程 ----------
     def step(self, charges: Iterable[MemcgCharge], ts_ms: int) -> GlobalLinkStep:
-        """组内结算（charge → 组内换入 → high/max → 组内 OOM）→ 整机水位判定 → 全局回收 → 整机 PSI。"""
+        """组内结算（charge → 组内换入 → high/max → 组内 OOM）→ 整机水位判定 → 全局回收 → 整机 PSI →
+        LMKD 兜底（7.29，`link.lmkd` 配置时）。"""
         group_result = self.sim.step(charges, ts_ms)
         action = reclaim_action(self.sim.free_kb, self.watermarks)
         reclaimed_file = 0
@@ -382,6 +553,11 @@ class MemcgGlobalLink:
             zram_cost_some = self._zram.cost_some(zram_compress_ms)
             if zram_cost_some > 0.0:
                 some = self.sys_psi.add_some(zram_cost_some)
+        # LMKD 兜底（7.29）：整机回收 + 换出代价叠加之后仍 < min，按 reclaim_sim 水位不足路径杀进程补到 min；
+        # 每次击杀后整机 PSI relief（some/full × relief_factor、连续 direct 归零），同 reclaim_sim / 组内 OOM
+        kills, blocked_reason = self._lmkd_fallback(ts_ms)
+        for _kill in kills:
+            some, full = self.sys_psi.relieve()
         under_min = max(0, self.link.min_kb - self.sim.free_kb)
         self._global_reclaimed_file_kb += reclaimed_file
         self._global_swapped_kb += swapped
@@ -422,6 +598,8 @@ class MemcgGlobalLink:
             swap_cost_some=swap_cost_some,
             zram_compress_ms=zram_compress_ms,
             zram_compress_cost_some=zram_cost_some,
+            kills=kills,
+            blocked_reason=blocked_reason,
         )
         self.history.append(result)
         return result
@@ -439,7 +617,10 @@ class MemcgGlobalLink:
         sys_psi_peak_some_avg10 / sys_psi_peak_full_avg10 / global_compress_ms / global_swap_cost_some /
         global_compress_ms_per_mb / global_swap_cost_some_per_mb / global_zram_compress_ms /
         global_zram_compress_cost_some`（末两键 7.26：非线性 zram 压缩耗时与 some 增量累计；未配置
-        `link.zram_compress` 时恒 0.0）。"""
+        `link.zram_compress` 时恒 0.0）。7.29 再追加 LMKD 兜底四键：`lmkd_kills`（累计击杀成员数）、
+        `lmkd_blocked_steps`（补不满 min 且被挡住的步数）、`lmkd_blocked_reason_counts`（原因 → 次数，
+        `kill_timeout` / `no_victim`）、`lmkd_killed_pids`（按击杀顺序的 pid 列表）；未配置 `link.lmkd` 时
+        恒 0 / 0 / {} / []，且不进 `groups.<组>.killed_pids`（那是组内 OOM 口径）。"""
         out = self.sim.summary()
         out.update(
             {
@@ -463,6 +644,10 @@ class MemcgGlobalLink:
                 "global_swap_cost_some_per_mb": self.link.swap_cost_some_per_mb,
                 "global_zram_compress_ms": self._global_zram_compress_ms,
                 "global_zram_compress_cost_some": self._global_zram_compress_cost_some,
+                "lmkd_kills": self._lmkd_kills,
+                "lmkd_blocked_steps": self._lmkd_blocked_steps,
+                "lmkd_blocked_reason_counts": dict(self._lmkd_blocked_reason_counts),
+                "lmkd_killed_pids": list(self._lmkd_killed_pids),
             }
         )
         return out
