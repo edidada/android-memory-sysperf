@@ -29,11 +29,11 @@
   → r1 / r3、`peak_some > quantile_by(SWAP_COST_CB, peak_some, 50)` → r2 / r3、`backpressure_steps` 组 q50 全留；Q
   `quantile_by(BG_HIGH, total_reclaimed_kb, 50) = {0: 0, 1 000: 200, 1 600: 200}` → `>` 它留行 6 / 7 / 10 / 11、
   `quantile_by(ZRAM, total_reclaimed_kb, 50) = {0: 200, 1 000: 800}` → `>=` 留行 4 ~ 11、`compress_ms > quantile_by(ZRAM,
-  compress_ms, 75)` → 仅行 7、`>=` 它留行 7 / 11、`compress_ms > quantile_by(ZRAM, compress_ms, 90)` 空结果、未知指标、原报告不变；
+  compress_ms, 75)` → 仅行 7、`>=` 它 → 行 0 / 1 / 4 / 5 / 7 / 8 / 9 / 11（zram=0 组阈值为 0.0，`>=` 含该组全部 0.0 行）、`compress_ms > quantile_by(ZRAM, compress_ms, 90)` 空结果、未知指标、原报告不变；
 - IN 整机联动两层：CP 2×2 `lmkd_blocked_steps >= quantile_by(MIN_ADJ, lmkd_blocked_steps, 90)` → 点 1 ~ 3、
   `> q50` → 仅点 1、`>= quantile_by(TIMEOUT, ..., 90)` → 点 2 / 3、`first_under_min_step` 跳过 None、`criteria={TIMEOUT: 1000}`
   子集重算 → 仅点 3、`all` / `not`、空结果、未知指标 / 轴、`[]`、原网格不变；DI 3 行报告 `lmkd_blocked_steps >= quantile_by(LOW,
-  ..., 50)` → 行 1 / 2、`>= q90` 仅行 2、`<= q50` 行 0 / 1、`qual_by(TIMEOUT, ..., 50) == 2` 仅行 1、链式 2 行子报告与单行子报告、
+  ..., 50)` → 行 1 / 2、`>= q90` 仅行 2、`<= q50` 行 0 / 1、`quantile_by(TIMEOUT, ..., 50) == 2` 仅行 1、链式 2 行子报告与单行子报告、
   链式 / 原报告空结果、未知指标、`[]`、原报告不变。
 """
 
@@ -74,6 +74,7 @@ from sysperf.memcg_global_filter import (
     MetricNeg,
     MetricNot,
     MetricQuantile,
+    MetricWeighted,
     _arith_value,
     _describe_arith,
     check_filter_expr,
@@ -1323,7 +1324,8 @@ def test_group_quantile_on_cost_benefit_reports():
     assert ge_z.high_kb == (1_000, 1_600)
     assert ge_z.zram_limit_kb == (0, 1_000)
 
-    # 4) quantile_by(ZRAM, compress_ms, 75) = {0: 0.0, 1000: 3.0}：> 它仅行 7（4.5）；>= 它行 7 / 11（3.0）
+    # 4) quantile_by(ZRAM, compress_ms, 75) = {0: 0.0, 1000: 3.0}：> 它仅行 7（4.5）；>= 它 → zram=1000 组行 7（4.5）与行 11（3.0）
+    #    外加 zram=0 组阈值 0.0 的全部零值行 0 / 1 / 4 / 5 / 8 / 9（共 8 行）
     qc75 = _gbq(ZRAM, "compress_ms", 75)
     tc75 = compute_aggregates(
         MetricCompare(qc75, ">=", 0), q_pairs, metric_getter=q_getter, axis_getter=q_axis
@@ -1341,11 +1343,12 @@ def test_group_quantile_on_cost_benefit_reports():
         == "compress_ms > quantile_by(memcg.zram_limit_kb, compress_ms, 75)"
     )
     ge_c75 = mq.filter_grid(MetricCompare("compress_ms", ">=", qc75))
-    assert _ids(ge_c75.rows) == (id(R[7]), id(R[11]))
-    assert ge_c75.high_kb == (1_000, 1_600)
-    assert ge_c75.zram_limit_kb == (1_000,)
-    assert ge_c75.compress_ms_per_mb == (5.12,)
-    assert [r.compress_ms for r in ge_c75.rows] == [4.5, 3.0]
+    assert _ids(ge_c75.rows) == tuple(id(R[i]) for i in (0, 1, 4, 5, 7, 8, 9, 11))
+    assert _ids(ge_c75.grid.points) == tuple(id(GP[i]) for i in (0, 1, 4, 5, 7, 8, 9, 11))
+    assert ge_c75.high_kb == (0, 1_000, 1_600)
+    assert ge_c75.zram_limit_kb == (0, 1_000)
+    assert ge_c75.compress_ms_per_mb == (0.0, 5.12)
+    assert [r.compress_ms for r in ge_c75.rows] == [0.0, 0.0, 0.0, 0.0, 4.5, 0.0, 0.0, 3.0]
 
     # 5) quantile_by(ZRAM, compress_ms, 90) = {0: 0.0, 1000: 4.5} → compress_ms > 它为空结果
     qc90 = _gbq(ZRAM, "compress_ms", 90)
