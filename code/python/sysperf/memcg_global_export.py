@@ -66,6 +66,17 @@
     - `indent` 校验沿用 7.36 `_check_indent` 文案；
   - 不写文件、不做文件 I/O（落盘由调用方决定）；`VIEW_KINDS / export_all_views` 不变（透视需要 `axes`，不进 5 视图清单）。
 
+- 7.40 透视表导出支持占比口径（浮点单元格）——新增关键字 `allow_float`（默认 `False`，必须 bool，非法报
+  `allow_float 必须是 bool，得到 ...`），贯穿 `pivot_records / export_pivot_json / export_pivot_csv / export_pivot`：
+  - `allow_float=False`（默认）：`count` 仍只收非负整数，校验文案与 7.39 逐字一致（`透视表计数必须是非负整数，得到 ...`）；
+  - `allow_float=True`（7.40 `metric="share"` 口径用）：`count` 收非负数值（非负 int 或有限 float，bool 不算），
+    非法（负数 / NaN / inf / bool / str / None）报 `透视表占比必须是非负数值，得到 ...`；
+  - 校验顺序：`pivot_records` 先校验 `allow_float` → 再校验 `axes` → 再校验透视表结构与单元格；`export_pivot_json`
+    先校验 `indent` → 再走 `pivot_records`；`export_pivot_csv` 先校验 `axes` → 再走 `pivot_records`（不校验 `indent`）；
+    `export_pivot` 先校验 `fmt` → 再按格式分派（`csv` 忽略 `indent`）；
+  - 列名 / 记录键 / 表头 / 摊平顺序不变（仍是 `reason,<轴...>,count`）；占比单元格在 JSON 里保持 float（如 `0.666667`），
+    CSV 里按 `encode_cell` → `str(float)`（如 `0.666667` / `1.0` / `0.0`）；空透视表仍 `"[]\n"` / 只剩表头。
+
 所有数值都是教学模型的确定性回放结果，不是真机标定。
 """
 from __future__ import annotations
@@ -73,6 +84,7 @@ from __future__ import annotations
 import csv
 import io
 import json
+import math
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 # 支持的 5 张跨点视图（名字 == 结果对象 / 报告上的同名方法名）
@@ -342,20 +354,47 @@ def _pivot_axis_list(axes: Any) -> List[str]:
     return axis_list
 
 
+def _check_allow_float(allow_float: Any) -> None:
+    """校验透视表导出的 `allow_float` 开关必须是 bool（7.40）。"""
+    if not isinstance(allow_float, bool):
+        raise ValueError(f"allow_float 必须是 bool，得到 {allow_float!r}")
+
+
+def _check_pivot_value(value: Any, *, allow_float: bool) -> None:
+    """校验透视表单元格取值（7.40）：默认只收非负整数（bool 不算）；`allow_float=True` 时收非负有限数值（int / float）。"""
+    if allow_float:
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(value)
+            or value < 0
+        ):
+            raise ValueError(f"透视表占比必须是非负数值，得到 {value!r}")
+        return
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"透视表计数必须是非负整数，得到 {value!r}")
+
+
 def pivot_columns(axes: Sequence[str]) -> Tuple[str, ...]:
     """透视表 CSV 表头 / 记录列序：`("reason", *axes, "count")`（7.39；`axes` 校验同 `pivot_records`）。"""
     return (PIVOT_REASON_COLUMN, *_pivot_axis_list(axes), PIVOT_COUNT_COLUMN)
 
 
-def pivot_records(axes: Sequence[str], pivot: Any) -> List[Dict[str, Any]]:
-    """把阻断原因透视表 `原因 → {轴取值元组: 计数}` 摊平成记录列表（7.39）。
+def pivot_records(
+    axes: Sequence[str], pivot: Any, *, allow_float: bool = False
+) -> List[Dict[str, Any]]:
+    """把阻断原因透视表 `原因 → {轴取值元组: 计数}` 摊平成记录列表（7.39；7.40 加 `allow_float` 让占比口径的浮点单元格通过）。
 
     - 顺序 = 透视表外层（原因）插入顺序 × 内层（列键）插入顺序（对 `pivot_blocked_reasons` 的返回值就是
       「原因首次出现先后 × product 列序」）；
     - 每条记录键序 = `pivot_columns(axes)`：`reason → 各轴名 → count`，轴取值经 `_json_ready`（元组 → list）；
+    - `allow_float`（7.40，关键字，默认 `False`，必须 bool）：`False` → `count` 只收非负整数（bool 不算，报
+      `透视表计数必须是非负整数，得到 ...`）；`True` → 收非负数值（非负 int 或有限 float，bool / NaN / inf / 负数报
+      `透视表占比必须是非负数值，得到 ...`）；先校验 `allow_float`、再校验 `axes`、再校验透视表结构与单元格；
     - 空透视表 → `[]`；不修改入参，每次返回全新列表与字典；
     - 校验与报错见模块 docstring（都是 `ValueError`）。
     """
+    _check_allow_float(allow_float)
     axis_list = _pivot_axis_list(axes)
     if not isinstance(pivot, Mapping):
         raise ValueError(
@@ -377,8 +416,7 @@ def pivot_records(axes: Sequence[str], pivot: Any) -> List[Dict[str, Any]]:
                     f"透视表列键 {combo!r} 的长度 {len(combo)} 与轴数 {len(axis_list)} 不符"
                     f"（需要 {len(axis_list)} 个轴）"
                 )
-            if isinstance(count, bool) or not isinstance(count, int) or count < 0:
-                raise ValueError(f"透视表计数必须是非负整数，得到 {count!r}")
+            _check_pivot_value(count, allow_float=allow_float)
             record: Dict[str, Any] = {PIVOT_REASON_COLUMN: _json_ready(reason)}
             for axis, value in zip(axis_list, combo):
                 record[axis] = _json_ready(value)
@@ -388,18 +426,24 @@ def pivot_records(axes: Sequence[str], pivot: Any) -> List[Dict[str, Any]]:
 
 
 def export_pivot_json(
-    axes: Sequence[str], pivot: Any, *, indent: Optional[int] = 2
+    axes: Sequence[str],
+    pivot: Any,
+    *,
+    indent: Optional[int] = 2,
+    allow_float: bool = False,
 ) -> str:
-    """把透视表导出为 JSON 记录数组文本（7.39：先校验 `indent`，`ensure_ascii=False`、末尾 `\\n`、空表 `"[]\\n"`）。"""
+    """把透视表导出为 JSON 记录数组文本（7.39：先校验 `indent`，`ensure_ascii=False`、末尾 `\\n`、空表 `"[]\\n"`；7.40 加 `allow_float`）。"""
     _check_indent(indent)
-    records = pivot_records(axes, pivot)
+    records = pivot_records(axes, pivot, allow_float=allow_float)
     return json.dumps(records, ensure_ascii=False, indent=indent) + "\n"
 
 
-def export_pivot_csv(axes: Sequence[str], pivot: Any) -> str:
-    """把透视表导出为 CSV 文本（7.39：表头 `reason,<轴...>,count` + 每条记录一行、`\\n` 换行、最少引号、空表只剩表头）。"""
+def export_pivot_csv(
+    axes: Sequence[str], pivot: Any, *, allow_float: bool = False
+) -> str:
+    """把透视表导出为 CSV 文本（7.39：表头 `reason,<轴...>,count` + 每条记录一行、`\\n` 换行、最少引号、空表只剩表头；7.40 加 `allow_float`）。"""
     axis_list = _pivot_axis_list(axes)
-    records = pivot_records(axis_list, pivot)
+    records = pivot_records(axis_list, pivot, allow_float=allow_float)
     columns = (PIVOT_REASON_COLUMN, *axis_list, PIVOT_COUNT_COLUMN)
     buffer = io.StringIO()
     writer = csv.writer(buffer, lineterminator="\n")
@@ -410,10 +454,15 @@ def export_pivot_csv(axes: Sequence[str], pivot: Any) -> str:
 
 
 def export_pivot(
-    axes: Sequence[str], pivot: Any, *, fmt: str = "json", indent: Optional[int] = 2
+    axes: Sequence[str],
+    pivot: Any,
+    *,
+    fmt: str = "json",
+    indent: Optional[int] = 2,
+    allow_float: bool = False,
 ) -> str:
-    """按格式导出透视表（7.39）：先校验 `fmt`（`EXPORT_FORMATS`），`csv` → `export_pivot_csv`（忽略 `indent`），其余 → `export_pivot_json`。"""
+    """按格式导出透视表（7.39）：先校验 `fmt`（`EXPORT_FORMATS`），`csv` → `export_pivot_csv`（忽略 `indent`），其余 → `export_pivot_json`；7.40 透传 `allow_float`。"""
     _check_format(fmt)
     if fmt == "csv":
-        return export_pivot_csv(axes, pivot)
-    return export_pivot_json(axes, pivot, indent=indent)
+        return export_pivot_csv(axes, pivot, allow_float=allow_float)
+    return export_pivot_json(axes, pivot, indent=indent, allow_float=allow_float)

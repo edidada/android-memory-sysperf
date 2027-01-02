@@ -144,7 +144,7 @@ zram_compress_cost_some`（全部越小越好；7.27 把非线性两本账补进
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
-from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
 from .memcg import MemcgCharge, MemcgConfig, MemcgGroupConfig, MemcgMember
 from .memcg_global import GlobalLinkConfig, GlobalLinkKill
@@ -722,39 +722,52 @@ class MemcgGlobalCostBenefitReport:
                 updates["group_compressibility"] = grid_sub.axis_values[group_axis]
         return replace(self, grid=grid_sub, rows=rows_sub, **updates)
 
-    # ---------- 7.38：阻断原因 × 参数轴透视 ----------
+    # ---------- 7.38：阻断原因 × 参数轴透视（7.40 加 metric 多口径） ----------
     def blocked_reason_pivot(
-        self, axes: Sequence[str]
-    ) -> Dict[str, Dict[Tuple[Any, ...], int]]:
-        """把阻断原因计数按参数轴取值做成透视表（7.38，闭合 7.37 报告遗留「阻断原因按参数列透视表未做」）。
+        self, axes: Sequence[str], *, metric: str = "steps"
+    ) -> Dict[str, Dict[Tuple[Any, ...], Union[int, float]]]:
+        """把阻断原因计数按参数轴取值做成透视表（7.38，闭合 7.37 报告遗留「阻断原因按参数列透视表未做」；
+        7.40 加 `metric` 口径：`steps` 阻断次数 / `points` 被挡点数 / `share` 列内占比）。
 
-        委托 `self.grid.blocked_reason_pivot(axes)`（`grid` 与 `rows` 1:1；子报告 `subset() / slice_grid()` 的 `grid`
-        已是子网格）：`axes` 是非空轴名序列，用 `report.axis_names` 的规范网格轴名（如 `["link.lmkd.kill_timeout_ms"]`
-        或 `["link.low_kb", "link.lmkd.kill_timeout_ms"]`）；返回 `原因 → {轴取值元组 → 阻断次数合计}`（原因按首次
-        出现先后、列按 `axes` 顺序做笛卡尔展开且每个原因对每列补 0、单元格 = 该列所有点该原因次数合计；没有任何
-        阻断 → `{}`）；与 `report.blocked_reasons()` 对账：每个原因各列之和 == 该原因的 `steps`。报错文案同
-        `MemcgGlobalWhatIfResult.blocked_reason_pivot`（见 `memcg_global_reason_pivot.py` 与 knowledge/04 4.23）。
-        只读，每次调用都新建嵌套字典。
+        委托 `self.grid.blocked_reason_pivot(axes, metric=metric)`（`grid` 与 `rows` 1:1；子报告
+        `subset() / slice_grid()` 的 `grid` 已是子网格）：`axes` 是非空轴名序列，用 `report.axis_names` 的规范网格轴名
+        （如 `["link.lmkd.kill_timeout_ms"]` 或 `["link.low_kb", "link.lmkd.kill_timeout_ms"]`）；`metric` ∈
+        `PIVOT_METRICS = ("steps", "points", "share")`（默认 `"steps"`；先校验口径再校验 `axes`，未知口径报
+        `未知透视口径 'bogus'（可选: 'steps', 'points', 'share'）`）；返回 `原因 → {轴取值元组 → 单元格}`（原因按首次
+        出现先后、列按 `axes` 顺序做笛卡尔展开且每个原因对每列补 0、空阻断 `{}`；`steps` = 该列该原因次数合计 int、
+        `points` = 该列出现过该原因的点数 int、`share` = 该原因在该列全部原因阻断次数里的占比 float round 6，列合计 0
+        恒 0.0）；与 `report.blocked_reasons()` 对账：`steps` 口径每原因各列之和 == 该原因的 `steps`、`points` 口径
+        各列之和 == 该原因的 `points`。报错文案同 `MemcgGlobalWhatIfResult.blocked_reason_pivot`（见
+        `memcg_global_reason_pivot.py` 与 knowledge/04 4.23 / 4.25）。只读，每次调用都新建嵌套字典。
         """
-        return self.grid.blocked_reason_pivot(axes)
+        return self.grid.blocked_reason_pivot(axes, metric=metric)
 
-    # ---------- 7.39：阻断原因透视表的 JSON / CSV 导出 ----------
+    # ---------- 7.39：阻断原因透视表的 JSON / CSV 导出（7.40 透传 metric 口径） ----------
     def export_blocked_reason_pivot(
-        self, axes: Sequence[str], *, fmt: str = "json", indent: Optional[int] = 2
+        self,
+        axes: Sequence[str],
+        *,
+        metric: str = "steps",
+        fmt: str = "json",
+        indent: Optional[int] = 2,
     ) -> str:
-        """把阻断原因透视表 `blocked_reason_pivot(axes)` 导出为 JSON / CSV 文本（7.39，闭合 7.38 报告遗留
-        「导出层只覆盖 5 张跨点视图，不含 7.38 新增的透视」）。
+        """把阻断原因透视表 `blocked_reason_pivot(axes, metric=metric)` 导出为 JSON / CSV 文本（7.39，闭合 7.38
+        报告遗留「导出层只覆盖 5 张跨点视图，不含 7.38 新增的透视」；7.40 透传 `metric` 口径）。
 
-        委托 `self.grid.export_blocked_reason_pivot(axes, fmt=fmt, indent=indent)`（`grid` 与 `rows` 1:1，子报告
-        `subset() / slice_grid()` 的 `grid` 已是子网格）：`axes` 是非空轴名序列，用 `report.axis_names` 的规范网格轴名；
-        透视表按「原因序 × 列序」摊平成记录 `{"reason": 原因, <轴名>: 取值, ..., "count": 计数}`：`fmt="json"` →
-        记录数组文本（`ensure_ascii=False`、末尾 `\n`、空透视表 `"[]\\n"`、`indent` 默认 2）；`fmt="csv"` → 表头
-        `reason,<轴 1>,...,<轴 n>,count` + 每条记录一行（`\n` 换行、最少引号、`None → ""`、`bool → true|false`、
-        tuple·list → `|` 连接，空透视表只剩表头）。只读、不写文件；每原因各列合计 == `report.blocked_reasons()[原因]["steps"]`；
-        `axes` 报错同 `blocked_reason_pivot`，`fmt` / `indent` 报错同 `export`。口径与报错见 `memcg_global_export.py`
-        与 knowledge/04 4.24。
+        委托 `self.grid.export_blocked_reason_pivot(axes, metric=metric, fmt=fmt, indent=indent)`（`grid` 与 `rows`
+        1:1，子报告 `subset() / slice_grid()` 的 `grid` 已是子网格）：`axes` 是非空轴名序列，用 `report.axis_names` 的
+        规范网格轴名；`metric` ∈ `PIVOT_METRICS`（默认 `"steps"`；`"share"` 的 `count` 列是占比 float，导出层走
+        `allow_float=True` 放行）；透视表按「原因序 × 列序」摊平成记录 `{"reason": 原因, <轴名>: 取值, ..., "count": 计数}`：
+        `fmt="json"` → 记录数组文本（`ensure_ascii=False`、末尾 `\n`、空透视表 `"[]\n"`、`indent` 默认 2）；`fmt="csv"` →
+        表头 `reason,<轴 1>,...,<轴 n>,count` + 每条记录一行（`\n` 换行、最少引号、`None → ""`、`bool → true|false`、
+        tuple·list → `|` 连接，空透视表只剩表头）。只读、不写文件；`steps` 口径每原因各列合计 ==
+        `report.blocked_reasons()[原因]["steps"]`、`points` 口径 == `points`；`axes` / `metric` 报错同
+        `blocked_reason_pivot`，`fmt` / `indent` 报错同 `export`。口径与报错见 `memcg_global_export.py` 与
+        knowledge/04 4.24 / 4.25。
         """
-        return self.grid.export_blocked_reason_pivot(axes, fmt=fmt, indent=indent)
+        return self.grid.export_blocked_reason_pivot(
+            axes, metric=metric, fmt=fmt, indent=indent
+        )
 
 
 def _row_from_point(

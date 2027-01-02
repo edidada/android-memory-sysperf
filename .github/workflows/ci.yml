@@ -66,6 +66,7 @@ jobs:
           python benchmarks/bench_memcg_global_slice.py
           python benchmarks/bench_memcg_global_reason_pivot.py
           python benchmarks/bench_memcg_global_pivot_export.py
+          python benchmarks/bench_memcg_global_pivot_metrics.py
 
   c-tests:
     name: C PSI 解析器 (gcc)

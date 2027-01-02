@@ -156,7 +156,7 @@ from __future__ import annotations
 
 import itertools
 from dataclasses import dataclass, field, fields, replace
-from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
 from .memcg import MemcgCharge, MemcgConfig, MemcgGroupConfig, MemcgMember
 from .memcg_global import GlobalLinkConfig, GlobalLinkKill, LinkLmkdConfig, MemcgGlobalLink
@@ -964,25 +964,31 @@ class MemcgGlobalWhatIfResult:
             axis_names=self.axis_names, axis_values=narrowed, points=kept
         )
 
-    # ---------- 7.38：跨点视图的阻断原因 × 参数轴透视 ----------
+    # ---------- 7.38：跨点视图的阻断原因 × 参数轴透视（7.40 加 metric 多口径） ----------
     def blocked_reason_pivot(
-        self, axes: Sequence[str]
-    ) -> Dict[str, Dict[Tuple[Any, ...], int]]:
-        """把阻断原因计数按参数轴取值做成透视表（7.38，闭合 7.37 遗留「阻断原因按参数列透视表未做」）。
+        self, axes: Sequence[str], *, metric: str = "steps"
+    ) -> Dict[str, Dict[Tuple[Any, ...], Union[int, float]]]:
+        """把阻断原因计数按参数轴取值做成透视表（7.38，闭合 7.37 遗留「阻断原因按参数列透视表未做」；
+        7.40 加 `metric` 口径：`steps` 阻断次数 / `points` 被挡点数 / `share` 列内占比）。
 
         - `axes`：非空轴名序列（`["link.lmkd.min_adj"]` / `["link.lmkd.min_adj", "link.lmkd.kill_timeout_ms"]`；
           传单个字符串会 `ValueError`，须写成列表）；轴名写法同 `parse_global_axis`（先经 `canonical_global_axis_name`
           归一），须属于本网格且归一后不重复；
-        - 返回 `原因 → {轴取值元组 → 阻断次数合计}`：外层原因键只含出现过的原因、按网格里首次出现的先后（与
-          `blocked_reasons()` 的外层键序一致）；内层列按 `axes` 给定顺序做笛卡尔展开（第 1 个轴最外层、每轴按
-          `axis_values` 顺序），每个原因对每一列都有一格（没有阻断的列补 0），单元格 = 该原因在该列上所有点的阻断
-          次数合计（`int`）；没有任何阻断 → `{}`；
+        - `metric`（7.40，关键字，默认 `"steps"`）∈ `PIVOT_METRICS = ("steps", "points", "share")`；先校验口径再校验
+          `axes`，非法口径报 `未知透视口径 'bogus'（可选: 'steps', 'points', 'share'）`；
+        - 返回 `原因 → {轴取值元组 → 单元格}`：外层原因键只含出现过的原因、按网格里首次出现的先后（与
+          `blocked_reasons()` 的外层键序一致，三种口径键序相同）；内层列按 `axes` 给定顺序做笛卡尔展开（第 1 个轴
+          最外层、每轴按 `axis_values` 顺序），每个原因对每一列都有一格（没有阻断的列补 0）；单元格口径：
+          `"steps"` = 该原因在该列所有点的阻断次数合计（`int`，与 7.38 逐字段一致）；`"points"` = 该列里出现过该原因
+          的网格点数（`int`）；`"share"` = 该原因在该列全部原因阻断次数里的占比（`float`，
+          `round(steps / 列合计, 6)`，列合计 0 的列恒 `0.0`）；没有任何阻断 → `{}`；
         - 只读：原结果不变；每次调用都新建嵌套字典，改返回值不影响 `points` / 下一次调用；子网格
           `subset() / slice_grid()` 上列与阻断只含子网格的点；
-        - 报错都是 `ValueError`：`axes` 是单个字符串 / 映射（`axes 必须是轴名序列（如 ['link.lmkd.min_adj']），不能
-          只传一个字符串 ...`）、`axes` 为空（`blocked_reason_pivot 至少需要一个轴`）、轴名无法解析 / 轴不属于本网格
-          （`未知轴 '...'（本网格的轴: ...）` 等）、归一后重复（`blocked_reason_pivot 需要 N 个不同的轴（'...' 重复）`）。
-        实现委托模块级 `pivot_blocked_reasons`（见 `memcg_global_reason_pivot.py` 与 knowledge/04 4.23）。
+        - 报错都是 `ValueError`：未知口径（`未知透视口径 ...`）、`axes` 是单个字符串 / 映射（`axes 必须是轴名序列
+          （如 ['link.lmkd.min_adj']），不能只传一个字符串 ...`）、`axes` 为空（`blocked_reason_pivot 至少需要一个轴`）、
+          轴名无法解析 / 轴不属于本网格（`未知轴 '...'（本网格的轴: ...）` 等）、归一后重复
+          （`blocked_reason_pivot 需要 N 个不同的轴（'...' 重复）`）。
+        实现委托模块级 `pivot_blocked_reasons`（见 `memcg_global_reason_pivot.py` 与 knowledge/04 4.23 / 4.25）。
         """
         return pivot_blocked_reasons(
             self.points,
@@ -990,34 +996,52 @@ class MemcgGlobalWhatIfResult:
             self.axis_values,
             axes,
             canonicalize=canonical_global_axis_name,
+            metric=metric,
         )
 
-    # ---------- 7.39：阻断原因透视表的 JSON / CSV 导出 ----------
+    # ---------- 7.39：阻断原因透视表的 JSON / CSV 导出（7.40 透传 metric 口径） ----------
     def export_blocked_reason_pivot(
-        self, axes: Sequence[str], *, fmt: str = "json", indent: Optional[int] = 2
+        self,
+        axes: Sequence[str],
+        *,
+        metric: str = "steps",
+        fmt: str = "json",
+        indent: Optional[int] = 2,
     ) -> str:
-        """把阻断原因透视表 `blocked_reason_pivot(axes)` 导出为 JSON / CSV 文本（7.39，闭合 7.38 报告遗留
-        「导出层只覆盖 5 张跨点视图，不含 7.38 新增的透视」）。
+        """把阻断原因透视表 `blocked_reason_pivot(axes, metric=metric)` 导出为 JSON / CSV 文本（7.39，闭合 7.38
+        报告遗留「导出层只覆盖 5 张跨点视图，不含 7.38 新增的透视」；7.40 透传 `metric` 口径）。
 
         - `axes`：非空轴名序列（同 `blocked_reason_pivot`；校验与报错文案完全沿用：单个字符串 / bytes / 映射 / 空序列 /
           未知轴 / 无法解析轴 / 归一后重复都是 `ValueError`）；表头与记录列名用归一后的规范轴名
           （`canonical_global_axis_name`，如 `["link.lmkd.min_adj", "link.lmkd.kill_timeout_ms"]`）；
+        - `metric`（7.40，关键字，默认 `"steps"`）∈ `PIVOT_METRICS`：先经 `blocked_reason_pivot` 校验并取表（未知口径
+          报 `未知透视口径 'bogus'（可选: 'steps', 'points', 'share'）`）；`"steps"` / `"points"` 的 `count` 列是整数，
+          `"share"` 的 `count` 列是 `float`（占比 0.0 ~ 1.0）——导出层对 `"share"` 走 `allow_float=True` 放行非负浮点，
+          其余口径仍只收非负整数；
         - 摊平口径：记录列表按「原因序（透视表外层插入顺序）× 列序（内层插入顺序）」展开，每条记录
           `{"reason": 原因, <轴 1>: 取值, ..., "count": 计数}`（键序 = `("reason", *axes, "count")`；元组取值 → 列表）；
-        - `fmt="json"`（默认）：记录数组文本（`ensure_ascii=False`、末尾 `\n`，空透视表 `"[]\\n"`，`indent` 默认 2、
+        - `fmt="json"`（默认）：记录数组文本（`ensure_ascii=False`、末尾 `\n`，空透视表 `"[]\n"`，`indent` 默认 2、
           `None` → 单行紧凑）；`fmt="csv"`：首行表头 `reason,<轴 1>,...,<轴 n>,count` + 每条记录一行（`\n` 换行、
-          最少引号、`None → ""`、`bool → true|false`、tuple·list → `|` 连接，空透视表只剩表头）；
-        - 只读（不改点 / 结果对象）；子网格 `subset() / slice_grid()` 上只含子网格的列与阻断；每原因各列合计 ==
-          `blocked_reasons()[原因]["steps"]`；不改 5 视图 `export(kind)`；
+          最少引号、`None → ""`、`bool → true|false`、tuple·list → `|` 连接，空透视表只剩表头；占比按 `str(float)`
+          输出如 `0.666667` / `1.0` / `0.0`）；
+        - 只读（不改点 / 结果对象）；子网格 `subset() / slice_grid()` 上只含子网格的列与阻断；`steps` 口径每原因各列
+          合计 == `blocked_reasons()[原因]["steps"]`、`points` 口径 == `blocked_reasons()[原因]["points"]`；不改 5 视图
+          `export(kind)`；
         - 报错：`fmt` 不是 `"json" / "csv"` → `未知导出格式 ...`；`indent` 非法 → `indent 必须是非负整数或 None，得到 ...`；
-          `axes` 相关 → 同 `blocked_reason_pivot`（先调 `blocked_reason_pivot` 校验并取表）。
-        实现委托模块级 `export_pivot`（见 `memcg_global_export.py` 与 knowledge/04 4.24）。
+          `axes` / `metric` 相关 → 同 `blocked_reason_pivot`（先调 `blocked_reason_pivot` 校验并取表）。
+        实现委托模块级 `export_pivot`（见 `memcg_global_export.py` 与 knowledge/04 4.24 / 4.25）。
         """
         if not isinstance(axes, (str, bytes, Mapping)):
             axes = list(axes)
-        table = self.blocked_reason_pivot(axes)
+        table = self.blocked_reason_pivot(axes, metric=metric)
         canon_axes = [canonical_global_axis_name(raw) for raw in axes]
-        return export_pivot(canon_axes, table, fmt=fmt, indent=indent)
+        return export_pivot(
+            canon_axes,
+            table,
+            fmt=fmt,
+            indent=indent,
+            allow_float=(metric == "share"),
+        )
 
 
 def run_memcg_global_grid(
