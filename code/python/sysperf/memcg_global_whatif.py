@@ -114,11 +114,20 @@
     `memcg_global_slice.py` 的纯函数（`AxisWindow` / `spec_matches` / `slice_points`，只依赖 `whatif_query.format_params`，
     不 import whatif 避免循环依赖）；`range` 与 `AxisWindow` 只匹配非 bool 数值取值（bool / 字符串轴匹配不到会报
     `没有匹配任何取值`），报错文案见该模块 docstring 与 knowledge/04 4.22；
+  - **跨点视图的阻断原因 × 参数轴透视（7.38，闭合 7.37 遗留「阻断原因按参数列透视表未做」）**：
+    `MemcgGlobalWhatIfResult.blocked_reason_pivot(axes)` 把阻断原因计数按参数轴取值做成透视表——`axes` 是非空轴名
+    序列（如 `["link.lmkd.min_adj"]` 或 `["link.lmkd.min_adj", "link.lmkd.kill_timeout_ms"]`，按给定顺序做列展开、
+    第 1 个轴最外层、每轴按 `axis_values` 顺序）；返回 `原因 → {轴取值元组 → 阻断次数合计}`：外层原因键只含出现过的
+    原因、按首次出现先后（与 `blocked_reasons()` 的键序一致），内层对**每一列**都有一格（该列没有阻断补 0），
+    单元格 = 该原因在该列上所有点的阻断次数合计（`int`）。没有任何阻断 → `{}`；只读、每次新建嵌套字典；报错文案见
+    `memcg_global_reason_pivot.py` docstring 与 knowledge/04 4.23；实现是 `memcg_global_reason_pivot.py` 的纯函数
+    `pivot_blocked_reasons`（只依赖 `whatif_query.require_axis`，不 import whatif 避免循环依赖）；
 - `MemcgGlobalWhatIfResult` 提供 `find / values / best / marginal / pivot / pivot3 / pivot_n / pareto / score / rows`，
   实现全部委托公共模块 `whatif_query.py`（与 `memcg_whatif` / `lmkd_whatif` 共用同一份实现，见 knowledge/12 7.15 节）；
   7.34 另加 `subset`（模块级 `select_subgrid`）与 `kill_attribution`；7.35 另加 `blocked_reasons`（模块级
   `aggregate_blocked_reasons`）与 `blocked_reason_attribution`；7.36 另加 `export`（模块级 `memcg_global_export`）；
-  7.37 另加 `slice_grid`（模块级 `memcg_global_slice.slice_points`）。
+  7.37 另加 `slice_grid`（模块级 `memcg_global_slice.slice_points`）；7.38 另加 `blocked_reason_pivot`
+  （模块级 `memcg_global_reason_pivot.pivot_blocked_reasons`）。
 
 约束（都会抛 `ValueError`，信息里带出错的轴或组合）：
 - `axes` 不能为空；每个轴的取值不能为空；轴名归一后不能重复；总点数不能超过 `max_points`（默认 256）；
@@ -140,6 +149,7 @@ from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Seque
 from .memcg import MemcgCharge, MemcgConfig, MemcgGroupConfig, MemcgMember
 from .memcg_global import GlobalLinkConfig, GlobalLinkKill, LinkLmkdConfig, MemcgGlobalLink
 from .memcg_global_export import export_result_view
+from .memcg_global_reason_pivot import pivot_blocked_reasons
 from .memcg_global_slice import slice_points
 from .memcg_whatif import flatten_memcg_summary
 from .zram_compress import ZramCompressConfig
@@ -940,6 +950,34 @@ class MemcgGlobalWhatIfResult:
         )
         return MemcgGlobalWhatIfResult(
             axis_names=self.axis_names, axis_values=narrowed, points=kept
+        )
+
+    # ---------- 7.38：跨点视图的阻断原因 × 参数轴透视 ----------
+    def blocked_reason_pivot(
+        self, axes: Sequence[str]
+    ) -> Dict[str, Dict[Tuple[Any, ...], int]]:
+        """把阻断原因计数按参数轴取值做成透视表（7.38，闭合 7.37 遗留「阻断原因按参数列透视表未做」）。
+
+        - `axes`：非空轴名序列（`["link.lmkd.min_adj"]` / `["link.lmkd.min_adj", "link.lmkd.kill_timeout_ms"]`；
+          传单个字符串会 `ValueError`，须写成列表）；轴名写法同 `parse_global_axis`（先经 `canonical_global_axis_name`
+          归一），须属于本网格且归一后不重复；
+        - 返回 `原因 → {轴取值元组 → 阻断次数合计}`：外层原因键只含出现过的原因、按网格里首次出现的先后（与
+          `blocked_reasons()` 的外层键序一致）；内层列按 `axes` 给定顺序做笛卡尔展开（第 1 个轴最外层、每轴按
+          `axis_values` 顺序），每个原因对每一列都有一格（没有阻断的列补 0），单元格 = 该原因在该列上所有点的阻断
+          次数合计（`int`）；没有任何阻断 → `{}`；
+        - 只读：原结果不变；每次调用都新建嵌套字典，改返回值不影响 `points` / 下一次调用；子网格
+          `subset() / slice_grid()` 上列与阻断只含子网格的点；
+        - 报错都是 `ValueError`：`axes` 是单个字符串 / 映射（`axes 必须是轴名序列（如 ['link.lmkd.min_adj']），不能
+          只传一个字符串 ...`）、`axes` 为空（`blocked_reason_pivot 至少需要一个轴`）、轴名无法解析 / 轴不属于本网格
+          （`未知轴 '...'（本网格的轴: ...）` 等）、归一后重复（`blocked_reason_pivot 需要 N 个不同的轴（'...' 重复）`）。
+        实现委托模块级 `pivot_blocked_reasons`（见 `memcg_global_reason_pivot.py` 与 knowledge/04 4.23）。
+        """
+        return pivot_blocked_reasons(
+            self.points,
+            self.axis_names,
+            self.axis_values,
+            axes,
+            canonicalize=canonical_global_axis_name,
         )
 
 

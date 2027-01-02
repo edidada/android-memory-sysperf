@@ -119,6 +119,13 @@
   但本次扫描没指定 `compressibility_group`（`group_compressibility 切片需要本次扫描指定了 compressibility_group`）、
   切片轴本次没扫（`本次扫描没有扫轴 '...'（已扫轴: ...）`），以及 `grid.slice_grid` 的取值 / 区间 / 无匹配 / 过滤为空文案
   （见 knowledge/04 4.22）；`subset()` 等既有口径全部不变。
+- 7.38 阻断原因 × 参数轴透视（闭合 7.37 报告遗留「阻断原因按参数列透视表未做」）——报告新增
+  `blocked_reason_pivot(axes)`：委托 `self.grid.blocked_reason_pivot(axes)`（行 ↔ 点 1:1，与 `report.blocked_reasons()`
+  的合计口径一致），`axes` 用 `report.axis_names` 的规范网格轴名（如 `["link.lmkd.kill_timeout_ms"]` /
+  `["link.low_kb", "link.lmkd.kill_timeout_ms"]`），返回 `原因 → {轴取值元组 → 阻断次数合计}`（原因按首次出现先后、
+  列按 axes 顺序 product 展开且每个原因对每列补 0、单元格 = 该列所有点该原因次数合计、空阻断 → `{}`；口径与报错见
+  `memcg_global_reason_pivot.py` 与 knowledge/04 4.23）；子报告 `subset() / slice_grid()` 的 `grid` 已是子网格，
+  透视自动只含子网格的列与阻断；既有口径全部不变。
 
 注意 `PARETO_METRICS` 默认是 `under_min_peak_kb / compress_ms / swap_cost_some / zram_peak_kb / zram_compress_ms /
 zram_compress_cost_some`（全部越小越好；7.27 把非线性两本账补进默认前沿——未配置 `link.zram_compress` 时它们恒 0.0、
@@ -707,6 +714,22 @@ class MemcgGlobalCostBenefitReport:
             if group_axis in grid_sub.axis_values:
                 updates["group_compressibility"] = grid_sub.axis_values[group_axis]
         return replace(self, grid=grid_sub, rows=rows_sub, **updates)
+
+    # ---------- 7.38：阻断原因 × 参数轴透视 ----------
+    def blocked_reason_pivot(
+        self, axes: Sequence[str]
+    ) -> Dict[str, Dict[Tuple[Any, ...], int]]:
+        """把阻断原因计数按参数轴取值做成透视表（7.38，闭合 7.37 报告遗留「阻断原因按参数列透视表未做」）。
+
+        委托 `self.grid.blocked_reason_pivot(axes)`（`grid` 与 `rows` 1:1；子报告 `subset() / slice_grid()` 的 `grid`
+        已是子网格）：`axes` 是非空轴名序列，用 `report.axis_names` 的规范网格轴名（如 `["link.lmkd.kill_timeout_ms"]`
+        或 `["link.low_kb", "link.lmkd.kill_timeout_ms"]`）；返回 `原因 → {轴取值元组 → 阻断次数合计}`（原因按首次
+        出现先后、列按 `axes` 顺序做笛卡尔展开且每个原因对每列补 0、单元格 = 该列所有点该原因次数合计；没有任何
+        阻断 → `{}`）；与 `report.blocked_reasons()` 对账：每个原因各列之和 == 该原因的 `steps`。报错文案同
+        `MemcgGlobalWhatIfResult.blocked_reason_pivot`（见 `memcg_global_reason_pivot.py` 与 knowledge/04 4.23）。
+        只读，每次调用都新建嵌套字典。
+        """
+        return self.grid.blocked_reason_pivot(axes)
 
 
 def _row_from_point(
