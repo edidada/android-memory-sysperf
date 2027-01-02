@@ -654,10 +654,10 @@ def test_nested_aggregate_pure_layer():
     assert _node_val(MetricAggregate("avg", MetricGroupQuantile("g", "kills", 90)), pts) == (
         _node_val(MetricAggregate("avg", qg), pts)
     )
-    assert _node_val(MetricGroupAggregate("avg_by", "h", MetricQuantile(G, 50)), pts) == {
-        1: 6.0,
-        2: 6.0,
-    }
+    # 标量聚合（MetricQuantile）作输入仍拒 —— 即使其输入本身是分组节点（只放宽四类分组节点）
+    assert _val_err(lambda: MetricGroupAggregate("avg_by", "h", MetricQuantile(G, 50))) == (
+        "聚合函数的输入不能再嵌套聚合函数，得到 quantile(avg_by(g, kills), 50)"
+    )
     assert _node_val(MetricWeighted("wavg", GH, "steps"), pts) == 127 / 18
     assert _node_val(MetricGroupWeightedQuantile("g", GH, "steps", 50), pts) == {"X": 5.0, "Y": 6.5}
     assert _node_val(MetricGroupWeightedQuantile(("g", "h"), G, "steps", 50), pts) == {
@@ -1268,12 +1268,11 @@ def test_nested_aggregate_edges_and_custom_axis_getter():
     assert fold_constants(
         MetricQuantile(MetricGroupQuantile("g", MetricBinary("*", "kills", 1), 90), 50)
     ) == MetricQuantile(MetricGroupQuantile("g", "kills", 90), 50)
+    folded_w = MetricWeighted("wavg", G, MetricCall("abs", "steps"))
     assert fold_constants(
         MetricWeighted("wavg", MetricNeg(MetricNeg(G)), MetricCall("abs", MetricNeg("steps")))
-    ) == MetricWeighted("wavg", G, MetricCall("abs", "steps"))
-    assert _node_val(
-        MetricWeighted("wavg", MetricNeg(MetricNeg(G)), MetricCall("abs", MetricNeg("steps"))), pts
-    ) == _node_val(MetricWeighted("wavg", G, "steps"), pts)
+    ) == folded_w
+    assert _node_val(folded_w, pts) == _node_val(MetricWeighted("wavg", G, "steps"), pts)
     assert _close(_node_val(MetricWeighted("wavg", G, "steps"), pts), 182 / 27)
 
     # 3) 归一幂等：嵌套表达式归一两次返回同一对象
