@@ -837,7 +837,11 @@ def test_group_weighted_quantile_on_walkthrough_d_lmkd():
     assert _ids(res.filter_grid(MetricAll((cond, MetricCompare("kills", ">=", 1)))).points) == (
         id(pts[0]),
     )
-    assert _ids(res.filter_grid(MetricAny((cond, MetricCompare("kills", ">=", 1)))).points) == all_ids
+    assert _ids(res.filter_grid(MetricAny((cond, MetricCompare("kills", ">=", 1)))).points) == (
+        id(pts[0]),
+        id(pts[2]),
+        id(pts[3]),
+    )
     assert _ids(res.filter_grid(MetricNot(cond)).points) == (id(pts[1]),)
     assert normalize_filter({"all": [cond]}) == MetricAll((cond,))
     for written in (cond, {"all": [cond]}, [cond], MetricNot(MetricNot(cond))):
@@ -1094,13 +1098,17 @@ def test_group_weighted_quantile_on_cost_benefit_reports():
     assert ge_c60.compress_ms_per_mb == (0.0, 5.12)
     assert [r.compress_ms for r in ge_c60.rows] == [0.0, 0.0, 0.0, 0.0, 4.5, 0.0, 0.0, 3.0]
 
-    # 2) 加权 q75 = {0: 0.0, 1000: 4.5} → compress_ms > 它仅行 7
+    # 2) 加权 q75 = {0: 0.0, 1000: 4.5}（zram=1000 组累计 2 700 < target 2 850 需取到 4.5）→ >= 它仅行 7；> 它空结果
     qc75 = _wq(ZRAM, "compress_ms", "total_reclaimed_kb", 75)
     tc75 = compute_aggregates(
         MetricCompare(qc75, ">=", 0), q_pairs, metric_getter=q_getter, axis_getter=q_axis
     )[qc75]
     assert tc75 == {0: 0.0, 1_000: 4.5}
-    assert _ids(mq.filter_grid(MetricCompare("compress_ms", ">", qc75)).rows) == (id(R[7]),)
+    assert _ids(mq.filter_grid(MetricCompare("compress_ms", ">=", qc75)).rows) == (id(R[7]),)
+    assert _val_err(lambda: mq.filter_grid(MetricCompare("compress_ms", ">", qc75))) == (
+        "按指标条件 compress_ms > wquantile_by(memcg.zram_limit_kb, compress_ms, total_reclaimed_kb, 75) "
+        "过滤后没有任何行（当前报告共 12 行）"
+    )
 
     # 3) 等权 total_reclaimed_kb > BG_HIGH q50 = {0: 0, 1000: 200, 1600: 200} → 行 6 / 7 / 10 / 11
     eq_t = _wq(BG_HIGH, "total_reclaimed_kb", 1, 50)
