@@ -539,7 +539,7 @@ def bench_filter_sugar_reports() -> None:
     cb_not_two_ref = cb.filter_grid(cb_not_two_where)
     assert _row_ids(cb_not_two_ref) == (id(c2), id(c3))
     assert cb_not_two_ref.some_thresholds == (20.0,)
-    assert cb_not_two_ref.grid.values("backpressure_steps") == [1, 1]
+    assert [r.backpressure_steps for r in cb_not_two_ref.rows] == [1, 1]
 
     cb_all_where = ("compress_ms", "between", (6.0, 6.0))
     cb_all_ref = cb.filter_grid(cb_all_where)
@@ -558,7 +558,7 @@ def bench_filter_sugar_reports() -> None:
     assert mq_comp_ref.high_kb == (1_000, 1_600)
     assert mq_comp_ref.zram_limit_kb == (1_000,)
     assert mq_comp_ref.compress_ms_per_mb == (5.12,)
-    assert mq_comp_ref.grid.values("compress_ms") == [4.5, 3.0]
+    assert [r.compress_ms for r in mq_comp_ref.rows] == [4.5, 3.0]
 
     mq_few_where = ("total_reclaimed_kb", "between", (None, 200))
     mq_few_ref = mq.filter_grid(mq_few_where)
@@ -586,7 +586,7 @@ def bench_filter_sugar_reports() -> None:
         assert res is not cb_not_two_ref
         assert _row_ids(res) == (id(c2), id(c3))
         assert res.some_thresholds == (20.0,)
-        assert res.grid.values("backpressure_steps") == [1, 1]
+        assert [r.backpressure_steps for r in res.rows] == [1, 1]
         # 3) CB：compress_ms between [6.0, 6.0] → 全 4 行
         res = cb.filter_grid(cb_all_where)
         assert res is not cb_all_ref

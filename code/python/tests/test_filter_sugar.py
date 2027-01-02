@@ -695,13 +695,25 @@ def test_filter_sugar_pure_layer():
     assert names(keep(("reason", "regex", "^kill.*timeout$"))) == ["a", "c"]
     assert names(keep(("reason", "regex", "victim$"))) == ["b", "e"]
     assert names(keep(("reason", "regex", "(?i)NO_VICTIM"))) == ["b", "e"]
-    # None 取值一律不匹配、不报错：nil 为 None 的 a / b / e 被区间 / 文本 / 正则排除
+    # nil：a / b / e 为 None（区间不匹配、不报错）；c = 5 / d = 1 非数值（文本 / 正则到 c 即报错）
     assert names(keep(("nil", "between", (1, 5)))) == ["c", "d"]
     assert names(keep(("nil", "between", (5, 9)))) == ["c"]
-    assert names(keep(("nil", "contains", "5"))) == []
-    assert names(keep(("nil", "startswith", "5"))) == []
-    assert names(keep(("nil", "endswith", "5"))) == []
-    assert names(keep(("nil", "regex", "5"))) == []
+    assert (
+        _val_err(lambda: keep(("nil", "contains", "5")))
+        == "指标 'nil' 的取值 5 不是字符串，不能用 contains"
+    )
+    assert (
+        _val_err(lambda: keep(("nil", "startswith", "5")))
+        == "指标 'nil' 的取值 5 不是字符串，不能用 startswith"
+    )
+    assert (
+        _val_err(lambda: keep(("nil", "endswith", "5")))
+        == "指标 'nil' 的取值 5 不是字符串，不能用 endswith"
+    )
+    assert (
+        _val_err(lambda: keep(("nil", "regex", "5")))
+        == "指标 'nil' 的取值 5 不是字符串，不能用 regex"
+    )
     # 布尔组合：AND / OR / NOT 嵌语法糖
     assert names(
         keep({"all": [("reason", "contains", "kill"), {"not": ("kills", "between", (2, 4))}]})
@@ -1091,8 +1103,8 @@ def test_sugar_filter_on_cost_benefit_report_walkthrough_g():
     assert low_peak.some_thresholds == (6.0,)
     assert low_peak.swap_cost_some_per_mb == (0.0, 2.56)
     assert low_peak.grid.axis_values == {SOME: (6.0,), SWAP_COST_CB: (0.0, 2.56)}
-    assert low_peak.grid.values("peak_some") == [23.0, 26.0]
-    assert low_peak.grid.values("backpressure_steps") == [2, 2]
+    assert [r.peak_some for r in low_peak.rows] == [23.0, 26.0]
+    assert [r.backpressure_steps for r in low_peak.rows] == [2, 2]
     assert len(low_peak) == 2
 
     # 2) backpressure_steps >= 2（单边，节点写法）→ A / B
@@ -1101,8 +1113,8 @@ def test_sugar_filter_on_cost_benefit_report_walkthrough_g():
     assert _ids(high_steps.grid.points) == (id(g0), id(g1))
     assert high_steps.some_thresholds == (6.0,)
     assert high_steps.swap_cost_some_per_mb == (0.0, 2.56)
-    assert high_steps.grid.values("backpressure_steps") == [2, 2]
-    assert high_steps.grid.values("backpressure_compress_ms") == [4.0, 4.0]
+    assert [r.backpressure_steps for r in high_steps.rows] == [2, 2]
+    assert [r.backpressure_compress_ms for r in high_steps.rows] == [4.0, 4.0]
 
     # 3) compress_ms 全 6.0：between [6.0, 6.0] → 全部 4 行，两轴取值都保留
     all_rows = cb.filter_grid(("compress_ms", "between", (6.0, 6.0)))
@@ -1110,7 +1122,7 @@ def test_sugar_filter_on_cost_benefit_report_walkthrough_g():
     assert _ids(all_rows.grid.points) == (id(g0), id(g1), id(g2), id(g3))
     assert all_rows.some_thresholds == (6.0, 20.0)
     assert all_rows.swap_cost_some_per_mb == (0.0, 2.56)
-    assert all_rows.grid.values("compress_ms") == [6.0, 6.0, 6.0, 6.0]
+    assert [r.compress_ms for r in all_rows.rows] == [6.0, 6.0, 6.0, 6.0]
 
     # 4) OR：peak_some between [23, 23] 或 between [33, 33] → A / D；两轴都用满
     either = cb.filter_grid(
@@ -1125,7 +1137,7 @@ def test_sugar_filter_on_cost_benefit_report_walkthrough_g():
     assert _ids(either.grid.points) == (id(g0), id(g3))
     assert either.some_thresholds == (6.0, 20.0)
     assert either.swap_cost_some_per_mb == (0.0, 2.56)
-    assert either.grid.values("peak_some") == [23.0, 33.0]
+    assert [r.peak_some for r in either.rows] == [23.0, 33.0]
 
     # 5) NOT：非(backpressure_steps between [2, 2]) → C / D；some 轴收窄到 (20.0,)
     not_two = cb.filter_grid({"not": ("backpressure_steps", "between", (2, 2))})
@@ -1133,8 +1145,8 @@ def test_sugar_filter_on_cost_benefit_report_walkthrough_g():
     assert _ids(not_two.grid.points) == (id(g2), id(g3))
     assert not_two.some_thresholds == (20.0,)
     assert not_two.swap_cost_some_per_mb == (0.0, 2.56)
-    assert not_two.grid.values("backpressure_steps") == [1, 1]
-    assert not_two.grid.values("peak_some") == [30.0, 33.0]
+    assert [r.backpressure_steps for r in not_two.rows] == [1, 1]
+    assert [r.peak_some for r in not_two.rows] == [30.0, 33.0]
 
     # 6) 轴快照字段也可以当区间指标：some_threshold between [6.0, 20.0] → 全部；between [None, 6.0] → A / B
     by_some = cb.filter_grid(("some_threshold", "between", (6.0, 20.0)))
@@ -1216,7 +1228,7 @@ def test_sugar_filter_on_memcg_cost_benefit_report_walkthrough_q():
         "memcg.zram_limit_kb": (1_000,),
         "memcg.compress_ms_per_mb": (0.0, 5.12),
     }
-    assert best_floor.grid.values("free_floor_kb") == [3_350, 3_350]
+    assert [r.free_floor_kb for r in best_floor.rows] == [3_350, 3_350]
     assert len(best_floor) == 2
 
     # 2) compress_ms between [3.0, 4.5]（映射 + list 值）→ 行 7 (4.5) / 行 11 (3.0)
@@ -1226,8 +1238,8 @@ def test_sugar_filter_on_memcg_cost_benefit_report_walkthrough_q():
     assert comp.high_kb == (1_000, 1_600)
     assert comp.zram_limit_kb == (1_000,)
     assert comp.compress_ms_per_mb == (5.12,)
-    assert comp.grid.values("compress_ms") == [4.5, 3.0]
-    assert comp.grid.values("free_floor_kb") == [3_350, 3_200]
+    assert [r.compress_ms for r in comp.rows] == [4.5, 3.0]
+    assert [r.free_floor_kb for r in comp.rows] == [3_350, 3_200]
     assert len(comp) == 2
 
     # 3) total_reclaimed_kb 单点区间 [0, 0]（节点写法）→ 行 0 ~ 3；high 轴收窄到 (0,)
@@ -1237,8 +1249,8 @@ def test_sugar_filter_on_memcg_cost_benefit_report_walkthrough_q():
     assert zero.high_kb == (0,)
     assert zero.zram_limit_kb == (0, 1_000)
     assert zero.compress_ms_per_mb == (0.0, 5.12)
-    assert zero.grid.values("total_reclaimed_kb") == [0, 0, 0, 0]
-    assert zero.grid.values("free_floor_kb") == [2_700, 2_700, 2_700, 2_700]
+    assert [r.total_reclaimed_kb for r in zero.rows] == [0, 0, 0, 0]
+    assert [r.free_floor_kb for r in zero.rows] == [2_700, 2_700, 2_700, 2_700]
     assert len(zero) == 4
 
     # 4) 单边开界：total_reclaimed_kb >= 1100 → 行 6 / 7；<= 200 → 行 0 ~ 5、8、9（8 行）
@@ -1248,14 +1260,14 @@ def test_sugar_filter_on_memcg_cost_benefit_report_walkthrough_q():
     assert most.high_kb == (1_000,)
     assert most.zram_limit_kb == (1_000,)
     assert most.compress_ms_per_mb == (0.0, 5.12)
-    assert most.grid.values("total_reclaimed_kb") == [1_100, 1_100]
+    assert [r.total_reclaimed_kb for r in most.rows] == [1_100, 1_100]
     few = mq.filter_grid(("total_reclaimed_kb", "between", (None, 200)))
     assert _ids(few.rows) == tuple(id(R[i]) for i in (0, 1, 2, 3, 4, 5, 8, 9))
     assert _ids(few.grid.points) == tuple(id(GP[i]) for i in (0, 1, 2, 3, 4, 5, 8, 9))
     assert few.high_kb == (0, 1_000, 1_600)
     assert few.zram_limit_kb == (0, 1_000)
     assert few.compress_ms_per_mb == (0.0, 5.12)
-    assert few.grid.values("total_reclaimed_kb") == [0, 0, 0, 0, 200, 200, 200, 200]
+    assert [r.total_reclaimed_kb for r in few.rows] == [0, 0, 0, 0, 200, 200, 200, 200]
     assert len(few) == 8
 
     # 5) 组合：all(compress_ms between [3.0, 4.5], not(compress_ms between [4.5, 4.5])) → 只剩行 11 (3.0)
@@ -1272,7 +1284,7 @@ def test_sugar_filter_on_memcg_cost_benefit_report_walkthrough_q():
     assert nested.high_kb == (1_600,)
     assert nested.zram_limit_kb == (1_000,)
     assert nested.compress_ms_per_mb == (5.12,)
-    assert nested.grid.values("compress_ms") == [3.0]
+    assert [r.compress_ms for r in nested.rows] == [3.0]
     assert len(nested) == 1
 
     # 6) 报错：文本 / 正则对数值指标；未知指标（含网格规范轴名）；空结果文案；原报告不变
@@ -1398,7 +1410,10 @@ def test_sugar_filter_on_global_whatif_and_report():
         _val_err(lambda: res.filter_grid(("lmkd_kills", "between", (5, 9))))
         == "按指标条件 lmkd_kills between [5, 9] 过滤后没有任何点（当前子网格共 4 个点）"
     )
-    assert _val_err(lambda: res.filter_grid([])) == FILTER_GRID_NO_CONDITIONS
+    assert (
+        _val_err(lambda: res.filter_grid([]))
+        == "filter_grid 至少需要一个指标条件（where）或轴条件（criteria / 关键字参数）"
+    )
 
     # 8) 原网格不被修改
     assert len(res) == 4
@@ -1494,7 +1509,10 @@ def test_sugar_filter_on_global_whatif_and_report():
         _val_err(lambda: rep.filter_grid(("lmkd_kills", "between", (5, 9))))
         == "按指标条件 lmkd_kills between [5, 9] 过滤后没有任何行（当前子报告共 3 行）"
     )
-    assert _val_err(lambda: rep.filter_grid([])) == FILTER_GRID_NO_CONDITIONS
+    assert (
+        _val_err(lambda: rep.filter_grid([]))
+        == "filter_grid 至少需要一个指标条件（where）或轴条件（criteria / 关键字参数）"
+    )
     assert len(rep) == 3
     assert [r.lmkd_kills for r in rep.rows] == [2, 2, 1]
     assert rep.lmkd_kill_timeout_ms == (0, 1000, 2000)
