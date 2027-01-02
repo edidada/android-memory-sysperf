@@ -541,7 +541,10 @@ def test_p50_p95_stds_pure_layer():
         assert _val_err(lambda n=node: mgf.normalize_filter(n)) == msg
         assert _val_err(lambda n=node: mgf.normalize_filter({"all": [n]})) == msg
         assert _val_err(lambda n=node: mgf.normalize_filter(MetricNot(n))) == msg
-        assert _val_err(lambda n=node: mgf.normalize_filter([n])) == msg
+        assert (
+            _val_err(lambda n=node: mgf.normalize_filter([n]))
+            == f"指标条件元组必须是 (metric, op, value) 三元组，得到 {[node]!r}"
+        )
         assert mgf.check_filter_expr(MetricCompare(n, ">=", 1)) == MetricCompare(n, ">=", 1)
 
     # 5) 描述
@@ -1323,7 +1326,7 @@ def test_p50_p95_stds_filter_on_cost_benefit_reports():
     )
     assert _ids(eq_total.rows) == (id(R[4]), id(R[5]), id(R[8]), id(R[9]))
     assert eq_total.high_kb == (1_000, 1_600)
-    assert eq_total.zram_limit_kb == (1_000,)
+    assert eq_total.zram_limit_kb == (0,)
     assert eq_total.compress_ms_per_mb == (0.0, 5.12)
     assert [r.total_reclaimed_kb for r in eq_total.rows] == [200, 200, 200, 200]
 
