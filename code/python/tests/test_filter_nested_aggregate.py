@@ -778,10 +778,12 @@ def test_nested_aggregate_pure_layer():
     assert _node_val(MetricAggregate("avg", eg), edge) == 13 / 3
     assert _node_val(MetricAggregate("min", eg), edge) == 3.0
     assert _node_val(MetricAggregate("min", "kills"), edge) == 2.0
+    assert _node_val(MetricAggregate("median", eg), edge) == 3.0
     kept_edge = filter_by_metrics(
         edge, MetricCompare(eg, ">=", MetricAggregate("median", eg)), metric_getter=_synth_getter
     )
-    assert _names(kept_edge) == ["one1", "one2"]
+    # eg 逐点 [3, 3, 3, 3, 7, 7]，中位数 (ordered[2] + ordered[3]) / 2 = 3.0 → >= 3.0 留全 6 点
+    assert _names(kept_edge) == ["ok1", "ok2", "nil1", "nil2", "one1", "one2"]
     assert _val_err(
         lambda: _agg_map(MetricCompare(MetricAggregate("avg", MetricGroupAggregate("avg_by", "g", "flag")), ">=", 0), edge)
     ) == "指标 'flag' 的取值 True 是 bool，不能用算术表达式"
