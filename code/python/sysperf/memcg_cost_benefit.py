@@ -59,6 +59,7 @@ from .memcg_global_filter import (
     MetricQuantile,
     MetricRegex,
     MetricStartswith,
+    MetricWeighted,
     MetricWhere,
     check_filter_expr,
     check_filter_where,
