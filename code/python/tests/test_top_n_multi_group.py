@@ -1153,7 +1153,7 @@ def test_top_grid_multi_and_by_on_walkthrough_o_and_p_memcg():
     # 12) 多指标 maximize 只给 free_kb：(oom_kills_total, free_kb) 升序、free_kb 降序取 2 → 仍是 oom=0 组在前、组内 free 大的在先：P1 / P5（并列 3 375 保原序）
     multi_p_desc = p.top_grid_multi(("oom_kills_total", "free_kb"), 2, maximize="free_kb")
     assert tuple(id(pt) for pt in multi_p_desc.points) == (id(p1), id(p5))
-    assert multi_p_desc.axis_values == {APP_MAX: (0,), CR: (2.0, 4.0)}
+    assert multi_p_desc.axis_values == {APP_MAX: (0, 1_600), CR: (4.0,)}
     assert multi_p_desc.values("oom_kills_total") == [0, 0]
     assert multi_p_desc.values("free_kb") == [3_375, 3_375]
 
