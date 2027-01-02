@@ -63,6 +63,7 @@ from .memcg_global_filter import (
     MetricContains,
     MetricEndswith,
     MetricGroupAggregate,
+    MetricGroupQuantile,
     MetricGroupWeighted,
     MetricNeg,
     MetricNot,
