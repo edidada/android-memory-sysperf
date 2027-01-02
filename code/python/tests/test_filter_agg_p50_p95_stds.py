@@ -469,7 +469,7 @@ def test_p50_p95_stds_pure_layer():
     )
     assert mgf._AGG_PERCENTILES == {"p50": 50, "p90": 90, "p95": 95}
     assert FILTER_FUNC_NAMES == ("abs", "round", "floor", "ceil", "sqrt", "min", "max", "clamp")
-    assert FILTER_ARITH_OPS == ("+", "-", "*", "/", "%", "**")
+    assert FILTER_ARITH_OPS == ("+", "-", "*", "/", "//", "%", "**")
     assert FILTER_OPS == ("==", "!=", "<", "<=", ">", ">=")
     assert mgf.FILTER_AGG_FUNCS is FILTER_AGG_FUNCS
     for mod in (

@@ -459,7 +459,7 @@ def _synth_getter(point, metric):
 def test_modpow_pure_layer():
     """走查 HE：取模 `%` / 幂 `**` / 一元负号 `MetricNeg` 的构造、求值、归一、描述与过滤纯层行为。"""
     # 1) 常量与六个模块导出同一对象
-    assert FILTER_ARITH_OPS == ("+", "-", "*", "/", "%", "**")
+    assert FILTER_ARITH_OPS == ("+", "-", "*", "/", "//", "%", "**")
     assert FILTER_OPS == ("==", "!=", "<", "<=", ">", ">=")
     for op in FILTER_ARITH_OPS:
         assert op not in FILTER_OPS
@@ -562,12 +562,12 @@ def test_modpow_pure_layer():
     for op in FILTER_ARITH_OPS:
         assert MetricBinary(op, "kills", 1).op == op
     assert (
-        _val_err(lambda: MetricBinary("//", "kills", 1))
-        == "未知算术运算符 '//'（可选: '+', '-', '*', '/', '%', '**'）"
+        _val_err(lambda: MetricBinary("=", "kills", 1))
+        == "未知算术运算符 '='（可选: '+', '-', '*', '/', '//', '%', '**'）"
     )
     assert (
         _val_err(lambda: MetricBinary("^", "kills", 2))
-        == "未知算术运算符 '^'（可选: '+', '-', '*', '/', '%', '**'）"
+        == "未知算术运算符 '^'（可选: '+', '-', '*', '/', '//', '%', '**'）"
     )
     assert (
         _val_err(lambda: MetricBinary("%", "kills", True))
@@ -655,9 +655,9 @@ def test_modpow_pure_layer():
         "-avg(kills) < 0"
     )
     assert describe_filter(MetricCompare(MetricNeg(2.5), "<", 0)) == "-2.5 < 0"
-    assert describe_filter(MetricCompare(MetricNeg(-2.5), ">", 0)) == "-(-2.5) > 0"
-    assert describe_filter(MetricCompare(MetricNeg(0), "==", 0)) == "-0 == 0"
-    assert describe_filter(MetricCompare(MetricNeg(-0.0), "==", 0)) == "-(-0.0) == 0"
+    assert describe_filter(MetricCompare(MetricNeg(-2.5), ">", 0)) == "2.5 > 0"
+    assert describe_filter(MetricCompare(MetricNeg(0), "==", 0)) == "-0.0 == 0"
+    assert describe_filter(MetricCompare(MetricNeg(-0.0), "==", 0)) == "0.0 == 0"
     assert describe_filter(cmp_mod) == "(kills % 2) == 0"
     assert describe_filter(cmp_pow) == "(steps ** 2) >= 9"
     assert describe_filter(MetricCompare(MetricBinary("**", MetricNeg("kills"), 2), ">=", 4)) == (

@@ -311,6 +311,27 @@ median_by / p90_by / std_by / p50_by / p95_by / std_s_by`）与 `MetricGroupWeig
   `算术节点 -wquantile_by(g, kills, steps, 50) ...`；六个结果类模块（`cost_benefit` / `lmkd_whatif` / `memcg_cost_benefit` /
   `memcg_global_cost_benefit` / `memcg_global_whatif` / `memcg_whatif`）同样导出 `MetricGroupWeightedQuantile`；其余常量 / 节点 /
   `filter_grid` 一行不改；走查 IO ~ IS 见 knowledge/04 第 4.43 节。
+
+7.59 闭合 7.58 报告 §6 遗留第 3 条「算术 / 聚合节点仍缺常量折叠与 `//`」：`FILTER_ARITH_OPS` 追加整除 `//`，并给过滤表达式补
+「常量折叠」口径 —— 新增公开纯函数 `fold_constants(node)`（六个结果类模块同样导出），`normalize_filter` 归一时自动折叠：
+- `FILTER_ARITH_OPS = ("+", "-", "*", "/", "//", "%", "**")`：`//` 是 Python 向下取整整除（`_binary_value`），结果 `float`
+  （`7 // 2 == 3.0`、`-7 // 2 == -4.0`、`7 // -2 == -4.0`、`7.5 // 2.5 == 3.0`），右侧为 0 报 `算术表达式整除的除数不能为 0`；
+  未知算术运算符文案的可选列表随之变成七个（示例从 `'//'` 换成 `'^'`）；
+- 折叠规则（`_fold_operand` 自底向上，只在**两侧都是数值常量**（`int` / `float`，`bool` 不算）时求值，结果恒为 `float` 且必须有限）：
+  `MetricBinary` → `_binary_value`；`MetricCall` → `_call_result`（与 `_call_value` 共用）；`MetricNeg` → `-float(inner)`；
+  求值抛 `ValueError` / `OverflowError` / 结果非有限（如 `1 / 0`、`sqrt(-4)`、`clamp(1, 5, 2)`、`1e308 * 10`）时**保持原节点不折叠**，
+  让报错仍发生在求值期（`filter_by_metrics` 逐点求值时抛出，文案不变）；
+- 聚合类节点的输入 / 权重：`MetricAggregate.metric` / `MetricQuantile.metric` / 四类分组节点的 `metric` 只折叠内部子式，若整个输入
+  折成常量（如 `MetricCall("abs", -3)`）则**原样保留**（`_fold_aggregate_input`，聚合输入必须是指标名或表达式）；`MetricWeighted` /
+  `MetricGroupWeighted` / `MetricGroupWeightedQuantile` 的 `weight` 是算术操作数，可折成常量（如 `wavg(kills, -(-2))` 权重变 `2.0`）；
+- `normalize_filter(where)` 在归一出表达式后调用 `_fold_constants_expr` 折叠整棵树（`MetricCompare` 两侧走 `_fold_operand`，
+  `MetricNot` / `MetricAll` / `MetricAny` 递归折叠孩子；未变化时返回**原对象**，保持 `normalize_filter(x) is x` 的旧断言与幂等），
+  因此 `describe_filter` / `check_filter_expr` / `filter_by_metrics` / `compute_aggregates` 与六个 `filter_grid` 一行不改即自动折叠：
+  `kills > (1 + 2)` 归一成 `kills > 3.0`、`(1 / 2) == 0.5` 描述变 `0.5 == 0.5`、`-(-2.5) > 0` 描述变 `2.5 > 0`、`-0 == 0` 变 `-0.0 == 0`；
+- `fold_constants(node)`：数值常量 / `None` / 节点原样进（`MetricWhere` / 语法糖 / 已折叠节点返回原对象），算术操作数与聚合节点走
+  `_fold_operand`，其余先 `normalize_filter` 再折叠；幂等；整树折叠成常量时返回 `float`（如 `fold_constants(MetricBinary("+", 1, 2)) == 3.0`）；
+- 旧契约：`MetricBinary` / `MetricCall` / `MetricNeg` / 比较 / 归一的其余报错文案不变（仅 `FILTER_ARITH_OPS` 元组与 `未知算术运算符`
+  可选列表变化，旧测试随契约同步）；`MetricCompare` 两侧都是常量（如 `3.0 > 1.0`）不折成布尔常量（仍逐点比较）；走查 IT ~ IX 见 knowledge/04 第 4.44 节。
 """
 from __future__ import annotations
 
@@ -328,8 +349,8 @@ FILTER_SUGAR_OPS = ("between", "contains", "startswith", "endswith", "regex")
 FILTER_LOGIC_KEYS = ("all", "any", "not")
 """7.43：布尔组合条件的映射写法关键字（`{"all": [...]}` AND / `{"any": [...]}` OR / `{"not": <条件>}` NOT）。"""
 
-FILTER_ARITH_OPS = ("+", "-", "*", "/", "%", "**")
-"""7.47：过滤表达式算术子表达式的运算符（加 / 减 / 乘 / 除），用于 `MetricBinary` 与 `MetricCompare` 的数值操作数树；7.50 追加取模 `%` 与幂 `**`（顺序即报错可选列表）。"""
+FILTER_ARITH_OPS = ("+", "-", "*", "/", "//", "%", "**")
+"""7.47：过滤表达式算术子表达式的运算符（加 / 减 / 乘 / 除），用于 `MetricBinary` 与 `MetricCompare` 的数值操作数树；7.50 追加取模 `%` 与幂 `**`，7.59 追加整除 `//`（顺序即报错可选列表）。"""
 
 FILTER_FUNC_ARITY = {
     "abs": 1,
@@ -916,17 +937,19 @@ def _check_arith_operand(value: Any) -> None:
 
 @dataclass(frozen=True)
 class MetricBinary:
-    """算术子表达式节点（7.47）：`left <op> right`，`op` ∈ `FILTER_ARITH_OPS`（`+` / `-` / `*` / `/`，7.50 起再加 `%` / `**`）。
+    """算术子表达式节点（7.47）：`left <op> right`，`op` ∈ `FILTER_ARITH_OPS`（`+` / `-` / `*` / `/`，7.50 起再加 `%` / `**`，7.59 起再加 `//`）。
 
     - `left` / `right`：算术操作数 —— 非空字符串（指标名）、有限数值（`int` / `float`，`bool` 不算）、另一个
       `MetricBinary` / `MetricCall`（7.48）/ `MetricAggregate`（7.49）/ `MetricNeg`（7.50）节点；`left` / `right` 只是
       描述用字段名，构造顺序是 `MetricBinary(op, left, right)`；
-    - 构造期报错：未知运算符 `未知算术运算符 '//'（可选: '+', '-', '*', '/', '%', '**'）`；空指标名
+    - 构造期报错：未知运算符 `未知算术运算符 '^'（可选: '+', '-', '*', '/', '//', '%', '**'）`；空指标名
       `算术表达式里的指标名必须是非空字符串，得到 ''`；`bool` `算术表达式操作数不能是 bool，得到 True`；
       `NaN` / `inf` `算术表达式操作数必须是有限数值，得到 nan`；其它类型
       `算术表达式操作数必须是指标名、数值或 MetricBinary 节点，得到 None`；
-    - 求值见 `_arith_value`：`/` 右侧为 0 报 `算术表达式除数不能为 0`，`%` 右侧为 0 报 `算术表达式取模的除数不能为 0`，
+    - 求值见 `_arith_value` / `_binary_value`：`/` 右侧为 0 报 `算术表达式除数不能为 0`，`//` 右侧为 0 报
+      `算术表达式整除的除数不能为 0`（7.59，Python 向下取整：`-7 // 2 == -4.0`），`%` 右侧为 0 报 `算术表达式取模的除数不能为 0`，
       `**` 见 `_power_value`（0 取负数次幂 / 复数结果 / 溢出各有专属 `ValueError`）；
+    - 两侧都是数值常量时经 `normalize_filter` / `fold_constants` 折叠成 `float`（7.59，见 `_fold_operand`；求值报错的节点保持不折叠）；
     - `MetricBinary` 只是数值操作数，**不能直接当过滤条件**（请用 `MetricCompare` 比较，否则 `normalize_filter`
       报 `算术节点 (kills + 1) 不能直接作为过滤条件，请用 MetricCompare 比较`）。
     """
@@ -1371,7 +1394,8 @@ def _arith_value(
       `_eval_node` / `_compare_matches` / `_call_value` 逐层透传；
     - `MetricCall`：交给 `_call_value`（实参先左后右求值，左侧报错优先，再按函数名计算；`aggregates` / `axis_getter` 逐层透传）；
     - `MetricNeg`：先按 `operand` 求成 `float` 再取相反数（7.50；`aggregates` / `axis_getter` 逐层透传，`-avg(kills)` 先求聚合再取负）；
-    - `MetricBinary`：先求左再求右（左操作数的报错优先），`/` 且右侧数值 == 0 报 `算术表达式除数不能为 0`；`%` 且右侧
+    - `MetricBinary`：先求左再求右（左操作数的报错优先），再交 `_binary_value`（7.59 起共用）：`/` 且右侧数值 == 0 报
+      `算术表达式除数不能为 0`；`//` 且右侧数值 == 0 报 `算术表达式整除的除数不能为 0`（7.59，结果向下取整）；`%` 且右侧
       数值 == 0 报 `算术表达式取模的除数不能为 0`（结果符号跟随除数）；`**` 交给 `_power_value`（0 取负数次幂 /
       复数结果 / 溢出各有专属 `ValueError`）；
     - `str`（指标名）：经 `metric_getter` 取实际值；`None` → `指标 '...' 在该点为 None，不能用于算术表达式`；
@@ -1412,21 +1436,7 @@ def _arith_value(
     if isinstance(operand, MetricBinary):
         left = _arith_value(operand.left, point, metric_getter, aggregates, axis_getter)
         right = _arith_value(operand.right, point, metric_getter, aggregates, axis_getter)
-        if operand.op == "+":
-            return left + right
-        if operand.op == "-":
-            return left - right
-        if operand.op == "*":
-            return left * right
-        if operand.op == "/":
-            if right == 0:
-                raise ValueError("算术表达式除数不能为 0")
-            return left / right
-        if operand.op == "%":
-            if right == 0:
-                raise ValueError("算术表达式取模的除数不能为 0")
-            return left % right
-        return _power_value(left, right)
+        return _binary_value(operand.op, left, right)
     if isinstance(operand, str):
         actual = metric_getter(point, operand)
         if actual is None:
@@ -1470,22 +1480,42 @@ def _power_value(base: float, exp: float) -> float:
     return float(result)
 
 
-def _call_value(
-    call: MetricCall,
-    point: Any,
-    metric_getter: Callable[[Any, str], Any],
-    aggregates: Optional[Mapping[Any, Any]] = None,
-    axis_getter: Optional[Callable[[Any, str], Any]] = None,
-) -> float:
-    """求标量函数子表达式 `MetricCall` 在 `point` 上的数值（7.48；7.49 起 `aggregates` 逐层透传给 `_arith_value`；7.56 起 `axis_getter` 也逐层透传）。
+def _binary_value(op: str, left: float, right: float) -> float:
+    """二元算术运算求值（7.59：由 `_arith_value` 的 `MetricBinary` 分支与常量折叠 `_fold_operand` 共用）。
 
-    实参先左后右递归 `_arith_value` 求成 `float`（左侧报错优先），再按 `call.name` 计算：`abs` / `round`（Python
-    内置 round 的银行家舍入，`float(round(x))`）/ `floor` / `ceil` / `sqrt`（负数报
-    `算术函数 'sqrt' 的参数不能为负，得到 ...`）/ `min` / `max` / `clamp`（`lo > hi` 报
-    `算术函数 'clamp' 的下界 ... 不能大于上界 ...`）。
+    `left` / `right` 都已求成 `float`；`+` `-` `*` 按 Python 浮点语义；`/` 右侧为 0 报 `算术表达式除数不能为 0`；
+    `//`（7.59）右侧为 0 报 `算术表达式整除的除数不能为 0`，其余返回 Python **向下取整**整除（`7.0 // 2.0 == 3.0`、
+    `-7.0 // 2.0 == -4.0`、`7.0 // -2.0 == -4.0`、`7.5 // 2.5 == 3.0`）；`%` 右侧为 0 报 `算术表达式取模的除数不能为 0`；
+    `**` 交给 `_power_value`。其它运算符（构造期已被 `FILTER_ARITH_OPS` 拦下）不会到这里。
     """
-    values = [_arith_value(arg, point, metric_getter, aggregates, axis_getter) for arg in call.args]
-    name = call.name
+    if op == "+":
+        return left + right
+    if op == "-":
+        return left - right
+    if op == "*":
+        return left * right
+    if op == "/":
+        if right == 0:
+            raise ValueError("算术表达式除数不能为 0")
+        return left / right
+    if op == "//":
+        if right == 0:
+            raise ValueError("算术表达式整除的除数不能为 0")
+        return left // right
+    if op == "%":
+        if right == 0:
+            raise ValueError("算术表达式取模的除数不能为 0")
+        return left % right
+    return _power_value(left, right)
+
+
+def _call_result(name: str, values: Sequence[float]) -> float:
+    """标量函数求值（7.59：由 `_call_value` 与常量折叠 `_fold_operand` 共用）。
+
+    `values` 已按实参顺序求成 `float`：`abs(x)`；`round(x)` = `float(round(x))`（银行家舍入）；`floor(x)` =
+    `float(math.floor(x))`；`ceil(x)` = `float(math.ceil(x))`；`sqrt(x)`（负数报 `算术函数 'sqrt' 的参数不能为负，得到 -4.0`）；
+    `min(a, b)` / `max(a, b)`；`clamp(x, lo, hi)`（`lo > hi` 报 `算术函数 'clamp' 的下界 5.0 不能大于上界 2.0`）。
+    """
     if name == "abs":
         return abs(values[0])
     if name == "round":
@@ -1507,6 +1537,183 @@ def _call_value(
     if low > high:
         raise ValueError(f"算术函数 'clamp' 的下界 {low!r} 不能大于上界 {high!r}")
     return min(max(value, low), high)
+
+
+def _call_value(
+    call: MetricCall,
+    point: Any,
+    metric_getter: Callable[[Any, str], Any],
+    aggregates: Optional[Mapping[Any, Any]] = None,
+    axis_getter: Optional[Callable[[Any, str], Any]] = None,
+) -> float:
+    """求标量函数子表达式 `MetricCall` 在 `point` 上的数值（7.48；7.49 起 `aggregates` 逐层透传给 `_arith_value`；7.56 起 `axis_getter` 也逐层透传）。
+
+    实参先左后右递归 `_arith_value` 求成 `float`（左侧报错优先），再按 `call.name` 计算：`abs` / `round`（Python
+    内置 round 的银行家舍入，`float(round(x))`）/ `floor` / `ceil` / `sqrt`（负数报
+    `算术函数 'sqrt' 的参数不能为负，得到 ...`）/ `min` / `max` / `clamp`（`lo > hi` 报
+    `算术函数 'clamp' 的下界 ... 不能大于上界 ...`）。
+    """
+    values = [_arith_value(arg, point, metric_getter, aggregates, axis_getter) for arg in call.args]
+    return _call_result(call.name, values)
+
+
+def _is_numeric_constant(value: Any) -> bool:
+    """7.59：判断是否是数值常量（`int` / `float`，`bool` 不算）—— 常量折叠的判定口径。"""
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _fold_aggregate_input(metric: Any) -> Any:
+    """7.59：折叠聚合类节点的输入（`MetricAggregate` / `MetricQuantile` / 四类分组节点的 `metric`）。
+
+    指标名（`str`）原样返回；表达式只折叠内部子式（`_fold_operand`），但若整个输入折成数值常量（如 `abs(-3)` → `3.0`）
+    则**原样返回原表达式**（聚合输入必须是指标名或表达式，不允许退化成数值常量）。
+    """
+    if isinstance(metric, str):
+        return metric
+    folded = _fold_operand(metric)
+    if _is_numeric_constant(folded):
+        return metric
+    return folded
+
+
+def _fold_operand(node: Any) -> Any:
+    """7.59：算术操作数 / 聚合节点的常量折叠（自底向上；未变化时返回原对象）。
+
+    - `MetricBinary`：先折两侧；两侧都是数值常量时用 `_binary_value` 求值，结果有限则返回该 `float`（否则保持节点不折叠，
+      让报错留在求值期；`_binary_value` 抛 `ValueError` / `OverflowError` / `ZeroDivisionError` 同样不折叠）；
+    - `MetricCall`：先折各实参；全部是数值常量时用 `_call_result` 求值（同上，报错 / 非有限保持不折叠）；
+    - `MetricNeg`：先折内层；数值常量取 `-float(inner)`（`MetricNeg(0)` → `-0.0`、`MetricNeg(-2.5)` → `2.5`）；
+    - 聚合类节点：`metric` 走 `_fold_aggregate_input`（不把整个输入折成常量），`weight` 走 `_fold_operand`（可折成常量）；
+    - 其它（指标名 / 常量 / 过滤表达式节点）原样返回。
+    """
+    if isinstance(node, MetricBinary):
+        left = _fold_operand(node.left)
+        right = _fold_operand(node.right)
+        if _is_numeric_constant(left) and _is_numeric_constant(right):
+            try:
+                value = _binary_value(node.op, float(left), float(right))
+            except (ValueError, OverflowError, ZeroDivisionError):
+                value = None
+            if value is not None and math.isfinite(value):
+                return value
+        if left is node.left and right is node.right:
+            return node
+        return MetricBinary(node.op, left, right)
+    if isinstance(node, MetricCall):
+        args = tuple(_fold_operand(arg) for arg in node.args)
+        if all(_is_numeric_constant(arg) for arg in args):
+            try:
+                value = _call_result(node.name, [float(arg) for arg in args])
+            except (ValueError, OverflowError, ZeroDivisionError):
+                value = None
+            if value is not None and math.isfinite(value):
+                return value
+        if all(a is b for a, b in zip(args, node.args)):
+            return node
+        return MetricCall(node.name, *args)
+    if isinstance(node, MetricNeg):
+        inner = _fold_operand(node.operand)
+        if _is_numeric_constant(inner):
+            value = -float(inner)
+            if math.isfinite(value):
+                return value
+        if inner is node.operand:
+            return node
+        return MetricNeg(inner)
+    if isinstance(node, MetricAggregate):
+        metric = _fold_aggregate_input(node.metric)
+        return node if metric is node.metric else MetricAggregate(node.name, metric)
+    if isinstance(node, MetricQuantile):
+        metric = _fold_aggregate_input(node.metric)
+        return node if metric is node.metric else MetricQuantile(metric, node.q)
+    if isinstance(node, MetricWeighted):
+        metric = _fold_aggregate_input(node.metric)
+        weight = _fold_operand(node.weight)
+        if metric is node.metric and weight is node.weight:
+            return node
+        return MetricWeighted(node.name, metric, weight)
+    if isinstance(node, MetricGroupAggregate):
+        metric = _fold_aggregate_input(node.metric)
+        return node if metric is node.metric else MetricGroupAggregate(node.name, node.axis, metric)
+    if isinstance(node, MetricGroupQuantile):
+        metric = _fold_aggregate_input(node.metric)
+        return node if metric is node.metric else MetricGroupQuantile(node.axis, metric, node.q)
+    if isinstance(node, MetricGroupWeightedQuantile):
+        metric = _fold_aggregate_input(node.metric)
+        weight = _fold_operand(node.weight)
+        if metric is node.metric and weight is node.weight:
+            return node
+        return MetricGroupWeightedQuantile(node.axis, metric, weight, node.q)
+    if isinstance(node, MetricGroupWeighted):
+        metric = _fold_aggregate_input(node.metric)
+        weight = _fold_operand(node.weight)
+        if metric is node.metric and weight is node.weight:
+            return node
+        return MetricGroupWeighted(node.name, node.axis, metric, weight)
+    return node
+
+
+def _fold_constants_expr(expr: Any) -> Any:
+    """7.59：折叠过滤表达式树里的算术常量（`normalize_filter` 归一时自动调用；未变化时返回原对象）。
+
+    - `None` / `MetricWhere` / 五个语法糖节点 → 原样返回；
+    - `MetricCompare`：两侧走 `_fold_operand`（折成 `float` 或保留节点）；两侧都没变时返回原节点；
+    - `MetricNot`：递归折 `child`，变了才重建 `MetricNot(child)`；`MetricAll` / `MetricAny`：逐个折孩子，都没变时返回原节点；
+    - 其它（不应出现的类型）原样返回。
+    """
+    if expr is None or isinstance(expr, MetricWhere) or _is_sugar_node(expr):
+        return expr
+    if isinstance(expr, MetricCompare):
+        left = _fold_operand(expr.left)
+        right = _fold_operand(expr.right)
+        if left is expr.left and right is expr.right:
+            return expr
+        return MetricCompare(left, expr.op, right)
+    if isinstance(expr, MetricNot):
+        child = _fold_constants_expr(expr.child)
+        if child is expr.child:
+            return expr
+        return MetricNot(child)
+    if isinstance(expr, (MetricAll, MetricAny)):
+        children = tuple(_fold_constants_expr(child) for child in expr.children)
+        if all(a is b for a, b in zip(children, expr.children)):
+            return expr
+        return type(expr)(children)
+    return expr
+
+
+def fold_constants(node: Any) -> Any:
+    """常量折叠公开入口（7.59）：把算术子表达式里的常量部分折成 `float`（幂等；未变化时返回原对象）。
+
+    - 数值常量（`int` / `float`，`bool` 不算）原样返回；
+    - 算术操作数（`MetricBinary` / `MetricCall` / `MetricNeg`）与聚合节点（`MetricAggregate` / `MetricQuantile` /
+      `MetricWeighted` / 四类按轴分组节点）走 `_fold_operand`：两侧都是数值常量的 `MetricBinary` / 全部实参为数值常量的
+      `MetricCall` / 数值常量的 `MetricNeg` 折成 `float`（如 `MetricBinary("+", 1, 2)` → `3.0`、`MetricBinary("//", 7, 2)` → `3.0`、
+      `MetricCall("abs", -3)` → `3.0`、`MetricNeg(2.5)` → `-2.5`）；聚合类节点的 `metric` 输入不整体折成常量（`_fold_aggregate_input`），
+      `weight` 可折成常量；求值报错或结果非有限（如 `1 / 0`、`sqrt(-4)`、`clamp(1, 5, 2)`、`1e308 * 10`）的节点保持不折叠；
+    - 其余（`None` / `MetricWhere` / 五个语法糖节点 / `MetricCompare` / `MetricNot` / `MetricAll` / `MetricAny` / 原始映射 / 序列写法）
+      先经 `normalize_filter` 归一（归一本身已自动折叠）再返回；`normalize_filter` 的合法性校验照旧（如 `fold_constants([])` → `None`）；
+      整棵树里没有可折叠常量时返回原对象（`fold_constants(MetricCompare("kills", ">=", 1))` 返回同一对象）。
+    """
+    if _is_numeric_constant(node):
+        return node
+    if isinstance(
+        node,
+        (
+            MetricBinary,
+            MetricCall,
+            MetricNeg,
+            MetricAggregate,
+            MetricQuantile,
+            MetricWeighted,
+            MetricGroupAggregate,
+            MetricGroupQuantile,
+            MetricGroupWeightedQuantile,
+            MetricGroupWeighted,
+        ),
+    ):
+        return _fold_operand(node)
+    return _fold_constants_expr(normalize_filter(node))
 
 
 def nearest_rank_percentile(numbers: Iterable[Any], q: int) -> float:
@@ -2296,8 +2503,12 @@ def normalize_filter(where: Any) -> Optional[Any]:
     7.58 起 `MetricGroupWeightedQuantile`（按轴分组加权分位 `wquantile_by(axis, metric, weight, q)`）也同口径：直接传（或放进
     `all` / `any` / `not`）报 `聚合节点 wquantile_by(g, kills, steps, 50) 不能直接作为过滤条件，请用 MetricCompare 比较`；外面套
     `MetricNeg` 时走算术节点分支报 `算术节点 -wquantile_by(g, kills, steps, 50) 不能直接作为过滤条件，请用 MetricCompare 比较`。
+
+    7.59 起归一出表达式后再经 `_fold_constants_expr` 自动常量折叠（算术常量折成 `float`、聚合输入 / 权重按 `_fold_operand` 口径；
+    未变化时返回原对象，幂等）：`MetricCompare(MetricBinary("/", 1, 2), "==", 0.5)` 归一成 `MetricCompare(0.5, "==", 0.5)`，
+    `MetricNot` / `MetricAll` / `MetricAny` 的孩子同样被折；折叠不改变合法性校验（直接传算术节点 / 聚合节点仍按上面文案报错）。
     """
-    return _normalize_filter(where, 0)
+    return _fold_constants_expr(_normalize_filter(where, 0))
 
 
 def check_filter_expr(where: Any) -> Any:
@@ -2380,6 +2591,8 @@ def describe_filter(node: Any) -> str:
     - 7.58 `MetricGroupWeightedQuantile`：`_describe_arith` 写成 `wquantile_by(轴, 取值, 权重, q)`（轴名原样不加引号，如
       `kills >= wquantile_by(backpressure.some_threshold, kills, reclaimed_file_kb, 90)`、
       `peak_some > wquantile_by(backpressure.some_threshold, peak_some, (1.0 - (swap_cost_some_per_mb / 2.56)), 90)`）；
+    - 7.59 常量折叠：入参先经 `normalize_filter`（自动折叠常量），因此常量算术子式按折后值 `repr` 输出（`(1 / 2) == 0.5` →
+      `0.5 == 0.5`、`-(-2.5) > 0` → `2.5 > 0`、`-0 == 0` → `-0.0 == 0`、`kills > (1 + 2)` → `kills > 3.0`）；
     - 平铺条件（叶子或叶子组成的 `MetricAll`）的输出与 `describe_where` 逐字符一致。
     """
     expr = normalize_filter(node)

@@ -181,6 +181,7 @@ from .memcg_global_filter import (
     describe_filter,
     describe_where,
     filter_by_metrics,
+    fold_constants,
     metric_matches,
     narrow_axis_values,
     normalize_filter,

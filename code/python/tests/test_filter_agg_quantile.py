@@ -474,7 +474,7 @@ def test_quantile_agg_pure_layer():
         "min", "max", "sum", "avg", "count", "median", "p90", "std", "p50", "p95", "std_s",
     )
     assert FILTER_FUNC_NAMES == ("abs", "round", "floor", "ceil", "sqrt", "min", "max", "clamp")
-    assert FILTER_ARITH_OPS == ("+", "-", "*", "/", "%", "**")
+    assert FILTER_ARITH_OPS == ("+", "-", "*", "/", "//", "%", "**")
     assert FILTER_OPS == ("==", "!=", "<", "<=", ">", ">=")
     assert mgf.FILTER_AGG_FUNCS is FILTER_AGG_FUNCS
     for mod in (

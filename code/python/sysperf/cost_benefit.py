@@ -99,6 +99,7 @@ from .memcg_global_filter import (
     describe_filter,
     describe_where,
     filter_by_metrics,
+    fold_constants,
     narrow_axis_values,
     point_axis,
 )

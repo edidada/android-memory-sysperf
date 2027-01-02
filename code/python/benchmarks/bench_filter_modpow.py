@@ -674,7 +674,7 @@ def bench_filter_modpow_reports() -> None:
 
 def bench_filter_modpow_pure() -> None:
     """合成 3 点表 2000 轮 × 6 次 `%` / `**` / `MetricNeg` filter_by_metrics + 1 次 describe_filter。"""
-    assert FILTER_ARITH_OPS == ("+", "-", "*", "/", "%", "**")
+    assert FILTER_ARITH_OPS == ("+", "-", "*", "/", "//", "%", "**")
     points = _synth_points()
     a, b, c = points
     assert [p.summary["kills"] for p in points] == [4, 0, 2.5]
