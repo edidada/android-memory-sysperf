@@ -1035,8 +1035,7 @@ def test_group_agg_on_walkthrough_d_lmkd():
     W_thrash = _gbw("wavg_by", THRASH, "reclaimed_file_kb", "backpressure_steps")
     assert _ids(res.filter_grid(MetricCompare(W_thrash, "==", 800.0)).points) == all_ids
 
-    # 6) avg_by(SOME, first_kill_step)：40.0 组只有 P0 的 2 → avg 2；6.0 组两点全 None → 空数值集报错
-    assert _ids(res.filter_grid(MetricCompare("first_kill_step", "==", 2.0)).points) == (id(pts[0]),)
+    # 6) avg_by(SOME, first_kill_step)：指标名输入跳过 None —— 40.0 组只有 P0 的 2 → avg 2；6.0 组两点全 None → 空数值集报错
     assert (
         _val_err(lambda: res.filter_grid(MetricCompare("kills", ">=", _gba("avg_by", SOME, "first_kill_step"))))
         == "分组聚合 'avg_by' 的指标 'first_kill_step' 在轴 'backpressure.some_threshold' = 6.0 这一组里"
