@@ -3287,6 +3287,7 @@ min 从 300 降到 200 后步 2 的 action 从 direct 变 kswapd（同一份场�
   - `qexpr_reports`：150 轮 × 6 次（走查 G：`pareto([g_avg, "peak_some"])` → r0、`maximize=[g_avg]` → r0 / r2、`score({g_avg: 1.0, "peak_some": 1.0})` → 4 行 [0.0, 0.3, 1.7, 2.0]；走查 Q：`pareto([g_rec, "total_reclaimed_kb"], maximize=[g_rec])` → R0 / R4、`score({g_rec: 1.0})` → 12 行、`score({"total_reclaimed_kb": 1.0}, maximize=["total_reclaimed_kb"])` → 12 行），每轮返回 `1+2+4+2+12+12 = 33` 项，合计 900 次调用、4 950 项；
   - `qexpr_pure`：800 轮 × 8 次调用（合成 6 点 `best_point(G)` → a、`best_point(D, minimize=False)` → c、`pareto([G, D])` → a / f、`pareto([G, D], maximize=G)` → f、`score({G: 1.0, "kills": 1.0})` → a / e / b / f / d / c、`score({kills − kills: 1.0})` → a ~ f 全 0.0；无 params 5 点表带 `axis_getter`：`best_point(flat_g)` → p1、`score({flat_g: 1.0})` → p1 ~ p5），每轮返回 `1+1+2+1+6+6+1+5 = 23` 项，合计 6 400 次调用、18 400 项；
   - 另做取数次数线性断言：折常量键 `kills − kills` 在 `best / pareto / score` 三入口取数均 0 次（常量列与点数无关）；裸指标名 `best_point("kills")` 恰 6 次、`best_point(G)` ≤ 6 次、`pareto(["kills", G])` ≤ 12 次、`score({G: 1.0})` ≤ 6 次、`score({G: 1.0, "kills": 1.0})` ≤ 12 次、`best_point(D)` ≤ 12 次、`pareto([G, D])` ≤ 18 次（O(点数)，不随轮数增长）。
+
 ## 5. 实操
 
 ```bash
@@ -3392,6 +3393,7 @@ adb shell cat /proc/cgroups                       # 查看各控制器启用情�
 56. 7.64 报告遗留「分组结果仍不能作 `top_grid*` 排序键 / 无表达式排序键」；7.65 的排序键节点有哪十类、`normalize_sort_key` 的三态、`sort_key_values` 的 key 口径与空点集边界是什么？`rank_points*` / `top_points*` 的旧文案为什么能逐字不变？`check_rank_metrics` 归一后如何去重、`_maximize_names` 单节点与多余项怎么排序报错、`top_points_by_group` 的表达式聚合为何在每组点集上而不是整份（用 `max_by(h, kills)` 组内 `a / e / b / d / c / f` vs 整份 `b / d / a / c / e / f` 说明）？报告类为什么要包一层 `axis_getter=lambda pair, axis: point_axis(pair[1], axis)`？`sort_key_values` 的取数次数为什么是 O(点数) 而不是 O(点数²)？
 
 57. 7.65 报告遗留「最优性查询入口 best_point / pareto / score 不接纳排序键节点」；7.66 的三入口接纳十类排序键表达式后，str 指标名为什么还能逐字保持旧文案？_metric_column 对 str / float 常量 / 节点分别怎么取列？_maximize_key_set 对单节点、字符串、非可迭代分别返回 / 报什么？_maximize_extra_error 的多余项怎么排序、为什么指标名文案与旧版逐字一致？score 的归一后重复键怎么报？三个报告类为什么要把 (行, grid 点) 对当点传，pareto / score 又怎么解包回原行对象？
+
 ## 7. 自查清单
 
 - [ ] 能用 `/proc/<pid>/cgroup` 判断一个 App 进程落在哪个组
