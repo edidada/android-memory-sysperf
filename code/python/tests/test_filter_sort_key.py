@@ -387,7 +387,7 @@ def test_sort_key_pure_layer():
     # 1) 十类节点：判定 / 归一幂等 / 描述
     nodes = [
         MetricBinary("+", "kills", 1),
-        MetricCall("abs", MetricNeg("kills")),
+        MetricCall("abs", MetricBinary("+", "kills", "steps")),
         MetricNeg("kills"),
         MetricAggregate("avg", "kills"),
         MetricQuantile("kills", 90),
@@ -400,7 +400,13 @@ def test_sort_key_pure_layer():
     assert len(SORT_KEY_NODE_TYPES) == 10
     for node in nodes:
         assert is_sort_key_node(node) is True
+        # 归一幂等：未变的节点返回原对象（is）
         assert normalize_sort_key(node) is node
+    # 7.63 整数值吸收：abs(-kills) 折成 abs(kills)（新对象、非原对象），再归一是幂等的
+    abs_neg = MetricCall("abs", MetricNeg("kills"))
+    folded_abs = normalize_sort_key(abs_neg)
+    assert folded_abs == MetricCall("abs", "kills") and folded_abs is not abs_neg
+    assert normalize_sort_key(folded_abs) is folded_abs
     for bad in ("kills", "", None, 5, 1.5, True, MetricCompare("kills", ">=", 1), ["m"], {"k": 1}):
         assert is_sort_key_node(bad) is False
 
@@ -602,12 +608,12 @@ def test_rank_points_with_expression_keys():
     assert _names(
         [p for p, _v in top_points_multi(pts, [G, "kills"], 3, metric_value=_synth_getter)]
     ) == ["a", "e", "b"]
-    # maximize=[G]：组值大者在前（(−22/3, kills) → c(10) d(9) f(3)）；单节点 maximize=G 等价
+    # maximize=[G]：G 大者在前（Y 组 22/3 > X 组 6.0），同组第二键 kills 仍升序 → f(3) d(9) c(10)
     mx = top_points_multi(pts, [G, "kills"], 3, maximize=[G], metric_value=_synth_getter)
-    assert _names([p for p, _v in mx]) == ["c", "d", "f"]
-    assert _close_seq([v for _p, v in mx], [(22 / 3, 10.0), (22 / 3, 9.0), (22 / 3, 3.0)])
+    assert _names([p for p, _v in mx]) == ["f", "d", "c"]
+    assert _close_seq([v for _p, v in mx], [(22 / 3, 3.0), (22 / 3, 9.0), (22 / 3, 10.0)])
     single_mx = rank_points_multi(pts, [G, "kills"], maximize=G, metric_value=_synth_getter)
-    assert _names([p for p, _v in single_mx]) == ["c", "d", "f", "a", "e", "b"]
+    assert _names([p for p, _v in single_mx]) == ["f", "d", "c", "a", "e", "b"]
     # 折叠等价：maximize=[kills + 0] 等价 maximize=["kills"]
     assert _names(
         [p for p, _v in rank_points_multi(pts, [G, "kills"], maximize=[MetricBinary("+", "kills", 0)], metric_value=_synth_getter)]
@@ -976,7 +982,8 @@ def test_top_grid_expressions_on_global_walkthrough_cp_and_di():
     assert [r.lmkd_blocked_steps for r in sub.rows] == [0, 2]
     top = rep.top_grid(G_T, 2, maximize=True)
     assert _ids(top.rows) == (id(r2), id(r1))
-    assert top.lmkd_kill_timeout_ms == (2_000, 1_000)
+    # 子报告的轴快照按子行升序去重：r2(2000) / r1(1000) → (1_000, 2_000)
+    assert top.lmkd_kill_timeout_ms == (1_000, 2_000)
     assert [r.lmkd_blocked_steps for r in top.rows] == [3, 2]
     # avg_by(TIMEOUT, lmkd_kills) → [2.0, 2.0, 1.0] → top1 r2
     kill_avg = rep.top_grid(MetricGroupAggregate("avg_by", TIMEOUT, "lmkd_kills"), 1)

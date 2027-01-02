@@ -32,7 +32,7 @@
   `sort_key_values(avg_by(g, kills), axis_getter=summary)`（无 params 表）→ [16/3 × 3, 6.0 × 2]、
   `check_rank_metrics([avg_by(g, kills), kills])` → `(G, "kills")`、
   `describe_sort_key(kills − avg_by(g, kills))` → `(kills - avg_by(g, kills))`、
-  `normalize_sort_key(avg_by(g, kills + 0))` → `"kills"`、`normalize_sort_key(kills − avg_by(g, kills))` → 同一对象 `is`；
+  `normalize_sort_key(avg_by(g, kills + 0))` → `avg_by(g, kills)`（新对象）、`normalize_sort_key(kills + 0)` → `"kills"`、`normalize_sort_key(kills − avg_by(g, kills))` → 同一对象 `is`；
   循环外另做线性复杂度断言：`sort_key_values` 对裸指标名 / 分组聚合分别只取数 6 次 / ≤ 6 次（O(点数)）。
 
 用法（在 code/python 目录下）:
@@ -491,7 +491,8 @@ def bench_sortkey_pure() -> None:
     )
     assert check_rank_metrics([G, "kills"]) == (G, "kills")
     assert describe_sort_key(diff) == "(kills - avg_by(g, kills))"
-    assert normalize_sort_key(fold_in) == "kills"
+    assert normalize_sort_key(fold_in) == G and normalize_sort_key(fold_in) is not G
+    assert normalize_sort_key(MetricBinary("+", "kills", 0)) == "kills"
     assert normalize_sort_key(diff) is diff
 
     # 线性复杂度断言：sort_key_values 对 n 点只取数 O(n) 次（裸指标名恰 n 次；分组聚合 ≤ n 次）；
@@ -545,7 +546,7 @@ def bench_sortkey_pure() -> None:
         calls_total += 4
         assert check_rank_metrics([G, "kills"]) == (G, "kills")
         assert describe_sort_key(diff) == "(kills - avg_by(g, kills))"
-        assert normalize_sort_key(fold_in) == "kills"
+        assert normalize_sort_key(fold_in) == G and normalize_sort_key(fold_in) is not G
         assert normalize_sort_key(diff) is diff
         calls_total += 4
 
@@ -561,7 +562,7 @@ def bench_sortkey_pure() -> None:
         "avg_by(g, kills) with summary axis_getter → [16/3 × 3, 6.0 × 2] on 5 flat pts), "
         "rank_points_multi=1 ([avg_by(g, kills), kills] → a / e / b / f / d / c), "
         "top_points_by_group=1 (max_by(h, kills), 3, [g], per-group recompute → a / e / b / d / c / f), "
-        "check_rank_metrics=1, describe_sort_key=1, normalize_sort_key=2 (fold → 'kills', unchanged → same object); "
+        "check_rank_metrics=1, describe_sort_key=1, normalize_sort_key=2 (avg_by(g, kills + 0) → avg_by(g, kills) 新对象; kills + 0 → 'kills'; 未变的 kills − avg_by(g, kills) 返回原对象 is); "
         "linearity: getter calls == 6 for kills * 2, ≤ 6 for avg_by(g, kills), ≤ 12 for kills − avg_by(g, kills) "
         "and for rank_points_multi([G, kills]) on 6 points; "
         f"rows scored per round=6+6+6+5=23, total scored={points_total}, total calls={calls_total}"
